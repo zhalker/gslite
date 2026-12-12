@@ -7,7 +7,6 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
 	gentleAiVersionPinMismatches,
-	installerPaths,
 	missingRequiredPaths,
 	reconcileContractsOnDisk,
 	reconcileGeneratedRuntimeSources,
@@ -194,23 +193,27 @@ test("both walks report no drift when sources, runtime/*.mjs, requiredPaths, and
 	}
 });
 
-test("required package paths include every retained installer and launcher module", () => {
-	const expected = [
+test("required package paths name no retired launcher installer, updater or distribution module", () => {
+	for (const relativePath of [
 		"scripts/installer-runner.mjs",
 		"scripts/installer-preflight.mjs",
 		"scripts/installer-probes.mjs",
-		"scripts/installer-downloads.mjs",
 		"scripts/main-channel.mjs",
 		"scripts/installer-windows.mjs",
 		"scripts/installer-windows-artifacts.json",
-		// The bundled install the launcher's startup update still runs.
 		"scripts/bundled-wizard.mjs",
 		"scripts/bundled-install.mjs",
-	];
-	assert.deepEqual([...installerPaths].sort(), [...expected].sort());
-	for (const relativePath of expected) assert.ok(requiredPaths.includes(relativePath), relativePath);
+		"scripts/build-distribution.mjs",
+		"scripts/pi-update.mjs",
+	]) {
+		assert.equal(requiredPaths.includes(relativePath), false, `${relativePath} must no longer be required`);
+	}
+	// What the Pi-managed install still loads: the Engram version lib/gentle-ai-binary.ts
+	// imports, and postinstall's Gentle AI installer with its progress output.
+	const retained = ["scripts/installer-downloads.mjs", "scripts/install-gentle-ai.mjs", "scripts/gentle-ai-installer.mjs", "scripts/download-progress.mjs"];
+	for (const relativePath of retained) assert.ok(requiredPaths.includes(relativePath), relativePath);
 	const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
-	assert.deepEqual(missingRequiredPaths(repositoryRoot, installerPaths), []);
+	assert.deepEqual(missingRequiredPaths(repositoryRoot, retained), []);
 });
 
 test("required package paths include the verifier's preparation helper and probe runner", () => {
