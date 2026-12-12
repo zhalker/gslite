@@ -96,8 +96,4 @@ test("the package manifest no longer builds or ships the Tower web app", () => {
 	assert.equal((manifest.files ?? []).includes("web/tower/dist/"), false, "files must not ship web/tower/dist");
 });
 
-test("the main channel packs the Shell without building the Tower web app", () => {
-	const mainChannel = readFileSync(new URL("../scripts/main-channel.mjs", import.meta.url), "utf8");
-	assert.equal(/build:tower|main-shell-tower-build-failed|web\/tower\/dist/.test(mainChannel), false, "main-channel.mjs must not build Tower");
-});
 

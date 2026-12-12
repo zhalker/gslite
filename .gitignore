@@ -36,4 +36,5 @@ tmp/
 .codegraph/
 
 # Scratch directories written by the herdr activity tests
-odd/work/
+# ODD planning documents stay local: they are working notes, never published.
+odd/
