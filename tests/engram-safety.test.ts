@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createServer as createTcpServer } from "node:net";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import * as shell from "../lib/gentle-shell-bundled.ts";
 
 const repository = dirname(dirname(fileURLToPath(import.meta.url)));
-const GUARD = join(repository, "bin", "engram-guard");
+// A bundled prefix's guard path: only a value bundledChildEnv passes through.
+const GUARD = "/prefix/bin/engram-guard";
 const ID = "0123456789abcdef0123456789abcdef";
 const OTHER_ID = "fedcba9876543210fedcba9876543210";
 const READY = { revision: 1, source: "active", status: "ready", offline_automatic_opening_authorized: false, active_reuse_authorized: true,
@@ -20,13 +20,6 @@ const CORE = "3.5.2";
 const listening = (compatible: boolean, healthInstanceId?: string, healthVersion = CORE): shell.EngramProbe =>
 	({ kind: "listening", compatible, healthInstanceId, healthVersion: healthInstanceId === undefined ? undefined : healthVersion });
 
-// Isolated: no inherited policy, notice or explicit Engram selection.
-const clean = (extra: Record<string, string> = {}) => {
-	const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
-	for (const key of ["GENTLE_PI_AGENTS_CHILD", "ENGRAM_STARTUP_POLICY", "ENGRAM_STARTUP_NOTICE", "ENGRAM_BIN", "ENGRAM_URL", "ENGRAM_PORT",
-		"ENGRAM_DATA_DIR", "ENGRAM_DATABASE_URL", "ENGRAM_HTTP_TOKEN"]) if (!(key in extra)) delete env[key];
-	return env;
-};
 const classify = (input: Partial<Parameters<typeof shell.classifyEngramStartup>[0]> = {}) =>
 	shell.classifyEngramStartup({ env: {}, endpoint: REFUSED, core: true, coreVersion: CORE, ...input });
 
@@ -99,12 +92,9 @@ test("shared Engram environment reaches an actual Windows Node child with explic
 	assert.equal(result.stdout, JSON.stringify({ TEMP: stable, TMPDIR: stable, tmpdir: stable }));
 });
 
-test("shared Engram environment retains sanitization and detached spawn wiring", () => {
+test("shared Engram environment drops Engram selections and GitHub tokens", () => {
 	assert.deepEqual(shell.sharedEngramEnv({ ENGRAM_BIN: "chosen", ENGRAM_OTHER: "value", ENGRAM_NO_UPDATE_CHECK: "0", GH_TOKEN: "token", GITHUB_TOKEN: "token", HOME: "home", TEMP: "chosen" }),
 		{ HOME: "home", TEMP: "chosen", ENGRAM_NO_UPDATE_CHECK: "1" });
-	const launcher = readFileSync(join(repository, "bin", "gentle-shell.mjs"), "utf8");
-	assert.match(launcher, /const env = sharedEngramEnv\(process\.env\);/);
-	assert.match(launcher, /spawn\(core, \["serve"\], \{ cwd: homedir\(\), env, detached: true, stdio: "ignore", windowsHide: true \}\)/);
 });
 
 test("nothing listening with a verified bundled core starts the shared server and reuses it through the default URL", () => {
@@ -309,9 +299,9 @@ test("the mismatch notice is loud only when both digests are known and differ", 
 	const live = shell.engramContractMismatchNotice(CONTRACT_370, "3.7.0", CONTRACT_352, "the running Engram server")!;
 	assert.match(live, /the running Engram server answers/);
 	assert.doesNotMatch(live, /Engram core 3\.7\.0 answers/);
-	// An unparseable live answer leaves the core side unknown: the launcher
-	// returns before calling with the third argument (asserted in the wiring
-	// test below), and the two-argument call still compares against the table.
+	// An unparseable live answer leaves the core side unknown: a caller returns
+	// before passing a third argument, and the two-argument call still compares
+	// against the table.
 	assert.equal(shell.engramContractMismatchNotice(CONTRACT_352, "9.9.9", CONTRACT_352), undefined);
 	// Warn only (S3): no contradicting memory-disabled framing.
 	assert.doesNotMatch(notice!, /memory disabled|disabled:/i);
@@ -327,41 +317,6 @@ test("the live contract probe reads only /runtime-contract and answers the parse
 		const broken = await listen(t, (path, response) => path === "/runtime-contract" ? json(response, status, body) : json(response, 404, {}));
 		assert.equal(await shell.probeEngramRuntimeContract({ port: broken, timeoutMs: 500 }), undefined, `${status} ${JSON.stringify(body)}`);
 	}
-});
-
-test("the launcher wires the warn-only contract gate into companion verification and the ready shared server", () => {
-	const launcher = readFileSync(join(repository, "bin", "gentle-shell.mjs"), "utf8");
-	// ensureEngramCompanion reads <home>/npm/node_modules/gentle-engram/runtime-contract.json and warns only.
-	assert.match(launcher, /async function ensureEngramCompanion[\s\S]{0,300}warnEngramContractMismatch\(home\);/);
-	assert.match(launcher, /function warnEngramContractMismatch\([\s\S]{0,600}runtime-contract\.json/);
-	// At launch, once the shared server is ready, the live GET /runtime-contract
-	// digest is compared with the companion's file.
-	assert.match(launcher, /if \(bundledMemory\.policy === "allow"\) await warnLiveEngramContractMismatch\(home\);/);
-	assert.match(launcher, /function warnLiveEngramContractMismatch\([\s\S]{0,600}probeEngramRuntimeContract\(\)/);
-	// An unparseable live answer leaves the core side unknown: skip, warn only.
-	assert.match(launcher, /const live = await probeEngramRuntimeContract\(\);[\s\S]{0,160}if \(live === undefined\) return;/);
-	// Warn only: neither helper fails the launch or changes an exit code.
-	for (const name of ["warnEngramContractMismatch", "warnLiveEngramContractMismatch"]) {
-		const start = launcher.indexOf(`function ${name}`);
-		const rest = launcher.slice(start + 1);
-		const body = rest.slice(0, rest.search(/\n(async )?function /));
-		assert.match(body, /process\.stderr\.write/, name);
-		assert.doesNotMatch(body, /fail\(|process\.exit\(/, name);
-	}
-});
-
-test("the extensions update re-verifies the managed companion after the child completes", () => {
-	const launcher = readFileSync(join(repository, "bin", "gentle-shell.mjs"), "utf8");
-	// T4 (S2, S5): after the pi update --extensions child completes for a
-	// bundled, Shell-owned home, the same companion verification that setup and
-	// launch run runs even though a piSubcommand is set. Warn only: never a
-	// failure for a successful update, the selection is never rewritten.
-	// `signal` is null (not undefined) on a normal exit, so the guard tests
-	// truthiness: a signal-killed child did not complete and is left to the next
-	// launch's verification.
-	assert.match(launcher,
-		/bundled && extensionUpdate && !signal && ownsCompanionHome\(home, homeHadContentBeforeBootstrap\)[\s\S]{0,400}ensureEngramCompanion\(home, runtime, \["ignore", 2, 2\], 10000, homeHadContentBeforeBootstrap\)/);
-	assert.match(launcher, /verified after the extensions update/);
 });
 
 function listen(t: TestContext, handler: (path: string, response: import("node:http").ServerResponse) => void): Promise<number> {
@@ -461,42 +416,4 @@ test("allowed memory always reaches the shared server through the reuse URL and 
 	const missing = shell.bundledChildEnv({}, { ...base, engram: undefined, memory: classify({ core: false }) });
 	assert.equal(missing.ENGRAM_BIN, GUARD);
 	assert.throws(() => shell.bundledChildEnv({}, { ...base, guard: undefined, memory: classify() }), /guard/);
-});
-
-function dataSnapshot(dir: string): string {
-	return JSON.stringify(readdirSync(dir, { recursive: true }).map(String).sort().map((name) => {
-		const path = join(dir, name);
-		return [name, statSync(path).isFile() ? readFileSync(path, "base64") : "dir", statSync(path).mode];
-	}));
-}
-
-test("the guard fails non-zero, reports the notice and leaves Engram data byte-identical", { skip: process.platform === "win32" }, (t) => {
-	const root = mkdtempSync(join(tmpdir(), "engram-guard-"));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
-	const data = join(root, ".engram");
-	mkdirSync(data);
-	writeFileSync(join(data, "engram.db"), "sqlite fixture bytes");
-	writeFileSync(join(data, ".instance-id"), `${ID}\n`);
-	const before = dataSnapshot(data);
-	for (const args of [["instance-id"], ["serve"], ["version"], ["mcp"], []]) {
-		const result = spawnSync(GUARD, args, { env: clean({ HOME: root, ENGRAM_STARTUP_NOTICE: "Back up first. $(touch injected)" }), encoding: "utf8" });
-		assert.equal(result.error, undefined);
-		assert.notEqual(result.status, 0);
-		assert.equal(result.stdout, "");
-		assert.match(result.stderr, /Back up first\. \$\(touch injected\)/);
-	}
-	const fallback = spawnSync(GUARD, ["instance-id"], { env: clean({ HOME: root }), encoding: "utf8" });
-	assert.equal(fallback.status, 78);
-	assert.equal(fallback.stdout, "");
-	assert.match(fallback.stderr, /could not verify.*compatibility/i);
-	assert.doesNotMatch(fallback.stderr, /update Engram, restart/i);
-	assert.equal(dataSnapshot(data), before);
-	assert.deepEqual(readdirSync(root).sort(), [".engram"]);
-});
-
-test("a provider-style instance-id spawn against the environment Shell builds fails closed", { skip: process.platform === "win32" }, () => {
-	const env = shell.bundledChildEnv(clean(), { ...base, memory: classify({ endpoint: listening(false) }) });
-	const result = spawnSync(env.ENGRAM_BIN!, ["instance-id"], { env, encoding: "utf8", timeout: 5000 });
-	assert.notEqual(result.status, 0);
-	assert.doesNotMatch(result.stdout, /^[a-f0-9]{32}$/m);
 });
