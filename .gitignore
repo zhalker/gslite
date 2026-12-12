@@ -1,0 +1,39 @@
+node_modules/
+dist/
+*.log
+*.tsbuildinfo
+.DS_Store
+
+# Local environment and credentials
+.env
+auth.json
+
+# Editor files
+.vscode/
+.zed/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local Pi runtime state
+.pi/
+.pi-lens/
+.atl/
+.gentle-ai/
+.npm/
+coverage/
+
+# Local subagent scratch/output artifacts
+context.md
+plan.md
+research.md
+progress.md
+meta-prompt.md
+tmp/
+
+# CodeGraph index (recreated by pi on session start)
+.codegraph/
+
+# Scratch directories written by the herdr activity tests
+odd/work/
