@@ -203,7 +203,8 @@ test("verify-package-files no longer requires the web installer paths", () => {
 
 test("`pi install` stays the documented installation path", () => {
 	const reference = read("docs/readme-reference.md");
-	assert.match(reference, /pi install npm:gentle-pi/, "pi install stays the documented installation path");
+	const manifest = JSON.parse(read("package.json"));
+	assert.ok(reference.includes(`pi install npm:${manifest.name}`), "pi install stays the documented installation path");
 	assert.doesNotMatch(reference, /install-wizard\.md/, "the web installer path is no longer documented");
 	assert.doesNotMatch(reference, /## gentle-shell launcher/, "the launcher's own reference section is gone");
 });
