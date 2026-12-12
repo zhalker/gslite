@@ -37,7 +37,7 @@ Desktop clients talk to Pi in RPC mode through the `gentle-desktop-rpc` extensio
 ## Documentation
 
 - [`docs/gentle-shell.md`](docs/gentle-shell.md) — the technical reference.
-- [`docs/readme-reference.md`](docs/readme-reference.md) — the long-form reference the technical documentation points to.
+- [`docs/readme-reference.md#organic-driven-development`](docs/readme-reference.md#organic-driven-development) — the long-form reference, starting with the ODD protocol.
 - [`docs/desktop-rpc.md`](docs/desktop-rpc.md) — the Desktop RPC surface.
 - [`docs/permission-modes.md`](docs/permission-modes.md) — normal, auto and YOLO permissions.
 - [`docs/review-integration.md`](docs/review-integration.md) — native review.

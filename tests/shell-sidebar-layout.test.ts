@@ -50,9 +50,11 @@ test("the rail Status keeps its section order and opaque integration text in bot
 			cwd: "/project", branch: "main", dirty: 2, sessionName: "session",
 			modelId: "model", effort: "high", contextPercent: 45, contextWindow: 1000,
 			costTotal: 1, subscription: false, usage: undefined, statuses: ["opaque integration"],
-		}, painted, 46);
+		}, painted, 46, undefined, undefined, { session: true });
 		const text = lines.join("\n");
-		assert.ok(text.indexOf("CHANGES") >= 0 && text.indexOf("CHANGES") < text.indexOf("INTEGRATIONS"), `${style}: Changes before Integrations`);
+		assert.ok(text.indexOf("SESSION") >= 0 && text.indexOf("SESSION") < text.indexOf("INTEGRATIONS"), `${style}: Session before Integrations`);
+		// gslite retired the rail Changes section: a dirty tree adds no section.
+		assert.doesNotMatch(text, /CHANGES/);
 		assert.match(text, /opaque integration/);
 		assert.doesNotMatch(text, /Branch|Usage/);
 	}
@@ -1031,7 +1033,8 @@ test("upper headers add one rail-local inset without moving the conversation or 
 		const status = renderShellSidebarBar({
 			cwd: "/project", branch: "main", dirty: 0, sessionName: undefined,
 			modelId: "model", effort: "high", contextPercent: 45, contextWindow: 1000,
-			costTotal: 1, subscription: false, usage: undefined, statuses: ["one", "two", "three", "four", "five"],
+			// Taller than the 8-row frame, so the rail scrolls and clips its last row.
+			costTotal: 1, subscription: false, usage: undefined, statuses: ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"],
 		}, painted, 48);
 		sidebarPart(f.tui, "footer", {
 			surface: "panel",

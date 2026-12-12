@@ -28,7 +28,8 @@ const PREFIXED_NAMES: Record<string, string> = {
 
 // gentle-pi-owned skills that gentle-ai does not install keep their own
 // gentle- namespace, so they need no gentle-ai- prefix to avoid a collision.
-const UNPREFIXED_DIRS = ["gentle-ai", "design"];
+// (gslite removed skills/design with Gentle Design; gentle-ui-design remains.)
+const UNPREFIXED_DIRS = ["gentle-ai", "gentle-ui-design"];
 
 for (const [dir, expectedName] of Object.entries(PREFIXED_NAMES)) {
 	test(`skills/${dir}/SKILL.md frontmatter name is prefixed`, () => {
