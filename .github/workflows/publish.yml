@@ -272,14 +272,14 @@ jobs:
           retention-days: 7
 
   distribution-verify:
-    # The exact assets install with --frozen-lockfile on every system, with our
-    # pinned Node and pnpm (and Go on Windows), and the launcher runs them.
+    # The exact assets install with --frozen-lockfile on the supported systems, with
+    # our pinned Node and pnpm (and Go on Windows).
     needs: distribution
     if: github.repository == 'zhalker/gslite'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:

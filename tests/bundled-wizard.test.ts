@@ -48,29 +48,29 @@ function fakeDownload(files: Record<string, string | number | Error>) {
 test("fetchDistribution reads the asset pair of v<version> and tells published, missing, unavailable and rejected apart", async () => {
 	assert.equal(DISTRIBUTION_RELEASES, "https://github.com/Gentleman-Programming/gentle-shell/releases/download");
 	const asset = distributionAsset(manifest, lockfile);
-	const both = fakeDownload({ "gentle-shell-distribution.json": asset, "gentle-shell-distribution-lock.yaml": lockfile });
+	const both = fakeDownload({ "gslite-distribution.json": asset, "gslite-distribution-lock.yaml": lockfile });
 	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: both.download }), published);
-	assert.deepEqual(both.seen.map((descriptor) => descriptor.url), [`${DISTRIBUTION_RELEASES}/v4.1.0/gentle-shell-distribution.json`,
-		`${DISTRIBUTION_RELEASES}/v4.1.0/gentle-shell-distribution-lock.yaml`]);
+	assert.deepEqual(both.seen.map((descriptor) => descriptor.url), [`${DISTRIBUTION_RELEASES}/v4.1.0/gslite-distribution.json`,
+		`${DISTRIBUTION_RELEASES}/v4.1.0/gslite-distribution-lock.yaml`]);
 	assert.deepEqual(both.seen.map((descriptor) => descriptor.maxBytes), [64 * 1024, 8 * 1024 * 1024]);
 	assert.deepEqual(both.seen[0].redirectHosts, ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]);
 	// A release without the assets (v4.0.0 today): the lockfile is not even requested.
-	const missing = fakeDownload({ "gentle-shell-distribution.json": 404 });
+	const missing = fakeDownload({ "gslite-distribution.json": 404 });
 	assert.deepEqual(await fetchDistribution({ version: "4.0.0", download: missing.download }), { status: "missing" });
 	assert.equal(missing.seen.length, 1);
-	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gentle-shell-distribution.json": asset,
-		"gentle-shell-distribution-lock.yaml": 404 }).download }), { status: "missing" });
-	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gentle-shell-distribution.json": new Error("offline") }).download }),
+	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gslite-distribution.json": asset,
+		"gslite-distribution-lock.yaml": 404 }).download }), { status: "missing" });
+	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gslite-distribution.json": new Error("offline") }).download }),
 		{ status: "unavailable" });
-	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gentle-shell-distribution.json": 500 }).download }), { status: "unavailable" });
+	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gslite-distribution.json": 500 }).download }), { status: "unavailable" });
 	// A lockfile whose sha256 is not the recorded one, or another schema, is never installed.
-	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gentle-shell-distribution.json": asset,
-		"gentle-shell-distribution-lock.yaml": `${lockfile}# changed\n` }).download }), { status: "rejected" });
-	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gentle-shell-distribution.json": "{}",
-		"gentle-shell-distribution-lock.yaml": lockfile }).download }), { status: "rejected" });
-	const local = fakeDownload({ "gentle-shell-distribution.json": 404 });
+	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gslite-distribution.json": asset,
+		"gslite-distribution-lock.yaml": `${lockfile}# changed\n` }).download }), { status: "rejected" });
+	assert.deepEqual(await fetchDistribution({ version: "4.1.0", download: fakeDownload({ "gslite-distribution.json": "{}",
+		"gslite-distribution-lock.yaml": lockfile }).download }), { status: "rejected" });
+	const local = fakeDownload({ "gslite-distribution.json": 404 });
 	await fetchDistribution({ version: "4.1.0", base: "http://127.0.0.1:9/assets", download: local.download });
-	assert.equal(local.seen[0].url, "http://127.0.0.1:9/assets/v4.1.0/gentle-shell-distribution.json");
+	assert.equal(local.seen[0].url, "http://127.0.0.1:9/assets/v4.1.0/gslite-distribution.json");
 });
 
 test("download reports the HTTP status and follows a redirect only to an allowed https host", async () => {

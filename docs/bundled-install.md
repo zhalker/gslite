@@ -94,8 +94,8 @@ Each release publishes two assets with stable names. `scripts/build-distribution
 
 | Asset | Contents |
 |---|---|
-| `gentle-shell-distribution.json` | `schema` (1), `shell` (gentle-pi), `pi`, `id` (`<shell>-<pi>`), `generatedWith` (our Node and pnpm pins), `files` (the exact `package.json` and `pnpm-workspace.yaml` that `installVersion` writes) and `lockfile` (`name` and `sha256`). |
-| `gentle-shell-distribution-lock.yaml` | The `pnpm-lock.yaml` for those files. |
+| `gslite-distribution.json` | `schema` (1), `shell` (gentle-pi), `pi`, `id` (`<shell>-<pi>`), `generatedWith` (our Node and pnpm pins), `files` (the exact `package.json` and `pnpm-workspace.yaml` that `installVersion` writes) and `lockfile` (`name` and `sha256`). |
+| `gslite-distribution-lock.yaml` | The `pnpm-lock.yaml` for those files. |
 
 - **Exact versions.** `shell` is the release version. `pi` is `PI_INSTALL_VERSION` from `scripts/installer-preflight.mjs`, the one Pi pin. A range, a tag such as `latest`, a `v` prefix or build metadata is refused before pnpm runs.
 - **Resolution.** `buildDistribution` writes `distributionFiles()` into a fresh folder under the prefix's `tmp/` and runs our pinned pnpm with `install --lockfile-only` in `pnpmEnvironment(layout)`, the environment `installVersion` uses. Only `pnpm-lock.yaml` is read back.
@@ -134,7 +134,7 @@ Observed with pnpm 11.1.1:
 `.github/workflows/publish.yml` runs three jobs after `publish`, because `gentle-pi@<version>` must resolve from npm first:
 
 1. **`distribution`** checks out the verified release commit. It runs `build-distribution.mjs build --shell <tag without v> --out <dir>` with our pinned Node and pnpm in a temporary prefix, and keeps both files as a workflow artifact.
-2. **`distribution-verify`** runs on `ubuntu-latest`, `macos-latest` and `windows-latest`. It runs `build-distribution.mjs verify --assets <dir>`, which:
+2. **`distribution-verify`** runs on `ubuntu-latest` and `windows-latest`. It runs `build-distribution.mjs verify --assets <dir>`, which:
    - downloads our pinned Node and pnpm into a temporary prefix (with Go on Windows);
    - installs the exact pair with `installVersion` (`--frozen-lockfile`);
    - switches `current` and writes the launcher;

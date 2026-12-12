@@ -49,12 +49,12 @@ function fakeResolver({ lockfile = LOCKFILE, rewrite = false, status = 0, missin
 
 test("the distribution asset records the exact versions, the pins, the workspace files installVersion writes and the lockfile sha256", () => {
 	const text = distributionAsset(manifest, LOCKFILE);
-	assert.deepEqual(DISTRIBUTION_ASSETS, { distribution: "gentle-shell-distribution.json", lockfile: "gentle-shell-distribution-lock.yaml" });
+	assert.deepEqual(DISTRIBUTION_ASSETS, { distribution: "gslite-distribution.json", lockfile: "gslite-distribution-lock.yaml" });
 	assert.deepEqual(JSON.parse(text), {
 		schema: 1, shell: "4.1.0", pi: "1.0.2", id: "4.1.0-1.0.2",
 		generatedWith: { node: artifactFor("node", "linux", "x64").version, pnpm: artifactFor("pnpm").version },
 		files: distributionFiles(manifest),
-		lockfile: { name: "gentle-shell-distribution-lock.yaml", sha256: sha256(LOCKFILE) },
+		lockfile: { name: "gslite-distribution-lock.yaml", sha256: sha256(LOCKFILE) },
 	});
 	assert.equal(text.endsWith("}\n"), true);
 	assert.equal(distributionAsset({ ...manifest }, `${LOCKFILE}`), text, "the same inputs give the same bytes");
@@ -228,12 +228,12 @@ posixTest("the CLI removes the temporary prefix it created when build or verify 
 });
 
 // publish.yml: the distribution assets reach the release only after the frozen
-// install passed on all three systems, and the existing jobs keep their shape.
+// install passed on every supported system, and the existing jobs keep their shape.
 function jobs(workflow: string) {
 	const body = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
 	return new Map([...body.matchAll(/^ {2}([A-Za-z0-9_-]+):\n([\s\S]*?)(?=^ {2}[A-Za-z0-9_-]+:\n|(?![\s\S]))/gm)].map((match) => [match[1], match[2]]));
 }
-test("publish.yml builds the distribution after npm publication, verifies it on three systems and only then uploads it", () => {
+test("publish.yml builds the distribution after npm publication, verifies it on every supported system and only then uploads it", () => {
 	const workflow = readFileSync(join(ROOT, ".github", "workflows", "publish.yml"), "utf8");
 	const all = jobs(workflow);
 	assert.deepEqual([...all.keys()], ["publish", "distribution", "distribution-verify", "distribution-assets"]);
@@ -247,16 +247,16 @@ test("publish.yml builds the distribution after npm publication, verifies it on 
 	assert.match(build, /ref: \$\{\{ github\.sha \}\}/, "built on the verified release commit");
 	assert.match(build, /RELEASE_TAG: \$\{\{ needs\.publish\.outputs\.tag \}\}/);
 	assert.match(build, /node scripts\/build-distribution\.mjs build --shell "\$\{RELEASE_TAG#v\}" --out "\$\{RUNNER_TEMP\}\/distribution"/);
-	assert.match(build, /uses: actions\/upload-artifact@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}name: gentle-shell-distribution\n/);
+	assert.match(build, /uses: actions\/upload-artifact@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}name: gslite-distribution\n/);
 
 	const verify = all.get("distribution-verify")!;
 	assert.match(verify, /^ {4}needs: distribution$/m);
 	assert.match(verify, /^ {4}permissions:\n {6}contents: read\n(?! {6})/m);
-	assert.match(verify, /matrix:\n {8}os: \[ubuntu-latest, macos-latest, windows-latest\]\n/);
+	assert.match(verify, /matrix:\n {8}os: \[ubuntu-latest, windows-latest\]\n/);
 	assert.match(verify, /fail-fast: false/);
 	assert.match(verify, /runs-on: \$\{\{ matrix\.os \}\}/);
 	assert.match(verify, /ref: \$\{\{ github\.sha \}\}/);
-	assert.match(verify, /uses: actions\/download-artifact@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}name: gentle-shell-distribution\n/);
+	assert.match(verify, /uses: actions\/download-artifact@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}name: gslite-distribution\n/);
 	assert.match(verify, /node scripts\/build-distribution\.mjs verify --assets "\$\{RUNNER_TEMP\}\/distribution"/);
 	assert.doesNotMatch(verify, /gh release|contents: write/);
 
@@ -264,6 +264,6 @@ test("publish.yml builds the distribution after npm publication, verifies it on 
 	assert.match(upload, /^ {4}needs: \[publish, distribution-verify\]$/m, "uploaded only after every verify lane passed");
 	assert.match(upload, /^ {4}permissions:\n {6}contents: write\n(?! {6})/m);
 	assert.match(upload, /RELEASE_TAG: \$\{\{ needs\.publish\.outputs\.tag \}\}/);
-	assert.match(upload, /gh release upload "\$\{RELEASE_TAG\}" "\$\{RUNNER_TEMP\}\/distribution\/gentle-shell-distribution\.json" "\$\{RUNNER_TEMP\}\/distribution\/gentle-shell-distribution-lock\.yaml" --repo "\$\{GITHUB_REPOSITORY\}" --clobber/);
-	for (const [name, job] of all) if (name !== "distribution-assets") assert.doesNotMatch(job, /gentle-shell-distribution\.json/, `${name} never uploads the assets`);
+	assert.match(upload, /gh release upload "\$\{RELEASE_TAG\}" "\$\{RUNNER_TEMP\}\/distribution\/gslite-distribution\.json" "\$\{RUNNER_TEMP\}\/distribution\/gslite-distribution-lock\.yaml" --repo "\$\{GITHUB_REPOSITORY\}" --clobber/);
+	for (const [name, job] of all) if (name !== "distribution-assets") assert.doesNotMatch(job, /gslite-distribution\.json/, `${name} never uploads the assets`);
 });

@@ -602,12 +602,12 @@ function versionsOf(manifest) {
  */
 export function distributionFiles(manifest) {
 	const { shell, pi } = versionsOf(manifest);
-	const project = { name: "gentle-shell-distribution", version: shell, private: true, dependencies: { "gentle-pi": shell, "@earendil-works/pi-coding-agent": pi } };
+	const project = { name: "gslite-distribution", version: shell, private: true, dependencies: { "gentle-pi": shell, "@earendil-works/pi-coding-agent": pi } };
 	return { "package.json": `${JSON.stringify(project, null, "\t")}\n`, "pnpm-workspace.yaml": "allowBuilds:\n  gentle-pi: true\nstrictDepBuilds: false\n" };
 }
 
 /** The two release assets (T1b), under stable names. */
-export const DISTRIBUTION_ASSETS = Object.freeze({ distribution: "gentle-shell-distribution.json", lockfile: "gentle-shell-distribution-lock.yaml" });
+export const DISTRIBUTION_ASSETS = Object.freeze({ distribution: "gslite-distribution.json", lockfile: "gslite-distribution-lock.yaml" });
 const DISTRIBUTION_SCHEMA = 1;
 const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 /** The distribution asset text: the exact versions, the pinned Node and pnpm
