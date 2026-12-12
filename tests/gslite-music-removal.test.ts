@@ -11,13 +11,8 @@ test("the music extension and its guide step are absent", () => {
 	assert.equal(GUIDE_STEPS.some((step) => step.command === "gentle:music"), false);
 });
 
-test("the residual music and uv provisioning symbols are absent from the installer scripts", () => {
-	const bundled = read("scripts/bundled-install.mjs");
-	for (const symbol of ["installMusicPlayer", "ensureUv", "uvExecutable", "musicEnvironment", "installedMusicPlayer", "MUSIC_PLAYER_ARCHIVE", "MUSIC_PYTHON", "MUSIC_MARKER", "musicSpec", "gentleStream", "uvDir", "uvPinVersion"]) {
-		assert.equal(bundled.includes(symbol), false, `scripts/bundled-install.mjs still carries ${symbol}`);
-	}
-	assert.doesNotMatch(bundled, /gentle:music|gentle-stream|pyfluidsynth|\buv\b|\bmusic\b/, "scripts/bundled-install.mjs must not reference the music offer or uv");
-
+test("no installer module carries the music or uv provisioning any more", () => {
+	for (const path of ["scripts/bundled-install.mjs", "scripts/bundled-wizard.mjs", "scripts/installer-runner.mjs"]) assert.equal(existsSync(new URL(`../${path}`, import.meta.url)), false, `${path} is retired`);
 	const downloads = read("scripts/installer-downloads.mjs");
 	for (const symbol of ["uvPinVersion", "astral-sh/uv", 'name === "uv"']) {
 		assert.equal(downloads.includes(symbol), false, `scripts/installer-downloads.mjs still carries ${symbol}`);
@@ -25,13 +20,8 @@ test("the residual music and uv provisioning symbols are absent from the install
 	assert.doesNotMatch(downloads, /uv-\w+\.tar\.gz|uv\.version|uv\.redirectHosts/, "scripts/installer-downloads.mjs must not pin the uv release");
 });
 
-test("the retained download helpers and installer functions still exist", () => {
+test("the retained installer module still exports the Engram pin", () => {
 	const downloads = read("scripts/installer-downloads.mjs");
-	for (const symbol of ["export function artifactFor", "export async function download", "export async function verifiedDownload", "export async function acquireGo", "export function installedGo", "export const engramPinVersion", "export const goPinVersion", "export function compatibleEngine", "export function nodeRequirementSatisfied", "export function pinnedPnpmCompatible"]) {
-		assert.ok(downloads.includes(symbol), `scripts/installer-downloads.mjs must still export ${symbol}`);
-	}
-	const bundled = read("scripts/bundled-install.mjs");
-	for (const symbol of ["export function prefixLayout", "export async function ensureRuntime", "export async function ensureEngram", "export async function installVersion", "export function distributionFiles", "export function pnpmEnvironment", "export function nodeExecutable", "export function engramExecutable", "export async function publishedPi", "export async function upgradeBundled"]) {
-		assert.ok(bundled.includes(symbol), `scripts/bundled-install.mjs must still export ${symbol}`);
-	}
+	assert.ok(downloads.includes("export const engramPinVersion"), "scripts/installer-downloads.mjs must still export engramPinVersion");
+	assert.doesNotMatch(downloads, /export function artifactFor|export async function download\b/, "the standalone download machinery is retired");
 });

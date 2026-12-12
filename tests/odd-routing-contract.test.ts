@@ -273,7 +273,11 @@ test("user documentation shows recovery and candidate-level consent without clai
 		"Static prompt tests",
 		"autonomous",
 	]);
-	assert.ok(read("README.md").includes("#organic-driven-development"));
+	// The gslite README names ODD and deep-links the section the reference
+	// carries above, so a reader lands on it instead of hunting for it.
+	const readme = read("README.md");
+	assert.ok(readme.includes("Organic Driven Development"));
+	assert.ok(readme.includes("(docs/readme-reference.md#organic-driven-development)"), "the README deep-links the ODD section of the reference");
 });
 
 
