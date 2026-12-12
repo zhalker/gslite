@@ -83,9 +83,7 @@ test("installation as a Pi package stays structurally intact", () => {
 		"runtime/gentle-ai-binary.mjs",
 		"runtime/gentle-shell-bundled.mjs",
 		"runtime/child-package-injection.mjs",
-		"scripts/main-channel.mjs",
 		"scripts/installer-downloads.mjs",
-		"scripts/bundled-install.mjs",
 	]) {
 		assert.equal(exists(path), true, `${path} must stay`);
 	}
@@ -187,17 +185,17 @@ test("verify-package-files no longer requires the web installer paths", () => {
 	]) {
 		assert.equal(requiredPaths.includes(path), false, `${path} must no longer be required`);
 	}
+	assert.equal(requiredPaths.includes("scripts/installer-downloads.mjs"), true, "the retained download pins stay required");
 	for (const path of [
 		"scripts/installer-runner.mjs",
 		"scripts/installer-preflight.mjs",
 		"scripts/installer-probes.mjs",
-		"scripts/installer-downloads.mjs",
 		"scripts/installer-windows.mjs",
 		"scripts/bundled-wizard.mjs",
 		"scripts/bundled-install.mjs",
 		"scripts/main-channel.mjs",
 	]) {
-		assert.equal(requiredPaths.includes(path), true, `${path} stays required for the Pi-managed install and main channel`);
+		assert.equal(requiredPaths.includes(path), false, `${path} is retired with the standalone launcher`);
 	}
 });
 
