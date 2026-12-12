@@ -7,26 +7,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(fileURLToPath(new URL("..", import.meta.url)));
 
-// Shared installer modules and artifacts the package still ships. The web
-// installer wizard (bin/gentle-shell-install.mjs, scripts/installer-server.mjs,
-// assets/install-wizard/ and the bootstrap scripts) was retired in phase 2, and
-// the standalone launcher in phase 3; the retained installer runner, preflight,
-// probes, downloads, windows helpers, bundled wizard and bundled install serve
-// the Pi-managed install and main channel.
-export const installerPaths = Object.freeze([
-  "scripts/installer-runner.mjs",
-  "scripts/installer-preflight.mjs",
-  "scripts/installer-probes.mjs",
-  "scripts/installer-downloads.mjs",
-  "scripts/main-channel.mjs",
-  "scripts/installer-windows.mjs",
-  "scripts/installer-windows-artifacts.json",
-  "scripts/bundled-wizard.mjs",
-  "scripts/bundled-install.mjs",
-]);
-
+// The standalone launcher, its web and bundled installers, its updater, the
+// main channel and the release distribution were retired, so the package ships
+// none of their modules. scripts/installer-downloads.mjs stays only for the
+// Engram version lib/gentle-ai-binary.ts imports.
 export const requiredPaths = [
-  ...installerPaths,
+  "scripts/installer-downloads.mjs",
   "extensions/gentle-notifications.ts",
   "lib/notification-events.ts",
   "lib/notification-policy.ts",

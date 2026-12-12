@@ -264,8 +264,15 @@ test("every workflow script invocation points at a script that exists", () => {
 	}
 	const workflow = readFileSync(join(PACKAGE_ROOT, ".github", "workflows", "publish.yml"), "utf8");
 	assert.doesNotMatch(workflow, /^ {2}installers:$/m, "the installer release job is retired with the web installer");
-	assert.match(workflow, /^ {4}outputs:\n {6}tag: \$\{\{ steps\.release\.outputs\.tag \}\}$/m, "publish exports its verified tag");
-	const publish = workflow.match(/^ {2}publish:\n([\s\S]*?)(?=^ {2}[A-Za-z0-9_-]+:\n)/m)?.[1];
+	// The release distribution built, verified and attached the retired launcher's
+	// install assets: npm publication is the only release job left.
+	for (const job of ["distribution", "distribution-verify", "distribution-assets"]) {
+		assert.doesNotMatch(workflow, new RegExp(`^ {2}${job}:$`, "m"), `the ${job} release job is retired with the launcher`);
+	}
+	assert.doesNotMatch(workflow, /build-distribution|gslite-distribution/, "no release step builds or attaches distribution assets");
+	const jobs = workflow.slice(workflow.indexOf("\njobs:\n"));
+	assert.deepEqual([...jobs.matchAll(/^ {2}([A-Za-z0-9_-]+):$/gm)].map((match) => match[1]), ["publish"]);
+	const publish = workflow.match(/^ {2}publish:\n([\s\S]*)$/m)?.[1];
 	assert.ok(publish);
 	assert.doesNotMatch(publish, /contents: write/, "the npm publication job keeps read-only contents");
 });

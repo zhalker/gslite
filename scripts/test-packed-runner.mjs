@@ -11,6 +11,9 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+// The published identity is the manifest's, so a rename cannot leave this runner
+// pinning a package name the tarball no longer carries.
+const PACKAGE_NAME = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).name;
 const MAX_NPM_OUTPUT_BYTES = 1024 * 1024;
 const MAX_UNHOOKED_REPORT_BYTES = 1024;
 const MAX_SDK_LIFECYCLE_CHILD_REPORT_BYTES = 2048;
@@ -650,7 +653,7 @@ async function testHookedPackedRunner() {
 	assert.deepEqual(readdirSync(agentHome), ["settings.json"]);
 	assert.deepEqual(readdirSync(piAgentHome), []);
 	assert.equal(existsSync(join(installDirectory, ".pi", "settings.json")), false);
-	const packageRoot = join(installDirectory, "node_modules", "gentle-pi");
+	const packageRoot = join(installDirectory, "node_modules", ...PACKAGE_NAME.split("/"));
 	assert.ok(existsSync(join(packageRoot, "scripts", "install-tui-mode-setting.mjs")));
 	const { nativeReviewAbandonAuthorization } = await import(pathToFileURL(join(packageRoot, "runtime", "native-review-cli.mjs")).href);
 	const abandonAuthorization = nativeReviewAbandonAuthorization({
@@ -695,7 +698,7 @@ async function testHookedPackedRunner() {
 	const decoded = decodeReviewCapabilitiesV2(capabilities, executableDigest);
 	if (decoded.contract !== "gentle-ai.review-integration/v2" || decoded.packageVersion !== versions[0].name.slice(1)) throw new Error("package-local Gentle AI returned incompatible capabilities");
 	const packageManifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
-		process.stdout.write(`packed package E2E passed (gentle-pi ${packageManifest.version ?? "unknown"}; Gentle AI ${decoded.packageVersion ?? "unknown"})\n`);
+		process.stdout.write(`packed package E2E passed (${PACKAGE_NAME} ${packageManifest.version ?? "unknown"}; Gentle AI ${decoded.packageVersion ?? "unknown"})\n`);
 	} finally {
 		rmSync(temporary, { recursive: true, force: true });
 	}
@@ -821,7 +824,7 @@ export function validateWindowsStartupTimingMachinePaths(delta, operations = { l
 function assertPackResult(packed, packDirectory, receipt) {
 	selectUnhookedCheck(receipt, "pack-metadata");
 	const [entry] = normalizeNpmPackResult(packed);
-	if (entry.name !== "gentle-pi" || typeof entry.filename !== "string" || entry.filename !== basename(entry.filename)) throw new Error("npm pack returned an unsafe package identity");
+	if (entry.name !== PACKAGE_NAME || typeof entry.filename !== "string" || entry.filename !== basename(entry.filename)) throw new Error("npm pack returned an unsafe package identity");
 	if (typeof entry.integrity !== "string" || !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(entry.integrity)) throw new Error("npm pack did not report a sha512 integrity");
 	const tarball = resolve(packDirectory, entry.filename);
 	if (!isWithin(packDirectory, tarball)) throw new Error("npm pack tarball escapes the owned pack directory");
