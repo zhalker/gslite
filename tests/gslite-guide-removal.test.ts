@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 
 const root = new URL("../", import.meta.url);
@@ -12,9 +12,6 @@ test("the guided tour is gone", () => {
 });
 
 test("nothing left registers the guide command or its banner reminder", () => {
-	for (const path of ["extensions/gentle-guide.ts", "lib/gentle-guide.ts"]) {
-		assert.equal(exists(path), false, `${path} carried the tour`);
-	}
 	const banner = read("extensions/startup-banner.ts");
 	assert.equal(banner.includes("gentle:guide"), false, "the banner must not offer the tour");
 	assert.equal(/GUIDE_REMINDER|GUIDE_COMMAND/.test(banner), false, "the banner must not keep a reminder for a command that no longer exists");
@@ -22,8 +19,14 @@ test("nothing left registers the guide command or its banner reminder", () => {
 	assert.equal(/gentle:guide|Guided tour/.test(palette), false, "the palette must not list the tour");
 });
 
-test("no source file imports the removed guide module", () => {
+test("no source file imports or names the removed guide module", () => {
+	// A static import is not the only way back in: the deleted tests loaded this
+	// module with `await import(...)`, so the guard matches both forms, either
+	// quote, and the module identifiers themselves.
+	const specifier = /import\(\s*["'][^"']*gentle-guide(?:\.ts)?["']\s*\)|from\s+["'][^"']*gentle-guide(?:\.ts)?["']/;
+	const identifier = /GUIDE_STEPS|GUIDE_REMINDER|GUIDE_TOOL_ROUTE/;
 	const offenders: string[] = [];
+	const shipped: string[] = [];
 	for (const dir of ["extensions", "lib", "scripts", "tests"]) {
 		const folder = new URL(`../${dir}/`, import.meta.url);
 		if (!existsSync(folder)) continue;
@@ -32,11 +35,15 @@ test("no source file imports the removed guide module", () => {
 			const path = `${dir}/${name.split("\\").join("/")}`;
 			if (path === "tests/gslite-guide-removal.test.ts") continue;
 			const source = read(path);
-			if (/from "\.[./]*[^"]*gentle-guide(\.ts)?"/.test(source) || /GUIDE_STEPS/.test(source))
-				offenders.push(path);
+			if (specifier.test(source)) offenders.push(`${path} imports it`);
+			else if (identifier.test(source)) offenders.push(`${path} names it`);
+			if (dir === "extensions" || dir === "lib") {
+				if (/gentle:guide|gentle_guide/.test(source)) shipped.push(path);
+			}
 		}
 	}
-	assert.deepEqual(offenders, [], "no file may import the removed guide module");
+	assert.deepEqual(offenders, [], "no file may import or name the removed guide module");
+	assert.deepEqual(shipped, [], "no shipped module may mention the tour");
 });
 
 test("the retained palette and banner still work", () => {

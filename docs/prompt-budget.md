@@ -32,7 +32,6 @@ The assembly budget excludes other extensions' guidelines, other skills, project
 When `codemode` is declared in the primary session, rarely used or state-bound tools leave the per-turn declarations through each tool's `prepareLoadout` hook (`lib/hidden-tools.ts`, the same `hiddenDeclarations` projection as the RDD-off review loadout). They stay registered and active, so a codemode script calls them as `tools.<name>(args)`, and the system prompt gains one short route sentence per group:
 
 - `orchestrator_list`, `orchestrator_consult`, `orchestrator_send_message`: always while codemode is declared.
-- `gentle_guide`: always while codemode is declared.
 
 Without `codemode` (Pi's default when no MCP server or `defaultTools` entry activates it), every tool stays a direct declaration and no route sentence is added; `tool_search` alone is not treated as a route. Delegated children are unchanged.
 
