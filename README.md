@@ -58,4 +58,4 @@ node --experimental-strip-types --test --test-name-pattern="real RPC accepts a p
 
 ## License and attribution
 
-MIT. This project started from gentle-shell by Mario Zechner and keeps his copyright notice; see [`LICENSE`](LICENSE). Third-party notices are collected in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and stay with their files, for example [`skills/tui-design/NOTICE.md`](skills/tui-design/NOTICE.md).
+MIT. This project started from [gentle-shell](https://github.com/Gentleman-Programming/gentle-shell) by Gentleman Programming (Alan Buscaglia), and keeps the copyright notice of the Pi code that project derives from, Mario Zechner; see [`LICENSE`](LICENSE). Third-party notices are collected in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and stay with their files, for example [`skills/tui-design/NOTICE.md`](skills/tui-design/NOTICE.md).
