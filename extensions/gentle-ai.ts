@@ -13074,7 +13074,14 @@ function createGentleAiExtensionForTesting(
 		}
 		// Reuse only this synchronous authority read; later events must revalidate.
 		const observedProfile: { outcome?: SessionProfileAppendOutcome } = {};
-		readSessionProfileAuthority(ctx.sessionManager, observedProfile);
+		// Resume has no intervening await or startup append. Reuse only this
+		// handler's bound result; no outcome is cached for subsequent events.
+		const resumeOutcome = event.reason === "resume" && profileSession.scope &&
+			profileSession.outcome.status === "persisted" && profileSession.outcome.state.status === "bound" &&
+			sessionProfiles.isCurrent(ctx.sessionManager)
+			? { outcome: profileSession.outcome, ...profileSession.scope }
+			: undefined;
+		readSessionProfileAuthority(ctx.sessionManager, observedProfile, resumeOutcome);
 		if (ctx.hasUI) notifySessionProfileProblem(ctx, observedProfile.outcome);
 		auto.reset();
 		yolo.reset(ctx);

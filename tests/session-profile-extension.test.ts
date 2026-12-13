@@ -397,12 +397,12 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
    t.after(() => next.session.dispose());
    return next.session;
   },
-  async openAtWithBranchReads(file: string) {
+  async openAtWithBranchReads(file: string, reason: "startup" | "resume" | "new" = "startup") {
    const manager = SessionManager.open(file);
    const getBranch = manager.getBranch.bind(manager);
    let reads = 0;
    manager.getBranch = (...args) => { reads++; return getBranch(...args); };
-   const next = await make(manager, { type: "session_start", reason: "startup" }, null);
+   const next = await make(manager, { type: "session_start", reason }, null);
    await bind(next.session);
    t.after(() => next.session.dispose());
    return { session: next.session, reads };
@@ -927,6 +927,35 @@ test("resuming a saved profile avoids redundant authority and warning refreshes"
  // and its warning share one refresh (15 branch reads before the reuse). Raise
  // it only with evidence that a new read is required for correctness.
  assert.ok(reads <= 11, `expected at most 11 branch reads on resume, got ${reads}`);
+});
+
+test("resume reuses a corroborated bound profile without a second refresh", async (t) => {
+ const f = await fixture(t, false, false, "live", { env: {} });
+ f.manager.appendMessage({ role: "user", content: "first", timestamp: 2 });
+ const { session, reads } = await f.openAtWithBranchReads(f.manager.getSessionFile()!, "resume");
+ assert.equal(readSessionProfileBinding(session.sessionManager.getSessionId())?.name, "live");
+ assert.equal(f.notices.some((n) => unreadableRecordNotice.test(n.text)), false);
+ assert.ok(reads <= 5, `expected at most five branch reads on resume, got ${reads}`);
+});
+
+for (const reason of ["startup", "new"] as const) {
+ test(`${reason} retains its independent authority refresh`, async (t) => {
+  const f = await fixture(t, false, false, "live", { env: {} });
+  f.manager.appendMessage({ role: "user", content: "first", timestamp: 2 });
+  const { session, reads } = await f.openAtWithBranchReads(f.manager.getSessionFile()!, reason);
+  assert.equal(readSessionProfileBinding(session.sessionManager.getSessionId())?.name, "live");
+  assert.ok(reads >= 7, `expected the existing authority refresh on ${reason}, got ${reads}`);
+ });
+}
+
+test("resume does not reuse an invalid profile outcome", async (t) => {
+ const f = await fixture(t, false, false, "live", { env: {} });
+ f.manager.appendMessage({ role: "user", content: "first", timestamp: 2 });
+ f.manager.appendCustomEntry(SESSION_PROFILE_CUSTOM_TYPE, { kind: "bind" });
+ const { session, reads } = await f.openAtWithBranchReads(f.manager.getSessionFile()!, "resume");
+ assert.equal(readSessionProfileBinding(session.sessionManager.getSessionId()), undefined);
+ assert.equal(f.notices.filter((n) => unreadableRecordNotice.test(n.text)).length, 1);
+ assert.ok(reads >= 7, `expected a fresh authority read for invalid profile, got ${reads}`);
 });
 
 const unreadableRecordNotice = /^el Gentleman: the session profile record at /;
