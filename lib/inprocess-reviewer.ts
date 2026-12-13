@@ -323,9 +323,12 @@ export function openCodeSessionAttributionHeaders(model: Model<Api>, sessionId: 
 // Own settlement independently of the provider's AbortSignal handling. A timed
 // out provider may continue running; its late fulfillment/rejection is consumed
 // without resuming the reviewer pipeline or authorizing a submission.
-function reviewerDeadline(request: InProcessReviewerRequest) {
+// `sharedEndsAt` is the monotonic instant a fallback chain's single bound
+// expires: the timer then runs only for the remaining time, while refusals
+// still name `request.timeoutMs`, the bound of the whole completion.
+function reviewerDeadline(request: InProcessReviewerRequest, sharedEndsAt?: number) {
 	const controller = new AbortController();
-	const endsAt = performance.now() + request.timeoutMs;
+	const endsAt = sharedEndsAt ?? performance.now() + request.timeoutMs;
 	const interrupted = Symbol("reviewer interrupted");
 	let timedOut = false;
 	let refusal: InProcessReviewerOutcome | undefined;
@@ -344,7 +347,8 @@ function reviewerDeadline(request: InProcessReviewerRequest) {
 	};
 	const onCallerAbort = () => { failure(); };
 	request.signal?.addEventListener("abort", onCallerAbort, { once: true });
-	const timer = setTimeout(() => { timedOut = true; failure(); }, request.timeoutMs);
+	const timer = setTimeout(() => { timedOut = true; failure(); },
+		sharedEndsAt === undefined ? request.timeoutMs : Math.max(0, sharedEndsAt - performance.now()));
 	return {
 		signal: controller.signal,
 		failure,
@@ -464,9 +468,10 @@ const REVIEWER_FALLBACKABLE: ReadonlySet<TerminalErrorCategory> = new Set([
  * One reviewer completion attempt: resolve the model, authenticate, map the
  * routing thinking label, and complete exactly one frozen prompt as a single
  * user message. Never retries, never falls back to another model, never reads
- * process.env — every seam is injected through `deps`.
+ * process.env — every seam is injected through `deps`. A fallback chain passes
+ * its shared deadline as `sharedEndsAt` so no attempt restarts the bound.
  */
-async function runOneInProcessReviewerAttempt(request: InProcessReviewerRequest, deps: InProcessReviewerDeps): Promise<InProcessReviewerOutcome> {
+async function runOneInProcessReviewerAttempt(request: InProcessReviewerRequest, deps: InProcessReviewerDeps, sharedEndsAt?: number): Promise<InProcessReviewerOutcome> {
 	const began = performance.now();
 	let phase: "configuration" | "auth" | "completion" = "configuration";
 	let resolvedModel: Model<Api> | undefined, resolvedAssistant: AssistantMessage | undefined;
@@ -511,7 +516,7 @@ async function runOneInProcessReviewerAttempt(request: InProcessReviewerRequest,
 
 		// Authentication and completion share one monotonic host deadline. Do not
 		// restart its budget after auth or rely on a provider to settle on abort.
-		const deadline = reviewerDeadline(request);
+		const deadline = reviewerDeadline(request, sharedEndsAt);
 		try {
 			let auth: Awaited<ReturnType<InProcessReviewerRegistry["getApiKeyAndHeaders"]>>;
 			try { auth = await deadline.wait(() => {
@@ -682,13 +687,24 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 		seen.add(step.model);
 		chain.push(step);
 	}
+	// `timeoutMs` bounds the whole completion: every attempt shares this one
+	// deadline instead of restarting it, so a chain never outlives the bound.
+	const endsAt = performance.now() + request.timeoutMs;
 	const tried: string[] = [];
+	let previous: InProcessReviewerOutcome | undefined;
 	for (let index = 0; index < chain.length; index += 1) {
 		const step = chain[index]!;
-		const outcome = await runOneInProcessReviewerAttempt(
-			{ ...request, selection: step.model, ...(step.thinking === undefined ? {} : { thinking: step.thinking }) },
-			deps,
-		);
+		if (previous !== undefined && performance.now() >= endsAt) {
+			// The bound expired between attempts: refuse exactly as the deadline
+			// does, keeping the last attempt's facts minus its provider category.
+			const { errorCategory: _category, ...facts } = previous.evidence ?? {};
+			return refuse(INPROCESS_REVIEWER_FAILURE.TIMED_OUT, `Reviewer completion for ${request.routingKey} exceeded its ${request.timeoutMs}ms bound.`,
+				{ ...facts, fallbackTried: tried });
+		}
+		// A step's own thinking applies as configured; an omitted one clears the
+		// primary's setting instead of inheriting it.
+		const outcome = await runOneInProcessReviewerAttempt({ ...request, selection: step.model, thinking: step.thinking }, deps, endsAt);
+		previous = outcome;
 		const category = outcome.kind === "refused" ? outcome.evidence?.errorCategory : undefined;
 		const fallbackable = outcome.kind === "refused" && outcome.code === INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED
 			&& typeof category === "string" && REVIEWER_FALLBACKABLE.has(category as TerminalErrorCategory);
