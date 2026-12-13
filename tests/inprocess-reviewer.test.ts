@@ -1199,3 +1199,172 @@ for (const transport of ["sse", "websocket", "websocket-cached", "auto", undefin
 		});
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Profile fallback chains in the reviewer (#3778): a terminal provider error
+// walks the owner-configured chain step by step; a request-shaped refusal
+// never advances, and an exhausted chain refuses exactly as before (no
+// ambient default: the chain must exist to walk it).
+// ---------------------------------------------------------------------------
+
+function sequenceComplete(results: ReadonlyArray<() => AssistantMessage>): { complete: typeof completeSimple; calls: Model<Api>[] } {
+	const calls: Model<Api>[] = [];
+	const complete = (async (model: Model<Api>, _context: Context, _options?: SimpleStreamOptions) => {
+		calls.push(model);
+		return results[calls.length - 1]?.() ?? assistantText("unexpected extra call");
+	}) as typeof completeSimple;
+	return { complete, calls };
+}
+
+test("a terminal provider error walks the next configured fallback step", async () => {
+	const primary = fakeModel({ provider: "a-bridge", id: "primary-5" });
+	const flash = fakeModel({ provider: "b-nan", id: "flash-3" });
+	const registry = fakeRegistry([primary, flash]);
+	const quotaError = () => assistantText("", { stopReason: "error", errorMessage: "usage limit reached: five_hour limit" });
+	const verdict = () => assistantText("Verdict: pass", { model: "flash-3", provider: "b-nan" });
+	const { complete, calls } = sequenceComplete([quotaError, verdict]);
+	const outcome = await runInProcessReviewer(baseRequest({ selection: "a-bridge/primary-5", fallbacks: [{ model: "b-nan/flash-3" }] }), { registry, complete });
+	assert.equal(outcome.kind, "text");
+	assert.equal(outcome.text, "Verdict: pass");
+	assert.equal(outcome.reviewerModel, "b-nan/flash-3");
+	assert.deepEqual(calls.map((model) => `${model.provider}/${model.id}`), ["a-bridge/primary-5", "b-nan/flash-3"]);
+});
+
+test("an exhausted chain refuses exactly as before, naming the tried steps", async () => {
+	const primary = fakeModel({ provider: "a-bridge", id: "primary-5" });
+	const flash = fakeModel({ provider: "b-nan", id: "flash-3" });
+	const registry = fakeRegistry([primary, flash]);
+	const quotaError = () => assistantText("", { stopReason: "error", errorMessage: "usage limit reached: five_hour limit" });
+	const { complete, calls } = sequenceComplete([quotaError, quotaError]);
+	const outcome = await runInProcessReviewer(baseRequest({ selection: "a-bridge/primary-5", fallbacks: [{ model: "b-nan/flash-3" }] }), { registry, complete });
+	assert.equal(outcome.kind, "refused");
+	assert.equal(outcome.code, INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED);
+	assert.equal(calls.length, 2);
+	assert.deepEqual(outcome.evidence?.fallbackTried, ["a-bridge/primary-5", "b-nan/flash-3"]);
+});
+
+test("a request-shaped refusal never advances the chain", async () => {
+	const primary = fakeModel({ provider: "a-bridge", id: "primary-5" });
+	const flash = fakeModel({ provider: "b-nan", id: "flash-3" });
+	const registry = fakeRegistry([primary, flash]);
+	const tooLong = () => assistantText("", { stopReason: "error", errorMessage: "prompt is too long" });
+	const { complete, calls } = sequenceComplete([tooLong]);
+	const outcome = await runInProcessReviewer(baseRequest({ selection: "a-bridge/primary-5", fallbacks: [{ model: "b-nan/flash-3" }] }), { registry, complete });
+	assert.equal(outcome.kind, "refused");
+	assert.equal(calls.length, 1);
+});
+
+test("without a chain a provider error refuses exactly as before", async () => {
+	const primary = fakeModel({ provider: "a-bridge", id: "primary-5" });
+	const registry = fakeRegistry([primary]);
+	const quotaError = () => assistantText("", { stopReason: "error", errorMessage: "usage limit reached" });
+	const { complete, calls } = sequenceComplete([quotaError]);
+	const outcome = await runInProcessReviewer(baseRequest({ selection: "a-bridge/primary-5" }), { registry, complete });
+	assert.equal(outcome.kind, "refused");
+	assert.equal(outcome.code, INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED);
+	assert.equal(calls.length, 1);
+	assert.equal(outcome.evidence?.fallbackTried, undefined);
+});
+
+// PR #4 review: `timeoutMs` is the single bound for the whole reviewer
+// completion, so every fallback attempt shares the one deadline the chain
+// started with, and a fallback step runs with its own thinking setting.
+
+function chainModels() {
+	const primary = fakeModel({ provider: "a-bridge", id: "primary-5" });
+	const flash = fakeModel({ provider: "b-nan", id: "flash-3" });
+	const spare = fakeModel({ provider: "c-spare", id: "spare-1" });
+	return [primary, flash, spare];
+}
+const CHAIN_THREE = { selection: "a-bridge/primary-5", fallbacks: [{ model: "b-nan/flash-3" }, { model: "c-spare/spare-1" }] } as const;
+const quotaFailure = () => assistantText("", { stopReason: "error", errorMessage: "usage limit reached: five_hour limit" });
+
+test("a fallback attempt that settles past the shared deadline refuses TIMED_OUT and never starts the next step", async t => {
+	let clock = 0;
+	t.mock.method(performance, "now", () => clock);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const calls: string[] = [];
+	const complete = (async (model: Model<Api>) => {
+		calls.push(`${model.provider}/${model.id}`);
+		// Each failing step spends 60ms of a 100ms bound: a fresh per-attempt
+		// budget would let the second fail as fallbackable and run the third.
+		if (calls.length <= 2) { clock += 60; return quotaFailure(); }
+		return assistantText("Verdict: pass");
+	}) as typeof completeSimple;
+	const outcome = await bounded(runInProcessReviewer(baseRequest({ ...CHAIN_THREE, timeoutMs: 100 }), { registry: fakeRegistry(chainModels()), complete }));
+	const refused = expectRefused(outcome);
+	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.TIMED_OUT);
+	assert.equal(refused.message, "Reviewer completion for review-risk exceeded its 100ms bound.", "the message names the whole-completion bound, not a remainder");
+	assert.deepEqual(calls, ["a-bridge/primary-5", "b-nan/flash-3"]);
+	assert.deepEqual(refused.evidence?.fallbackTried, ["a-bridge/primary-5"]);
+	assert.equal(refused.evidence?.reviewerModel, "b-nan/flash-3");
+});
+
+test("a fallback attempt only gets the time remaining on the shared deadline", async t => {
+	let clock = 0;
+	t.mock.method(performance, "now", () => clock);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const hang = deferred<AssistantMessage>(), entered = deferred<void>();
+	const calls: string[] = [];
+	let fallbackSignal: AbortSignal | undefined;
+	const complete = (async (model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+		calls.push(`${model.provider}/${model.id}`);
+		if (calls.length === 1) { clock = 60; return quotaFailure(); }
+		fallbackSignal = options?.signal; entered.resolve();
+		return await hang.promise;
+	}) as typeof completeSimple;
+	const pending = runInProcessReviewer(baseRequest({ ...CHAIN_THREE, timeoutMs: 100 }), { registry: fakeRegistry(chainModels()), complete });
+	try {
+		await bounded(entered.promise);
+		// 40ms remain of the 100ms bound; the fallback's timer must fire then.
+		clock = 100; t.mock.timers.tick(40);
+		const refused = expectRefused(await bounded(pending));
+		assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.TIMED_OUT);
+		assert.match(refused.message, /exceeded its 100ms bound/);
+		assert.equal(fallbackSignal?.aborted, true);
+		assert.deepEqual(calls, ["a-bridge/primary-5", "b-nan/flash-3"]);
+		assert.deepEqual(refused.evidence?.fallbackTried, ["a-bridge/primary-5"]);
+	} finally { hang.resolve(assistantText("late text must never be admitted")); }
+	await nextTurn();
+});
+
+test("no fallback step starts once the shared deadline has passed", async t => {
+	let clock = 0;
+	t.mock.method(performance, "now", () => clock);
+	const authenticated: string[] = [], evidence: Record<string, unknown>[] = [];
+	const { complete, calls } = sequenceComplete([quotaFailure, () => assistantText("Verdict: pass")]);
+	const registry = fakeRegistry(chainModels(), async (model) => { authenticated.push(`${model.provider}/${model.id}`); return { ok: true, apiKey: "test-key" }; });
+	const outcome = await bounded(runInProcessReviewer(baseRequest({ ...CHAIN_THREE, timeoutMs: 100 }), {
+		registry, complete,
+		// The primary settled in time; the bound expires before the next step.
+		onEvidence: (facts) => { evidence.push(facts); clock = 100; },
+	}));
+	const refused = expectRefused(outcome);
+	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.TIMED_OUT);
+	assert.equal(refused.message, "Reviewer completion for review-risk exceeded its 100ms bound.");
+	assert.equal(calls.length, 1);
+	assert.deepEqual(authenticated, ["a-bridge/primary-5"]);
+	assert.equal(evidence.length, 1, "a step that never started reports no attempt evidence");
+	assert.deepEqual(refused.evidence?.fallbackTried, ["a-bridge/primary-5"]);
+	assert.equal(refused.evidence?.reviewerModel, "a-bridge/primary-5");
+	assert.equal(refused.evidence?.errorCategory, undefined, "a deadline refusal carries no provider error category");
+});
+
+test("a fallback step runs with its own thinking setting, never the primary's", async () => {
+	const seen: Array<{ model: string; reasoning: unknown; hasReasoning: boolean }> = [];
+	const complete = (async (model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+		seen.push({ model: `${model.provider}/${model.id}`, reasoning: options?.reasoning, hasReasoning: Object.hasOwn(options ?? {}, "reasoning") });
+		return seen.length < 3 ? quotaFailure() : assistantText("Verdict: pass");
+	}) as typeof completeSimple;
+	const outcome = await runInProcessReviewer(baseRequest({
+		selection: "a-bridge/primary-5", thinking: "high",
+		fallbacks: [{ model: "b-nan/flash-3" }, { model: "c-spare/spare-1", thinking: "low" }],
+	}), { registry: fakeRegistry(chainModels()), complete });
+	assert.equal(expectText(outcome).text, "Verdict: pass");
+	assert.deepEqual(seen, [
+		{ model: "a-bridge/primary-5", reasoning: "high", hasReasoning: true },
+		{ model: "b-nan/flash-3", reasoning: undefined, hasReasoning: false },
+		{ model: "c-spare/spare-1", reasoning: "low", hasReasoning: true },
+	]);
+	assert.deepEqual(outcome.evidence?.fallbackTried, ["a-bridge/primary-5", "b-nan/flash-3"]);
+});
