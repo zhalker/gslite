@@ -229,7 +229,8 @@ export function createSessionProfileAppendController(
   }
   // Keep the first serialized observation only for this refresh. Identical JSON
   // decodes to the same branch; differing text still needs the full comparison
-  // because object property order does not affect isDeepStrictEqual.
+  // because object property order does not affect isDeepStrictEqual. The reused
+  // detached branch is read-only throughout the refresh; never mutate it in place.
   const serialize = retainJson || reference !== undefined;
   const json = serialize ? JSON.stringify(raw) : undefined;
   const branch = (reference?.json !== undefined && reference.json === json

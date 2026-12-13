@@ -114,6 +114,26 @@ test("refresh compares reordered JSON structurally and detects later deep change
  assert.deepEqual(controller.refresh(), { status: "indeterminate", state: { status: "indeterminate", reason: "source-changed" } });
 });
 
+test("reentrant refresh keeps both observations local to each call", () => {
+ const f = fixture();
+ f.rows.push({ type: "message", id: "one", parentId: null, timestamp: "now", message: { text: "hello" } });
+ f.save();
+ let nested: SessionProfileAppendOutcome | undefined;
+ let entered = false;
+ const controller = createSessionProfileAppendController(f.source, f.append, {
+  readFile: () => {
+   if (!entered) {
+    entered = true;
+    nested = controller.refresh();
+   }
+   return f.text!;
+  },
+ });
+ const expected = { status: "persisted", state: { status: "absent" } };
+ assert.deepEqual(controller.refresh(), expected);
+ assert.deepEqual(nested, expected);
+});
+
 test("refresh does not serialize an undefined array toJSON result twice", () => {
  const f = fixture();
  let calls = 0;
