@@ -26,11 +26,11 @@ Three rules decide what stays here and what does not:
 
 Every feature that wants in passes through these three, in this order:
 
-> **1. It has to be useful.** It solves a problem that comes up on a real day of work, and it solves it without a manual.
+> **1. It has to be useful to me.** Otherwise it has to solve a problem that shows up on a real day of work, and solve it without a manual.
 >
-> **2. It has to be pleasant.** Fast, quiet, predictable, no ceremony. Using it should feel good on the tenth time, not just the first.
+> **2. It has to be pleasant to me.** Otherwise it has to be fast, quiet and predictable, with no ceremony: it should feel good on the tenth time, not only the first.
 >
-> **3. It has to matter.** Not to a roadmap, not to a trend: to the person who builds here every day.
+> **3. It has to matter to me.** Otherwise it has to change how the work actually goes. Not a roadmap item, not a trend, not another name on a feature list.
 
 A feature that fails one of them turns around at the gate, however popular it is. Those three are the reason this repository has the shape it has, and the reason so much stays outside.
 
