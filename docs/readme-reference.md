@@ -190,7 +190,7 @@ This installs the current npm release from the `latest` dist-tag. For a reproduc
 
 ### Source checkout
 
-This checkout declares `gentle-pi` `5.3.0` in [`package.json`](../package.json), with a package-local Gentle AI `v5.3.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
+This checkout declares `@zhalker/gslite` `0.1.0` in [`package.json`](../package.json), with a package-local Gentle AI `v5.3.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
 
 ### Pi compatibility
 
@@ -886,7 +886,7 @@ When the section applies, the model gets one short reminder on the first work re
 The section reaches only sessions that write or verify code:
 
 - the primary session gets the writer section, when its profile has the option on and its orchestrator mode is `organic` (a full delegation orchestrator does not write); the mode that counts is the session's effective mode, so `GENTLE_PI_ORCHESTRATOR_MODE` decides it when set;
-- `gentle-ai-worker` and `jd-fix-agent` children get the writer section, and `gentle-ai-verify` children get the verifier section, when the launching session's profile has the option on, whatever its mode. The launcher passes this in `GENTLE_PI_CONTROLLED_ENGINEERING` as `writer` or `verify`; any other value gives no section.
+- `gentle-ai-worker` and `jd-fix-agent` children get the writer section, and `gentle-ai-verify` children get the verifier section, when the launching session's profile has the option on, whatever its mode. The agents runner sets `GENTLE_PI_CONTROLLED_ENGINEERING` in the child environment as `writer` or `verify`; any other value gives no section.
 
 Explore, review and every other agent never receive it. A child launched by hand with only the curated child extensions (without the Gentle Shell package) does not receive the section either; the normal Gentle Shell launch does. The option is read on every prompt build and every launch, so a profile switch applies on the next turn. It is stored in the same `workflow` entry as the mode, as `"controlledEngineering": true` beside `orchestratorMode`; off is never written, so a profile that does not enable it serializes exactly as before and gets exactly today's prompt. Only exactly `true` turns it on; any other value reads as off and drops nothing, so the entry keeps its orchestrator mode.
 

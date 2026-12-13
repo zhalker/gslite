@@ -1,12 +1,12 @@
 # GSLite
 
-A minimal, independently maintained derivative of [gentle-shell](https://github.com/Gentleman-Programming/gentle-shell), released under the MIT license. It starts from the gentle-shell codebase and keeps only what a small, focused Pi harness needs: sessions, jobs, profiles, usage, permissions and the ODD workflow with subagents and native review.
+A minimal, independently maintained derivative of [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell), released under the MIT license. It starts from the gentle-shell codebase and keeps only what a small, focused Pi harness needs: sessions, jobs, profiles, usage, permissions and the ODD workflow with subagents and native review.
 
 > **Status: 0.1.0.** GSLite is published as `@zhalker/gslite`. It keeps the parts of gentle-shell a small, focused Pi harness needs and drops the rest; the current surface is what this README documents.
 
 ## What it is
 
-GSLite is a [Pi](https://github.com/badlogic/pi-mono) package. It turns a Pi session into an ODD (Organic Driven Development) harness:
+GSLite is a [Pi](https://redirect.github.com/badlogic/pi-mono) package. It turns a Pi session into an ODD (Organic Driven Development) harness:
 
 - a persona and workflow prompt for the orchestrator;
 - bounded subagents (explorer, writer, verifier) run as isolated `pi` children;
@@ -14,33 +14,45 @@ GSLite is a [Pi](https://github.com/badlogic/pi-mono) package. It turns a Pi ses
 - native review for high-risk candidates;
 - the retained Desktop RPC bridge that a desktop client uses over Pi's RPC mode.
 
+## What this repository is built on
+
+Three rules decide what stays here and what does not:
+
+- **Speed comes first.** Every change has to keep the harness fast; nothing ships that makes it wait.
+- **Memory stays small.** RAM use is a budget, not a detail. A feature that spends it has to earn it.
+- **A light harness.** Fewer modules, fewer moving parts, and nothing shipped that no one uses.
+
+## The three gates
+
+Every feature that wants in passes through these three, in this order:
+
+> **1. It has to be useful to me.** Otherwise it has to solve a problem that shows up on a real day of work, and solve it without a manual.
+>
+> **2. It has to be pleasant to me.** Otherwise it has to be fast, quiet and predictable, with no ceremony: it should feel good on the tenth time, not only the first.
+>
+> **3. It has to matter to me.** Otherwise it has to change how the work actually goes. Not a roadmap item, not a trend, not another name on a feature list.
+
+A feature that fails one of them turns around at the gate, however popular it is. Those three are the reason this repository has the shape it has, and the reason so much stays outside.
+
+## Where the code comes from
+
+GSLite tracks gentle-shell and syncs the upstream changes that honour these rules; what does not fit them stays out. On top of that, GSLite adds its own improvements, held to the same standard.
+
+If you want the fuller harness, with everything gentle-shell ships, use [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell) directly.
+
 ## Install
 
 ```sh
 pi install npm:@zhalker/gslite
 ```
 
-Or install from a checkout with `pi install /path/to/gslite`. Installing pulls the package's extensions and skills into your Pi home; it does not modify an existing Pi installation.
+From a checkout, `pi install /path/to/gslite` registers the path. It does not install dependencies or run the package's postinstall, so run `pnpm install` there first if you want the native-review runtime.
 
-## Run
-
-Start Pi as usual; the extensions load with the package.
-
-- `/gentle:guide` walks through the interface.
-- `/gentle:agents` manages subagents, `/gentle:jobs` the background ones.
-- `/gentle:profiles` configures models and routing, `/gentle:usage` shows subscription usage.
-- `/gentle:customize` changes appearance and settings, `/gentle:yolo` the session permissions.
-- `/gentle:review-mode` toggles receipt-driven review, `/gentle:persona` switches persona.
-
-Desktop clients talk to Pi in RPC mode through the `gentle-desktop-rpc` extension; the protocol is documented in [`docs/desktop-rpc.md`](docs/desktop-rpc.md).
+Installing copies this package's extensions, skills, prompts and themes into your Pi home. The postinstall then provisions the package-local Gentle AI runtime that native review uses — on Windows it builds from source and needs Go 1.25.10 or newer — and it can set Pi's `tuiMode`. Nothing else in an existing Pi installation is touched.
 
 ## Documentation
 
-- [`docs/gentle-shell.md`](docs/gentle-shell.md) — the technical reference.
-- [`docs/readme-reference.md#organic-driven-development`](docs/readme-reference.md#organic-driven-development) — the long-form reference, starting with the ODD protocol.
-- [`docs/desktop-rpc.md`](docs/desktop-rpc.md) — the Desktop RPC surface.
-- [`docs/permission-modes.md`](docs/permission-modes.md) — normal, auto and YOLO permissions.
-- [`docs/review-integration.md`](docs/review-integration.md) — native review.
+The reference lives in [`docs/`](docs/): the command reference, the ODD protocol in long form (start at [`docs/readme-reference.md`](docs/readme-reference.md#organic-driven-development)), the Desktop RPC surface, permission modes and the review integration.
 
 ## Development
 
@@ -58,4 +70,4 @@ node --experimental-strip-types --test --test-name-pattern="real RPC accepts a p
 
 ## License and attribution
 
-MIT. This project started from gentle-shell by Mario Zechner and keeps his copyright notice; see [`LICENSE`](LICENSE). Third-party notices are collected in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and stay with their files, for example [`skills/tui-design/NOTICE.md`](skills/tui-design/NOTICE.md).
+MIT. This project started from [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell) by Gentleman Programming (Alan Buscaglia), and keeps the copyright notice of the Pi code that project derives from, Mario Zechner; see [`LICENSE`](LICENSE). Third-party notices are collected in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and stay with their files, for example [`skills/tui-design/NOTICE.md`](skills/tui-design/NOTICE.md).

@@ -4,7 +4,7 @@ gslite is released under the MIT license (see [`LICENSE`](LICENSE)). It also con
 
 ## Upstream project
 
-Most of this repository started as [gentle-shell](https://github.com/Gentleman-Programming/gentle-shell), MIT, copyright (c) 2025 Mario Zechner. That copyright and the MIT permission notice are preserved verbatim in `LICENSE`.
+Most of this repository started as [gentle-shell](https://github.com/Gentleman-Programming/gentle-shell), MIT, by Gentleman Programming (Alan Buscaglia). The `LICENSE` file carries two notices, both preserved verbatim: `Copyright (c) 2025 Mario Zechner`, which comes from the Pi code gentle-shell derives from, and `Copyright (c) 2026 zhalker`, for the changes made here. Zechner did not create gentle-shell.
 
 ## Vendored code
 
