@@ -16,16 +16,27 @@ GSLite is a [Pi](https://github.com/badlogic/pi-mono) package. It turns a Pi ses
 
 ## What this repository is built on
 
-Four rules decide what stays here and what does not:
+Three rules decide what stays here and what does not:
 
 - **Speed comes first.** Every change has to keep the harness fast; nothing ships that makes it wait.
 - **Memory stays small.** RAM use is a budget, not a detail. A feature that spends it has to earn it.
 - **A light harness.** Fewer modules, fewer moving parts, and nothing shipped that no one uses.
-- **Worth it to me.** It has to be useful, pleasant to use, and something I care about. Popularity does not buy a feature a place here.
+
+## The three tests
+
+A feature also has to pass all three of these, every time:
+
+> **1. It has to be useful.** It solves a problem that comes up on a real day of work, and it solves it without a manual.
+>
+> **2. It has to be pleasant.** Fast, quiet, predictable, no ceremony. Using it should feel good on the tenth time, not just the first.
+>
+> **3. It has to matter.** Not to a roadmap, not to a trend: to the person who builds here every day.
+
+A feature that fails one of them stays out, however popular it is. Those three are the reason this repository has the shape it has.
 
 ## Where the code comes from
 
-GSLite tracks gentle-shell and syncs the upstream changes that honour those four rules; what does not fit them stays out. On top of that, GSLite adds its own improvements, held to the same rules.
+GSLite tracks gentle-shell and syncs the upstream changes that honour these rules; what does not fit them stays out. On top of that, GSLite adds its own improvements, held to the same standard.
 
 If you want the fuller harness, with everything gentle-shell ships, use [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell) directly.
 
