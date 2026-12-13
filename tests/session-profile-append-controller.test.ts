@@ -270,16 +270,33 @@ function witnessFixture(t: TestContext, rows: any[] = [structuredClone(firstMess
 // The default effect is the deep mutation an equal witness accepts missing (L6).
 function duringNextRead(f: ReturnType<typeof fixture>, effect = () => { f.rows[0].message.text += "!"; }) {
  const getBranch = f.source.getBranch;
+ // -1 is disarmed; 0 and 1 count observations before the second capture.
  let reads = -1;
+ let triggered = false;
  f.source.getBranch = () => {
   if (reads >= 0 && ++reads === 2) {
    reads = -1;
    effect();
+   triggered = true;
   }
   return getBranch();
  };
- return () => { reads = 0; };
+ const arm = () => { reads = 0; triggered = false; };
+ arm.assertTriggered = () => assert.equal(triggered, true, "duringNextRead effect did not run");
+ return arm;
 }
+
+test("duringNextRead reports an effect that did not run", () => {
+ const f = fixture();
+ let effects = 0;
+ const arm = duringNextRead(f, () => { effects++; });
+ arm();
+ f.source.getBranch();
+ assert.throws(() => arm.assertTriggered(), /effect did not run/);
+ f.source.getBranch();
+ arm.assertTriggered();
+ assert.equal(effects, 1);
+});
 
 test("a session file removed before the post-read capture falls back to full comparison", (t) => {
  const { f, file } = witnessFixture(t);
@@ -290,6 +307,7 @@ test("a session file removed before the post-read capture falls back to full com
  });
  arm();
  assert.deepEqual(controller.refresh(), sourceChanged);
+ arm.assertTriggered();
 });
 
 for (const [name, path] of [
@@ -301,8 +319,10 @@ for (const [name, path] of [
   const { f, dir } = witnessFixture(t);
   f.file = path(dir);
   const controller = createSessionProfileAppendController(f.source, f.append);
-  duringNextRead(f)();
+  const arm = duringNextRead(f);
+  arm();
   assert.deepEqual(controller.refresh(), sourceChanged);
+  arm.assertTriggered();
  });
 }
 
@@ -321,8 +341,10 @@ test("an empty branch is witnessed by its null leaf and still detects growth", (
  } finally {
   JSON.stringify = original;
  }
- duringNextRead(f, () => f.rows.push(structuredClone(firstMessage)))();
+ const arm = duringNextRead(f, () => f.rows.push(structuredClone(firstMessage)));
+ arm();
  assert.deepEqual(controller.refresh(), sourceChanged);
+ arm.assertTriggered();
 });
 
 test("a null reader retains the previous conservative witness fallback", (t) => {
@@ -330,8 +352,10 @@ test("a null reader retains the previous conservative witness fallback", (t) => 
  const controller = createSessionProfileAppendController(f.source, f.append, {
   readFile: null as unknown as (file: string) => string,
  });
- duringNextRead(f)();
+ const arm = duringNextRead(f);
+ arm();
  assert.deepEqual(controller.refresh(), sourceChanged);
+ arm.assertTriggered();
 });
 
 test("attach without options restores the default reader and its witness after a custom reader", (t) => {
@@ -346,6 +370,7 @@ test("attach without options restores the default reader and its witness after a
  const arm = duringNextRead(f);
  arm();
  assert.deepEqual(owner.refresh(), sourceChanged);
+ arm.assertTriggered();
  assert.equal(customReads, 1);
  owner.detach();
  assert.deepEqual(owner.refresh(), detachedSource);
@@ -353,6 +378,7 @@ test("attach without options restores the default reader and its witness after a
  const current = owner.attach(f.source, f.append, { reason: "reload" });
  arm();
  assert.deepEqual(current.refresh(), persistedAbsent);
+ arm.assertTriggered();
  assert.equal(customReads, 1);
 });
 
@@ -362,6 +388,7 @@ test("attach with a custom reader replaces the default reader and its witness", 
  const arm = duringNextRead(f);
  arm();
  assert.deepEqual(owner.refresh(), persistedAbsent);
+ arm.assertTriggered();
  owner.detach();
  let customReads = 0;
  const current = owner.attach(f.source, f.append, { reason: "reload" }, {
@@ -372,6 +399,7 @@ test("attach with a custom reader replaces the default reader and its witness", 
  });
  arm();
  assert.deepEqual(current.refresh(), sourceChanged);
+ arm.assertTriggered();
  assert.equal(customReads, 1);
  // Only the custom reader can still observe the session once the file is gone.
  rmSync(file);
