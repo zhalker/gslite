@@ -292,8 +292,8 @@ test("malformed fresh reads restore guidance while on and unknown preserve pinni
 	}
 });
 
-// P3 (tools by mode): another tool hidden behind codemode joins the RDD-off
-// projection; it never replaces it, and the request stays stable across turns.
+// P3 (tools by mode): codemode joins the RDD-off projection without replacing it;
+// the review capture tools leave the request and the list stays stable across turns.
 test("RDD off: the review capture tools stay hidden beside codemode", { timeout: 30_000 }, async (t) => {
 	const { root, bindings } = fixture(t);
 	const { registerCompactCodemode } = await import("../lib/codemode-renderer.ts");

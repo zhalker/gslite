@@ -515,6 +515,12 @@ for (const kind of ["unset", "empty", "bundled"] as const) {
 	});
 }
 
+// Every rose pulse step repaints every rose cell, which drives the TUI diff to
+// redraw the whole header region and teleport the hardware cursor; on fast
+// terminals that churn reads as flicker/ghosting (ghostty#12685). The step must
+// come from the resolved animation policy so the cadence table in
+// docs/readme-reference.md stays authoritative: quality paints every 25ms and
+// needs the coarser ~100ms wave, while performance already paints every 250ms.
 test("the rose pulse step follows the resolved animation policy", async (t) => {
 	assert.deepEqual(["quality", "performance", "potato"].map((policy) => rosePulseTicks(policy as never)), [4, 2, 2],
 		"quality quantizes the wave; performance and potato keep the merge-base step");

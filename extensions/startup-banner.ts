@@ -683,7 +683,6 @@ export default function (pi: ExtensionAPI) {
     let backgroundAgentsCount = 0;
 
     const allCommands = pi.getCommands();
-    // A one-line reminder under the banner on every start, while the tour exists.
     const skills = allCommands.filter((c) => c.source === "skill");
     const allTools = pi.getAllTools();
     const customTools = allTools.filter(

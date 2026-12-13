@@ -9,7 +9,7 @@ import { DESKTOP_RPC_SCHEMA } from "../lib/desktop-rpc.ts";
 import { KEYMAP_ACTIONS } from "../lib/keymaps.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 
-test("the palette, the guide and the default keymaps no longer offer Telemetry", () => {
+test("the palette and the default keymaps no longer offer Telemetry", () => {
 	assert.equal(COMMAND_PALETTE_CATALOG.some((group) => group.items.some((item) => item.command === "gentle:telemetry")), false);
 	assert.equal(KEYMAP_ACTIONS.some((action) => action.id === "telemetry" || action.command === "gentle:telemetry"), false);
 });

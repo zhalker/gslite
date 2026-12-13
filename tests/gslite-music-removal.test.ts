@@ -5,7 +5,7 @@ import { test } from "node:test";
 const root = new URL("../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
 
-test("the music extension and its guide step are absent", () => {
+test("the music extension is absent", () => {
 	assert.equal(existsSync(new URL("../extensions/gentle-music.ts", import.meta.url)), false);
 });
 

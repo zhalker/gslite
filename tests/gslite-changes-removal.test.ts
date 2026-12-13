@@ -40,7 +40,7 @@ const DELETED_CHANGES_TESTS = [
 	"tests/shell-changes-untracked-bound.test.ts",
 ];
 
-test("the palette, the guide and the default keymaps no longer offer the Changes view", () => {
+test("the palette and the default keymaps no longer offer the Changes view", () => {
 	assert.equal(COMMAND_PALETTE_CATALOG.some((group) => group.items.some((item) => item.command === "gentle:changes")), false);
 	assert.equal(KEYMAP_ACTIONS.some((action) => action.id === "changes" || action.command === "gentle:changes"), false);
 });

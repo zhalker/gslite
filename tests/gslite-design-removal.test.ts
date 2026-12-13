@@ -8,7 +8,7 @@ import { DESKTOP_RPC_SCHEMA } from "../lib/desktop-rpc.ts";
 import { KEYMAP_ACTIONS } from "../lib/keymaps.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 
-test("the palette, the guide and the keymaps no longer offer Gentle Design", () => {
+test("the palette and the keymaps no longer offer Gentle Design", () => {
 	assert.equal(COMMAND_PALETTE_CATALOG.some((group) => group.items.some((item) => item.command === "gentle:design")), false);
 	assert.equal(KEYMAP_ACTIONS.some((action) => action.id === "design" || action.command === "gentle:design"), false);
 });
