@@ -1,5 +1,5 @@
 // Observable append authority and explicit lifecycle seams; no SDK or consumers.
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import {
  hasSessionProfileCandidateMetadata,
@@ -29,7 +29,8 @@ type Entry = {
  data?: unknown;
  [key: string]: unknown;
 };
-type Capture = { session: string; file: string | undefined; branch: Entry[]; json?: string };
+type BranchWitness = { length: number; leaf: string | null; size: number; mtimeMs: number };
+type Capture = { session: string; file: string | undefined; branch: Entry[]; json?: string; witness?: BranchWitness };
 type Scope = {
  failed: Set<string>;
  established: boolean;
@@ -210,6 +211,20 @@ export function createSessionProfileAppendController(
  let active: Scope | undefined;
  let readFile: ((file: string) => string) | undefined =
   options.readFile ?? ((file: string) => readFileSync(file, "utf8"));
+ let witnessDisk = options.readFile === undefined;
+ function branchWitness(raw: unknown[], file: string | undefined): BranchWitness | undefined {
+  if (!witnessDisk || file === undefined) return undefined;
+  const last = raw.at(-1) as { id?: unknown } | undefined;
+  const leaf = last === undefined && raw.length === 0 ? null : last?.id;
+  if (leaf !== null && (typeof leaf !== "string" || leaf.length === 0)) return undefined;
+  try {
+   const stat = statSync(file);
+   if (!stat.isFile() || !Number.isFinite(stat.mtimeMs)) return undefined;
+   return { length: raw.length, leaf: typeof leaf === "string" ? leaf : null, size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+   return undefined;
+  }
+ }
  function capture(reference?: Capture, retainJson = false): Capture {
   if (!source) throw new Error("detached-source");
   const session = source.getSessionId(),
@@ -227,6 +242,13 @@ export function createSessionProfileAppendController(
    )
     throw new Error("profile-metadata");
   }
+  // This witness is a performance trade-off, not proof of content equality:
+  // same-leaf, same-length deep mutations and same-size/mtime rewrites can be
+  // missed. A custom reader or unavailable stat always uses the full capture.
+  const witness = retainJson || reference ? branchWitness(raw, file) : undefined;
+  if (reference?.witness && witness && session === reference.session && file === reference.file &&
+      isDeepStrictEqual(reference.witness, witness))
+   return { session, file, branch: reference.branch };
   // Keep the first serialized observation only for this refresh. Identical JSON
   // decodes to the same branch; differing text still needs the full comparison
   // because object property order does not affect isDeepStrictEqual. The reused
@@ -248,7 +270,7 @@ export function createSessionProfileAppendController(
    throw new Error("metadata");
   if (new Set(branch.map((entry) => entry.id)).size !== branch.length)
    throw new Error("duplicate");
-  return { session, file, branch, ...(retainJson ? { json } : {}) };
+  return { session, file, branch, ...(retainJson ? { json, witness } : {}) };
  }
  function scope(c: Capture): Scope {
   let files = scopes.get(c.session);
@@ -684,6 +706,7 @@ export function createSessionProfileAppendController(
   source = undefined;
   appendEntry = undefined;
   readFile = undefined;
+  witnessDisk = false;
   active = undefined;
   return token;
  }
@@ -771,6 +794,7 @@ export function createSessionProfileAppendController(
   appendEntry = currentAppend;
   readFile =
    currentOptions.readFile ?? ((file: string) => readFileSync(file, "utf8"));
+  witnessDisk = currentOptions.readFile === undefined;
   scopes = sourceScopes.get(currentSource) ?? new Map();
   sourceScopes.set(currentSource, scopes);
   if (context.reason === "fork") {
