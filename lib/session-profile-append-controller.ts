@@ -29,7 +29,7 @@ type Entry = {
  data?: unknown;
  [key: string]: unknown;
 };
-type Capture = { session: string; file: string | undefined; branch: Entry[] };
+type Capture = { session: string; file: string | undefined; branch: Entry[]; json?: string };
 type Scope = {
  failed: Set<string>;
  established: boolean;
@@ -210,7 +210,7 @@ export function createSessionProfileAppendController(
  let active: Scope | undefined;
  let readFile: ((file: string) => string) | undefined =
   options.readFile ?? ((file: string) => readFileSync(file, "utf8"));
- function capture(): Capture {
+ function capture(reference?: Capture, retainJson = false): Capture {
   if (!source) throw new Error("detached-source");
   const session = source.getSessionId(),
    file = source.getSessionFile();
@@ -227,7 +227,14 @@ export function createSessionProfileAppendController(
    )
     throw new Error("profile-metadata");
   }
-  const branch = detached(raw) as Entry[];
+  // Keep the first serialized observation only for this refresh. Identical JSON
+  // decodes to the same branch; differing text still needs the full comparison
+  // because object property order does not affect isDeepStrictEqual.
+  const serialize = retainJson || reference !== undefined;
+  const json = serialize ? JSON.stringify(raw) : undefined;
+  const branch = (reference?.json !== undefined && reference.json === json
+   ? reference.branch
+   : serialize ? JSON.parse(json as string) : detached(raw)) as Entry[];
   if (
    branch.some(
     (entry) =>
@@ -240,7 +247,7 @@ export function createSessionProfileAppendController(
    throw new Error("metadata");
   if (new Set(branch.map((entry) => entry.id)).size !== branch.length)
    throw new Error("duplicate");
-  return { session, file, branch };
+  return { session, file, branch, ...(retainJson ? { json } : {}) };
  }
  function scope(c: Capture): Scope {
   let files = scopes.get(c.session);
@@ -329,7 +336,7 @@ export function createSessionProfileAppendController(
    diskOptions(s, track),
    () => {
     try {
-     after.capture = capture();
+     after.capture = capture(c);
     } catch (error) {
      after.threw = true;
      throw error;
@@ -339,7 +346,7 @@ export function createSessionProfileAppendController(
   );
   // An unobservable post-read source fails the refresh as before.
   if (after.threw) throw new Error("source");
-  const current = unchanged(c, after.capture ?? capture());
+  const current = unchanged(c, after.capture ?? capture(c));
   return {
    state,
    current,
@@ -362,7 +369,7 @@ export function createSessionProfileAppendController(
  }
  function refresh(): SessionProfileAppendOutcome {
   try {
-   const c = capture(),
+   const c = capture(undefined, true),
     s = scope(c),
     latest = selected(c, s);
    if (s.pending && !isDeepStrictEqual(s.pending, latest))

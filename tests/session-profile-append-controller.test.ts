@@ -79,6 +79,49 @@ function fixture() {
   },
  };
 }
+test("unchanged refresh decodes the complete branch only once", () => {
+ const f = fixture();
+ f.rows.push({ type: "message", id: "one", parentId: null, timestamp: "now", message: { text: "hello" } });
+ f.save();
+ const branchJson = JSON.stringify(f.rows);
+ const original = JSON.parse;
+ let branchParses = 0;
+ JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+  if (text === branchJson) branchParses++;
+  return original(text, reviver);
+ }) as typeof JSON.parse;
+ try {
+  assert.deepEqual(f.controller.refresh(), { status: "persisted", state: { status: "absent" } });
+  assert.equal(branchParses, 1);
+ } finally {
+  JSON.parse = original;
+ }
+});
+
+test("refresh compares reordered JSON structurally and detects later deep changes", () => {
+ const f = fixture();
+ f.rows.push({ type: "message", id: "one", parentId: null, timestamp: "now", message: { a: 1, b: 2 } });
+ f.save();
+ let change = false;
+ const controller = createSessionProfileAppendController(f.source, f.append, {
+  readFile: () => {
+   f.rows[0].message = change ? { b: 2, a: 3 } : { b: 2, a: 1 };
+   return f.text!;
+  },
+ });
+ assert.deepEqual(controller.refresh(), { status: "persisted", state: { status: "absent" } });
+ change = true;
+ assert.deepEqual(controller.refresh(), { status: "indeterminate", state: { status: "indeterminate", reason: "source-changed" } });
+});
+
+test("refresh does not serialize an undefined array toJSON result twice", () => {
+ const f = fixture();
+ let calls = 0;
+ Object.defineProperty(f.rows, "toJSON", { value: () => { calls++; return undefined; } });
+ assert.deepEqual(f.controller.refresh(), { status: "indeterminate", state: { status: "indeterminate", reason: "unobservable-source" } });
+ assert.equal(calls, 1);
+});
+
 function bound(result: SessionProfileAppendOutcome, name: string) {
  const state = result.state;
  assert.equal(state.status, "bound");
