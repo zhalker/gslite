@@ -6,7 +6,7 @@ A minimal, independently maintained derivative of [gentle-shell](https://redirec
 
 ## What it is
 
-GSLite is a [Pi](https://github.com/badlogic/pi-mono) package. It turns a Pi session into an ODD (Organic Driven Development) harness:
+GSLite is a [Pi](https://redirect.github.com/badlogic/pi-mono) package. It turns a Pi session into an ODD (Organic Driven Development) harness:
 
 - a persona and workflow prompt for the orchestrator;
 - bounded subagents (explorer, writer, verifier) run as isolated `pi` children;
@@ -46,7 +46,9 @@ If you want the fuller harness, with everything gentle-shell ships, use [gentle-
 pi install npm:@zhalker/gslite
 ```
 
-Or install from a checkout with `pi install /path/to/gslite`. Installing pulls the package's extensions and skills into your Pi home; it does not modify an existing Pi installation.
+From a checkout, `pi install /path/to/gslite` registers the path. It does not install dependencies or run the package's postinstall, so run `pnpm install` there first if you want the native-review runtime.
+
+Installing copies this package's extensions, skills, prompts and themes into your Pi home. The postinstall then provisions the package-local Gentle AI runtime that native review uses — on Windows it builds from source and needs Go 1.25.10 or newer — and it can set Pi's `tuiMode`. Nothing else in an existing Pi installation is touched.
 
 ## Documentation
 
@@ -68,4 +70,4 @@ node --experimental-strip-types --test --test-name-pattern="real RPC accepts a p
 
 ## License and attribution
 
-MIT. This project started from [gentle-shell](https://github.com/Gentleman-Programming/gentle-shell) by Gentleman Programming (Alan Buscaglia), and keeps the copyright notice of the Pi code that project derives from, Mario Zechner; see [`LICENSE`](LICENSE). Third-party notices are collected in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and stay with their files, for example [`skills/tui-design/NOTICE.md`](skills/tui-design/NOTICE.md).
+MIT. This project started from [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell) by Gentleman Programming (Alan Buscaglia), and keeps the copyright notice of the Pi code that project derives from, Mario Zechner; see [`LICENSE`](LICENSE). Third-party notices are collected in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and stay with their files, for example [`skills/tui-design/NOTICE.md`](skills/tui-design/NOTICE.md).
