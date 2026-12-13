@@ -22,9 +22,9 @@ Three rules decide what stays here and what does not:
 - **Memory stays small.** RAM use is a budget, not a detail. A feature that spends it has to earn it.
 - **A light harness.** Fewer modules, fewer moving parts, and nothing shipped that no one uses.
 
-## The three tests
+## The three gates
 
-A feature also has to pass all three of these, every time:
+Every feature that wants in passes through these three, in this order:
 
 > **1. It has to be useful.** It solves a problem that comes up on a real day of work, and it solves it without a manual.
 >
@@ -32,7 +32,7 @@ A feature also has to pass all three of these, every time:
 >
 > **3. It has to matter.** Not to a roadmap, not to a trend: to the person who builds here every day.
 
-A feature that fails one of them stays out, however popular it is. Those three are the reason this repository has the shape it has.
+A feature that fails one of them turns around at the gate, however popular it is. Those three are the reason this repository has the shape it has, and the reason so much stays outside.
 
 ## Where the code comes from
 
