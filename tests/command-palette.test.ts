@@ -648,7 +648,7 @@ test("COMMAND_PALETTE_CATALOG matches the curated command set, in order", () => 
 		"gentle:animations",
 		"gentle:dev-binary",
 	]);
-	assert.deepEqual(byTitle("Session"), ["gentle:guide", "gentle:yolo", "gentle:agents", "gentle:jobs", "gentle:usage", "gentle:review-session-permission"]);
+	assert.deepEqual(byTitle("Session"), ["gentle:yolo", "gentle:agents", "gentle:jobs", "gentle:usage", "gentle:review-session-permission"]);
 	assert.equal(byTitle("Diagnostics"), undefined);
 	assert.equal(byTitle("SDD"), undefined);
 	assert.deepEqual(byTitle("Skills"), ["skill-registry:refresh"]);

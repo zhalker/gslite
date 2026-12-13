@@ -4,7 +4,6 @@ import { test } from "node:test";
 import { COMMAND_PALETTE_CATALOG } from "../lib/command-palette-catalog.ts";
 import { extensionCommandWorksOverRpc } from "../lib/desktop-command-rpc.ts";
 import { DESKTOP_STATUS_METHODS, DESKTOP_STATUS_SERVICE_CHANNEL } from "../lib/desktop-rpc-status.ts";
-import { GUIDE_STEPS } from "../lib/gentle-guide.ts";
 import { NOTIFICATION_ATTENTION_EVENT } from "../lib/notification-events.ts";
 
 // Removal of the Gentle diagnostic commands (MASTER_PLAN.md:20, decision L36).
@@ -41,12 +40,6 @@ test("no extension registers a diagnostic command, and the guide does not point 
 	const registration = /registerCommand\(\s*["'`]gentle:(status|doctor)["'`]/;
 	const offenders = extensionSources().filter(({ text }) => registration.test(text)).map(({ path }) => path);
 	assert.deepEqual(offenders, [], "no registerCommand(\"gentle:status\"|\"gentle:doctor\") may remain in extensions/");
-	for (const step of GUIDE_STEPS) {
-		for (const command of REMOVED) {
-			assert.notEqual(step.command, command, `guide step ${step.id} must not open ${command}`);
-			assert.notEqual(step.requires, command, `guide step ${step.id} must not require ${command}`);
-		}
-	}
 });
 
 test("the doctor-only Herdr task-summary check and its test are gone", () => {

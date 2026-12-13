@@ -2,13 +2,11 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { COMMAND_PALETTE_CATALOG } from "../lib/command-palette-catalog.ts";
-import { GUIDE_STEPS } from "../lib/gentle-guide.ts";
 import { KEYMAP_ACTIONS } from "../lib/keymaps.ts";
 import { requiredPaths } from "../scripts/verify-package-files.mjs";
 
-test("the palette, the guide and the keymaps no longer offer Gentle Tower", () => {
+test("the palette and the keymaps no longer offer Gentle Tower", () => {
 	assert.equal(COMMAND_PALETTE_CATALOG.some((group) => group.items.some((item) => item.command === "gentle:tower")), false);
-	assert.equal(GUIDE_STEPS.some((step) => step.command === "gentle:tower" || step.id === "tower" || step.keymap === "tower"), false);
 	assert.equal(KEYMAP_ACTIONS.some((action) => action.id === "tower" || action.command === "gentle:tower"), false);
 });
 

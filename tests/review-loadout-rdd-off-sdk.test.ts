@@ -294,11 +294,10 @@ test("malformed fresh reads restore guidance while on and unknown preserve pinni
 
 // P3 (tools by mode): another tool hidden behind codemode joins the RDD-off
 // projection; it never replaces it, and the request stays stable across turns.
-test("RDD off: the review capture tools stay hidden beside a tool hidden behind codemode", { timeout: 30_000 }, async (t) => {
+test("RDD off: the review capture tools stay hidden beside codemode", { timeout: 30_000 }, async (t) => {
 	const { root, bindings } = fixture(t);
-	const { default: gentleGuide } = await import("../extensions/gentle-guide.ts");
 	const { registerCompactCodemode } = await import("../lib/codemode-renderer.ts");
-	const extra = { tools: ["gentle_guide", "codemode"], install: (pi: import("@earendil-works/pi-coding-agent").ExtensionAPI) => { gentleGuide(pi, {}); registerCompactCodemode(pi); } };
+	const extra = { tools: ["codemode"], install: (pi: import("@earendil-works/pi-coding-agent").ExtensionAPI) => { registerCompactCodemode(pi); } };
 	const off = await runSession(root, "off-codemode", bindings, () => "off", () => {}, extra);
 	assert.deepEqual(off.errors, []);
 	for (const request of off.requests) {
@@ -307,7 +306,7 @@ test("RDD off: the review capture tools stay hidden beside a tool hidden behind 
 		assert.match(request.systemPrompt, /ALL_TOOLS lists only callable tools; absence there does not mean the direct tool is unavailable/);
 		assert.match(request.tools.find(tool => tool.name === "gentle_review")!.description, /Call directly, never through codemode/);
 		const names = request.tools.map((tool) => tool.name);
-		assert.deepEqual(names, ["read", "gentle_review", "codemode"], "review capture tools and the guide are all left out");
+		assert.deepEqual(names, ["read", "gentle_review", "codemode"], "review capture tools are left out");
 	}
 	assert.equal(new Set(off.requests.map((request) => JSON.stringify(request.tools.map((tool) => tool.name)))).size, 1);
 	const on = await runSession(root, "on-codemode", bindings, () => "on", () => {}, extra);
