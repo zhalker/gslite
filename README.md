@@ -1,6 +1,6 @@
 # GSLite
 
-A minimal, independently maintained derivative of [gentle-shell](https://github.com/Gentleman-Programming/gentle-shell), released under the MIT license. It starts from the gentle-shell codebase and keeps only what a small, focused Pi harness needs: sessions, jobs, profiles, usage, permissions and the ODD workflow with subagents and native review.
+A minimal, independently maintained derivative of [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell), released under the MIT license. It starts from the gentle-shell codebase and keeps only what a small, focused Pi harness needs: sessions, jobs, profiles, usage, permissions and the ODD workflow with subagents and native review.
 
 > **Status: 0.1.0.** GSLite is published as `@zhalker/gslite`. It keeps the parts of gentle-shell a small, focused Pi harness needs and drops the rest; the current surface is what this README documents.
 
@@ -13,6 +13,21 @@ GSLite is a [Pi](https://github.com/badlogic/pi-mono) package. It turns a Pi ses
 - task tracking with a feature document and a visible todo list;
 - native review for high-risk candidates;
 - the retained Desktop RPC bridge that a desktop client uses over Pi's RPC mode.
+
+## What this repository is built on
+
+Four rules decide what stays here and what does not:
+
+- **Speed comes first.** Every change has to keep the harness fast; nothing ships that makes it wait.
+- **Memory stays small.** RAM use is a budget, not a detail. A feature that spends it has to earn it.
+- **A light harness.** Fewer modules, fewer moving parts, and nothing shipped that no one uses.
+- **Worth it to me.** It has to be useful, pleasant to use, and something I care about. Popularity does not buy a feature a place here.
+
+## Where the code comes from
+
+GSLite tracks gentle-shell and syncs the upstream changes that honour those four rules; what does not fit them stays out. On top of that, GSLite adds its own improvements, held to the same rules.
+
+If you want the fuller harness, with everything gentle-shell ships, use [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell) directly.
 
 ## Install
 
