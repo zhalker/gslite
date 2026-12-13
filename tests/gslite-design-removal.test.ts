@@ -5,13 +5,11 @@ import { fileURLToPath } from "node:url";
 import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
 import { COMMAND_PALETTE_CATALOG } from "../lib/command-palette-catalog.ts";
 import { DESKTOP_RPC_SCHEMA } from "../lib/desktop-rpc.ts";
-import { GUIDE_STEPS } from "../lib/gentle-guide.ts";
 import { KEYMAP_ACTIONS } from "../lib/keymaps.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 
-test("the palette, the guide and the keymaps no longer offer Gentle Design", () => {
+test("the palette and the keymaps no longer offer Gentle Design", () => {
 	assert.equal(COMMAND_PALETTE_CATALOG.some((group) => group.items.some((item) => item.command === "gentle:design")), false);
-	assert.equal(GUIDE_STEPS.some((step) => step.command === "gentle:design" || step.id === "design" || step.keymap === "design"), false);
 	assert.equal(KEYMAP_ACTIONS.some((action) => action.id === "design" || action.command === "gentle:design"), false);
 });
 

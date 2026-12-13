@@ -29,5 +29,3 @@ export function hideBehindCodemode(name: string, when: () => boolean = () => tru
 
 /** Appended to the system prompt while the coordination tools are hidden. */
 export const COORDINATION_TOOLS_ROUTE = "Cross-session tools orchestrator_list, orchestrator_consult and orchestrator_send_message are not declared: call them from codemode as `tools.<name>(args)`; `describeTool(name)` shows their arguments.";
-/** Appended while the guide tool is hidden. */
-export const GUIDE_TOOL_ROUTE = "gentle_guide is not declared: call it from codemode as `tools.gentle_guide({ action: \"start\" })`.";

@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { GUIDE_STEPS } from "../lib/gentle-guide.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
 
-test("the music extension and its guide step are absent", () => {
+test("the music extension is absent", () => {
 	assert.equal(existsSync(new URL("../extensions/gentle-music.ts", import.meta.url)), false);
-	assert.equal(GUIDE_STEPS.some((step) => step.command === "gentle:music"), false);
 });
 
 test("no installer module carries the music or uv provisioning any more", () => {
