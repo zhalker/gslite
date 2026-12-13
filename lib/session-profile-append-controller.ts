@@ -170,6 +170,16 @@ function detached<T>(value: T): T {
   throw new TypeError("Unserializable controller snapshot");
  }
 }
+// The default reader opens exactly the path the freshness witness stats. Keep
+// reader and witness eligibility together so lifecycle changes cannot split them;
+// custom readers and a supplied null retain the conservative full capture.
+function readSessionFile(file: string): string {
+ return readFileSync(file, "utf8");
+}
+function configuredReader(options: SessionProfileAppendOptions) {
+ const supplied = options.readFile;
+ return { read: supplied ?? readSessionFile, witnessEligible: supplied === undefined };
+}
 function unavailable(reason: SessionProfileControllerReason): SessionProfileAppendOutcome {
  return { status: "indeterminate", state: { status: "indeterminate", reason } };
 }
@@ -209,11 +219,9 @@ export function createSessionProfileAppendController(
  let generation = 0;
  const identity = {};
  let active: Scope | undefined;
- let readFile: ((file: string) => string) | undefined =
-  options.readFile ?? ((file: string) => readFileSync(file, "utf8"));
- let witnessDisk = options.readFile === undefined;
+ let reader: ReturnType<typeof configuredReader> | undefined = configuredReader(options);
  function branchWitness(raw: unknown[], file: string | undefined): BranchWitness | undefined {
-  if (!witnessDisk || file === undefined) return undefined;
+  if (!reader?.witnessEligible || file === undefined) return undefined;
   const last = raw.at(-1) as { id?: unknown } | undefined;
   const leaf = last === undefined && raw.length === 0 ? null : last?.id;
   if (leaf !== null && (typeof leaf !== "string" || leaf.length === 0)) return undefined;
@@ -307,8 +315,9 @@ export function createSessionProfileAppendController(
    knownFailedEntryIds: s.failed,
    readFile(file: string) {
     try {
-     if (!readFile) throw new Error("detached-reader");
-     const text = readFile(file);
+     const read = reader?.read;
+     if (!read) throw new Error("detached-reader");
+     const text = read(file);
      s.established = true;
      return text;
     } catch (error) {
@@ -705,8 +714,7 @@ export function createSessionProfileAppendController(
   generation++;
   source = undefined;
   appendEntry = undefined;
-  readFile = undefined;
-  witnessDisk = false;
+  reader = undefined;
   active = undefined;
   return token;
  }
@@ -792,9 +800,7 @@ export function createSessionProfileAppendController(
   detach();
   source = currentSource;
   appendEntry = currentAppend;
-  readFile =
-   currentOptions.readFile ?? ((file: string) => readFileSync(file, "utf8"));
-  witnessDisk = currentOptions.readFile === undefined;
+  reader = configuredReader(currentOptions);
   scopes = sourceScopes.get(currentSource) ?? new Map();
   sourceScopes.set(currentSource, scopes);
   if (context.reason === "fork") {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
  createSessionProfileAppendController,
  type SessionProfileAppendOutcome,
@@ -247,6 +247,136 @@ test("an unchanged witness may miss a deep mutation during the read", (t) => {
  };
  const controller = createSessionProfileAppendController(f.source, f.append);
  assert.deepEqual(controller.refresh(), { status: "persisted", state: { status: "absent" } });
+});
+
+const persistedAbsent = { status: "persisted", state: { status: "absent" } };
+const sourceChanged = { status: "indeterminate", state: { status: "indeterminate", reason: "source-changed" } };
+const detachedSource = { status: "indeterminate", state: { status: "indeterminate", reason: "detached-source" } };
+const firstMessage = { type: "message", id: "one", parentId: null, timestamp: "now", message: { text: "before" } };
+
+function witnessFixture(t: TestContext, rows: any[] = [structuredClone(firstMessage)]) {
+ const f = fixture();
+ const dir = mkdtempSync(join(tmpdir(), "profile-witness-"));
+ t.after(() => rmSync(dir, { recursive: true, force: true }));
+ const file = join(dir, "session.jsonl");
+ f.file = file;
+ f.rows.push(...rows);
+ f.save();
+ writeFileSync(file, f.text!);
+ return { f, dir, file };
+}
+
+// Arms `effect` for the post-read capture (second getBranch) of the next refresh.
+// The default effect is the deep mutation an equal witness accepts missing (L6).
+function duringNextRead(f: ReturnType<typeof fixture>, effect = () => { f.rows[0].message.text += "!"; }) {
+ const getBranch = f.source.getBranch;
+ let reads = -1;
+ f.source.getBranch = () => {
+  if (reads >= 0 && ++reads === 2) {
+   reads = -1;
+   effect();
+  }
+  return getBranch();
+ };
+ return () => { reads = 0; };
+}
+
+test("a session file removed before the post-read capture falls back to full comparison", (t) => {
+ const { f, file } = witnessFixture(t);
+ const controller = createSessionProfileAppendController(f.source, f.append);
+ const arm = duringNextRead(f, () => {
+  rmSync(file);
+  f.rows[0].message.text = "after";
+ });
+ arm();
+ assert.deepEqual(controller.refresh(), sourceChanged);
+});
+
+for (const [name, path] of [
+ ["a missing session file", (dir: string) => join(dir, "absent.jsonl")],
+ ["a session without a file", () => undefined],
+ ["a non-regular session path", (dir: string) => dir],
+] as const) {
+ test(`${name} never takes the witness and keeps full deep-change detection`, (t) => {
+  const { f, dir } = witnessFixture(t);
+  f.file = path(dir);
+  const controller = createSessionProfileAppendController(f.source, f.append);
+  duringNextRead(f)();
+  assert.deepEqual(controller.refresh(), sourceChanged);
+ });
+}
+
+test("an empty branch is witnessed by its null leaf and still detects growth", (t) => {
+ const { f } = witnessFixture(t, []);
+ const controller = createSessionProfileAppendController(f.source, f.append);
+ const original = JSON.stringify;
+ let serializations = 0;
+ JSON.stringify = ((value: unknown, ...args: unknown[]) => {
+  if (value === f.rows) serializations++;
+  return Reflect.apply(original, JSON, [value, ...args]);
+ }) as typeof JSON.stringify;
+ try {
+  assert.deepEqual(controller.refresh(), persistedAbsent);
+  assert.equal(serializations, 1);
+ } finally {
+  JSON.stringify = original;
+ }
+ duringNextRead(f, () => f.rows.push(structuredClone(firstMessage)))();
+ assert.deepEqual(controller.refresh(), sourceChanged);
+});
+
+test("a null reader retains the previous conservative witness fallback", (t) => {
+ const { f } = witnessFixture(t);
+ const controller = createSessionProfileAppendController(f.source, f.append, {
+  readFile: null as unknown as (file: string) => string,
+ });
+ duringNextRead(f)();
+ assert.deepEqual(controller.refresh(), sourceChanged);
+});
+
+test("attach without options restores the default reader and its witness after a custom reader", (t) => {
+ const { f } = witnessFixture(t);
+ let customReads = 0;
+ const owner = createSessionProfileAppendController(f.source, f.append, {
+  readFile: () => {
+   customReads++;
+   return f.readFile();
+  },
+ });
+ const arm = duringNextRead(f);
+ arm();
+ assert.deepEqual(owner.refresh(), sourceChanged);
+ assert.equal(customReads, 1);
+ owner.detach();
+ assert.deepEqual(owner.refresh(), detachedSource);
+ assert.equal(customReads, 1);
+ const current = owner.attach(f.source, f.append, { reason: "reload" });
+ arm();
+ assert.deepEqual(current.refresh(), persistedAbsent);
+ assert.equal(customReads, 1);
+});
+
+test("attach with a custom reader replaces the default reader and its witness", (t) => {
+ const { f, file } = witnessFixture(t);
+ const owner = createSessionProfileAppendController(f.source, f.append);
+ const arm = duringNextRead(f);
+ arm();
+ assert.deepEqual(owner.refresh(), persistedAbsent);
+ owner.detach();
+ let customReads = 0;
+ const current = owner.attach(f.source, f.append, { reason: "reload" }, {
+  readFile: () => {
+   customReads++;
+   return f.readFile();
+  },
+ });
+ arm();
+ assert.deepEqual(current.refresh(), sourceChanged);
+ assert.equal(customReads, 1);
+ // Only the custom reader can still observe the session once the file is gone.
+ rmSync(file);
+ assert.deepEqual(current.refresh(), persistedAbsent);
+ assert.equal(customReads, 2);
 });
 
 function bound(result: SessionProfileAppendOutcome, name: string) {
