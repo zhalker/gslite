@@ -50,11 +50,7 @@ Or install from a checkout with `pi install /path/to/gslite`. Installing pulls t
 
 ## Documentation
 
-- [`docs/gentle-shell.md`](docs/gentle-shell.md) — the technical reference.
-- [`docs/readme-reference.md#organic-driven-development`](docs/readme-reference.md#organic-driven-development) — the long-form reference, starting with the ODD protocol.
-- [`docs/desktop-rpc.md`](docs/desktop-rpc.md) — the Desktop RPC surface.
-- [`docs/permission-modes.md`](docs/permission-modes.md) — normal, auto and YOLO permissions.
-- [`docs/review-integration.md`](docs/review-integration.md) — native review.
+The reference lives in [`docs/`](docs/): the command reference, the ODD protocol in long form (start at [`docs/readme-reference.md`](docs/readme-reference.md#organic-driven-development)), the Desktop RPC surface, permission modes and the review integration.
 
 ## Development
 
