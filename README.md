@@ -22,18 +22,6 @@ pi install npm:@zhalker/gslite
 
 Or install from a checkout with `pi install /path/to/gslite`. Installing pulls the package's extensions and skills into your Pi home; it does not modify an existing Pi installation.
 
-## Run
-
-Start Pi as usual; the extensions load with the package.
-
-- `/gentle:guide` walks through the interface.
-- `/gentle:agents` manages subagents, `/gentle:jobs` the background ones.
-- `/gentle:profiles` configures models and routing, `/gentle:usage` shows subscription usage.
-- `/gentle:customize` changes appearance and settings, `/gentle:yolo` the session permissions.
-- `/gentle:review-mode` toggles receipt-driven review, `/gentle:persona` switches persona.
-
-Desktop clients talk to Pi in RPC mode through the `gentle-desktop-rpc` extension; the protocol is documented in [`docs/desktop-rpc.md`](docs/desktop-rpc.md).
-
 ## Documentation
 
 - [`docs/gentle-shell.md`](docs/gentle-shell.md) — the technical reference.
