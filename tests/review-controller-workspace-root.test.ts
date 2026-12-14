@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { __testing, createGentleAiExtension } from "../extensions/gentle-ai.ts";
@@ -994,4 +994,235 @@ test("request context rejects a harmless alias resolving into a sensitive direct
  const native = fakeNative({ targetStatus: async () => { calls++; throw new Error("must not read aliased secrets"); } });
  const result = await __testing.executeReviewControllerOperation({ operation: "start", input: JSON.stringify({ mode: "ordinary", requestContextPath: "alias/request.md" }) }, cwd, native);
  assert.equal(result.reason, "request-context-sensitive-path"); assert.equal(calls, 0);
+});
+
+// gslite#14: one Git child answers both workspace identity queries; any failed
+// or ambiguous answer is discarded whole and the original separate queries run
+// once each.
+type ReviewGitCall = { args: string[]; options: Record<string, unknown> & { cwd?: string; env?: NodeJS.ProcessEnv } };
+const IDENTITY_COMBINED = ["rev-parse", "--show-toplevel", "--git-common-dir"];
+const IDENTITY_TOPLEVEL = ["rev-parse", "--show-toplevel"];
+const IDENTITY_COMMON = ["rev-parse", "--git-common-dir"];
+
+function scriptedReviewGit(responses: Record<string, string | Error>): { run: typeof execFileSync; calls: ReviewGitCall[] } {
+	const calls: ReviewGitCall[] = [];
+	const run = ((file: string, args: readonly string[], options: ReviewGitCall["options"]) => {
+		assert.equal(file, "git");
+		calls.push({ args: [...args], options });
+		const response = responses[args.join(" ")];
+		if (response === undefined) throw new Error(`unscripted git ${args.join(" ")}`);
+		if (response instanceof Error) throw response;
+		return response;
+	}) as unknown as typeof execFileSync;
+	return { run, calls };
+}
+
+function recordingReviewGit(fail: (args: readonly string[]) => Error | undefined = () => undefined): { run: typeof execFileSync; calls: ReviewGitCall[] } {
+	const calls: ReviewGitCall[] = [];
+	const run = ((file: string, args: readonly string[], options: ReviewGitCall["options"]) => {
+		calls.push({ args: [...args], options });
+		const failure = fail(args);
+		if (failure) throw failure;
+		return execFileSync(file, args, options as Parameters<typeof execFileSync>[2]);
+	}) as unknown as typeof execFileSync;
+	return { run, calls };
+}
+
+function gitExitError(stdout = ""): Error {
+	return Object.assign(new Error("Command failed: git rev-parse"), { status: 128, stdout, stderr: "fatal: synthetic failure\n" });
+}
+
+function identityFixture(t: test.TestContext) {
+	const fixture = realpathSync.native(mkdtempSync(join(tmpdir(), "gentle-pi-review-identity-")));
+	t.after(() => rmSync(fixture, { recursive: true, force: true }));
+	const top = join(fixture, "work");
+	const cwd = join(top, "nested");
+	const common = join(fixture, "store", "common");
+	const altTop = join(fixture, "alt-work");
+	const altCommon = join(fixture, "alt-common");
+	for (const path of [cwd, common, altTop, altCommon]) mkdirSync(path, { recursive: true });
+	const real = (path: string) => realpathSync.native(path);
+	return { fixture, top, cwd, common, altTop, altCommon, expected: { toplevel: real(top), commonDir: real(common) }, fallback: { toplevel: real(altTop), commonDir: real(altCommon) } };
+}
+
+function isolatedGitEnvironment(fixture: string): NodeJS.ProcessEnv {
+	const config = join(fixture, "empty.gitconfig");
+	writeFileSync(config, "");
+	return { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_"))), GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: "1" };
+}
+
+function isolatedRepository(root: string, env: NodeJS.ProcessEnv): void {
+	mkdirSync(root, { recursive: true });
+	execFileSync("git", ["init", "--quiet", "-b", "main", root], { env, windowsHide: true });
+	writeFileSync(join(root, "app.ts"), "export const value = 1;\n");
+	execFileSync("git", ["add", "."], { cwd: root, env, windowsHide: true });
+	execFileSync("git", ["-c", "user.name=Identity Test", "-c", "user.email=identity@example.invalid", "commit", "--quiet", "-m", "initial"], { cwd: root, env, windowsHide: true });
+}
+
+function withAmbientEnvironment(t: test.TestContext, values: Record<string, string>): void {
+	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+	Object.assign(process.env, values);
+	t.after(() => {
+		for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+	});
+}
+
+test("review workspace identity: one combined child answers LF output with the site's cwd, options and GIT_* filter", t => {
+	const f = identityFixture(t);
+	withAmbientEnvironment(t, { GIT_GENTLE_IDENTITY_UPPER: "1", Git_Gentle_Identity_Mixed: "1", XGIT_GENTLE_IDENTITY_KEEP: "1", GENTLE_GIT_IDENTITY_KEEP: "1" });
+	const expectedEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
+	// The common dir is relative to the site's cwd and each record is trimmed.
+	const git = scriptedReviewGit({ [IDENTITY_COMBINED.join(" ")]: ` ${f.top}\t\n${relative(f.cwd, f.common)} \n` });
+	assert.deepEqual(__testing.reviewWorkspaceGitIdentity(f.cwd, git.run), f.expected);
+	assert.deepEqual(git.calls.map(call => call.args), [IDENTITY_COMBINED]);
+	const { env, ...options } = git.calls[0].options;
+	assert.deepEqual(options, { cwd: f.cwd, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+	assert.deepEqual(env, expectedEnv);
+	assert.equal(Object.keys(env ?? {}).some(key => key.toUpperCase().startsWith("GIT_")), false);
+	assert.equal(env?.XGIT_GENTLE_IDENTITY_KEEP, "1");
+	assert.equal(env?.GENTLE_GIT_IDENTITY_KEEP, "1");
+});
+
+test("review workspace identity: one combined child answers CRLF output", t => {
+	const f = identityFixture(t);
+	const git = scriptedReviewGit({ [IDENTITY_COMBINED.join(" ")]: `${f.top}\r\n${f.common}\r\n` });
+	assert.deepEqual(__testing.reviewWorkspaceGitIdentity(f.cwd, git.run), f.expected);
+	assert.deepEqual(git.calls.map(call => call.args), [IDENTITY_COMBINED]);
+});
+
+test("review workspace identity: malformed or partial combined output is discarded whole and the separate queries run once", t => {
+	const f = identityFixture(t);
+	const outputs = {
+		empty: "",
+		"one line": `${f.top}\n`,
+		"missing final terminator": `${f.top}\n${f.common}`,
+		"CRLF then LF": `${f.top}\r\n${f.common}\n`,
+		"LF then CRLF": `${f.top}\n${f.common}\r\n`,
+		"embedded LF in a path": `${f.top}\nsuffix\n${f.common}\n`,
+		"embedded CR in a path": `${f.top}\rsuffix\n${f.common}\n`,
+		"empty first record": `\n${f.common}\n`,
+		"trailing blank record": `${f.top}\n${f.common}\n\n`,
+	};
+	for (const [name, output] of Object.entries(outputs)) {
+		const git = scriptedReviewGit({
+			[IDENTITY_COMBINED.join(" ")]: output,
+			[IDENTITY_TOPLEVEL.join(" ")]: `${f.altTop}\n`,
+			[IDENTITY_COMMON.join(" ")]: `${relative(f.cwd, f.altCommon)}\r\n`,
+		});
+		assert.deepEqual(__testing.reviewWorkspaceGitIdentity(f.cwd, git.run), f.fallback, name);
+		assert.deepEqual(git.calls.map(call => call.args), [IDENTITY_COMBINED, IDENTITY_TOPLEVEL, IDENTITY_COMMON], name);
+		assert.ok(git.calls.every(call => call.options.cwd === f.cwd), name);
+	}
+});
+
+test("review workspace identity: a failing combined child discards its stdout and falls back once", t => {
+	const f = identityFixture(t);
+	const git = scriptedReviewGit({
+		[IDENTITY_COMBINED.join(" ")]: gitExitError(`${f.top}\n${f.common}\n`),
+		[IDENTITY_TOPLEVEL.join(" ")]: `${f.altTop}\n`,
+		[IDENTITY_COMMON.join(" ")]: `${f.altCommon}\n`,
+	});
+	assert.deepEqual(__testing.reviewWorkspaceGitIdentity(f.cwd, git.run), f.fallback);
+	assert.deepEqual(git.calls.map(call => call.args), [IDENTITY_COMBINED, IDENTITY_TOPLEVEL, IDENTITY_COMMON]);
+});
+
+test("review workspace identity: a failing fallback propagates its own error without retry", t => {
+	const f = identityFixture(t);
+	const toplevelFailure = gitExitError();
+	const first = scriptedReviewGit({ [IDENTITY_COMBINED.join(" ")]: gitExitError(), [IDENTITY_TOPLEVEL.join(" ")]: toplevelFailure, [IDENTITY_COMMON.join(" ")]: `${f.altCommon}\n` });
+	assert.throws(() => __testing.reviewWorkspaceGitIdentity(f.cwd, first.run), error => error === toplevelFailure);
+	assert.deepEqual(first.calls.map(call => call.args), [IDENTITY_COMBINED, IDENTITY_TOPLEVEL]);
+	const commonFailure = gitExitError();
+	const second = scriptedReviewGit({ [IDENTITY_COMBINED.join(" ")]: `${f.top}\n`, [IDENTITY_TOPLEVEL.join(" ")]: `${f.altTop}\n`, [IDENTITY_COMMON.join(" ")]: commonFailure });
+	assert.throws(() => __testing.reviewWorkspaceGitIdentity(f.cwd, second.run), error => error === commonFailure);
+	assert.deepEqual(second.calls.map(call => call.args), [IDENTITY_COMBINED, IDENTITY_TOPLEVEL, IDENTITY_COMMON]);
+});
+
+test("review workspace identity: a well-formed combined answer keeps the native realpath failure of the separate path", t => {
+	const f = identityFixture(t);
+	const missing = join(f.fixture, "missing-top");
+	const answers = { [IDENTITY_TOPLEVEL.join(" ")]: `${missing}\n`, [IDENTITY_COMMON.join(" ")]: `${f.common}\n` };
+	const separate = scriptedReviewGit({ [IDENTITY_COMBINED.join(" ")]: gitExitError(), ...answers });
+	assert.throws(() => __testing.reviewWorkspaceGitIdentity(f.cwd, separate.run), { code: "ENOENT" });
+	const combined = scriptedReviewGit({ [IDENTITY_COMBINED.join(" ")]: `${missing}\n${f.common}\n`, ...answers });
+	assert.throws(() => __testing.reviewWorkspaceGitIdentity(f.cwd, combined.run), { code: "ENOENT" });
+	assert.deepEqual(combined.calls.map(call => call.args), [IDENTITY_COMBINED]);
+});
+
+test("review workspace identity: combined and separate answers agree for main, nested, linked and nested-repository sites", t => {
+	const fixture = realpathSync.native(mkdtempSync(join(tmpdir(), "gentle-pi-review-identity-git-")));
+	t.after(() => rmSync(fixture, { recursive: true, force: true }));
+	const env = isolatedGitEnvironment(fixture);
+	const main = join(fixture, "main");
+	isolatedRepository(main, env);
+	const linked = join(fixture, "linked");
+	execFileSync("git", ["worktree", "add", "--quiet", "-b", "linked", linked], { cwd: main, env, windowsHide: true });
+	const inner = join(main, "vendor", "inner");
+	isolatedRepository(inner, env);
+	const other = join(fixture, "other");
+	isolatedRepository(other, env);
+	for (const path of [join(main, "nested", "deeper"), join(linked, "nested"), join(inner, "nested")]) mkdirSync(path, { recursive: true });
+	// Ambient routing must not redirect any site to the unrelated repository.
+	withAmbientEnvironment(t, { GIT_DIR: join(other, ".git"), GIT_WORK_TREE: other });
+	const real = (path: string) => realpathSync.native(path);
+	const mainIdentity = { toplevel: real(main), commonDir: real(join(main, ".git")) };
+	const linkedIdentity = { toplevel: real(linked), commonDir: real(join(main, ".git")) };
+	const innerIdentity = { toplevel: real(inner), commonDir: real(join(inner, ".git")) };
+	const sites: Array<[string, { toplevel: string; commonDir: string }]> = [
+		[main, mainIdentity], [join(main, "nested", "deeper"), mainIdentity], [join(main, "vendor"), mainIdentity],
+		[linked, linkedIdentity], [join(linked, "nested"), linkedIdentity],
+		[inner, innerIdentity], [join(inner, "nested"), innerIdentity],
+	];
+	for (const [cwd, expected] of sites) {
+		const fast = recordingReviewGit();
+		assert.deepEqual(__testing.reviewWorkspaceGitIdentity(cwd, fast.run), expected, cwd);
+		assert.deepEqual(fast.calls.map(call => [call.args, call.options.cwd]), [[IDENTITY_COMBINED, cwd]], cwd);
+		const separate = recordingReviewGit(args => args.length === 3 ? gitExitError() : undefined);
+		assert.deepEqual(__testing.reviewWorkspaceGitIdentity(cwd, separate.run), expected, cwd);
+		assert.deepEqual(separate.calls.map(call => [call.args, call.options.cwd]), [[IDENTITY_COMBINED, cwd], [IDENTITY_TOPLEVEL, cwd], [IDENTITY_COMMON, cwd]], cwd);
+	}
+});
+
+test("review workspace identity: the public review resolution uses one child per site, falls back on failure and keeps bootstrap", async t => {
+	const fixture = realpathSync.native(mkdtempSync(join(tmpdir(), "gentle-pi-review-identity-public-")));
+	t.after(() => { __testing.setReviewWorkspaceGitRunnerForTesting(undefined); rmSync(fixture, { recursive: true, force: true }); });
+	const env = isolatedGitEnvironment(fixture);
+	const root = join(fixture, "repo");
+	isolatedRepository(root, env);
+	const nested = join(root, "nested");
+	mkdirSync(nested);
+	const requests: string[] = [];
+	const native = fakeNative({
+		reviewMode: async () => ({ operation: "status", scope: "global", status: { global: "on", cloneLocal: "", effective: "on", source: "global" } }),
+		targetStatus: async request => { requests.push(request.cwd); throw new Error("entry only"); },
+	});
+	const fast = recordingReviewGit();
+	__testing.setReviewWorkspaceGitRunnerForTesting(fast.run);
+	await __testing.executeReviewControllerOperation({ operation: "inspect", workspaceRoot: nested }, nested, native);
+	assert.deepEqual(requests, [root]);
+	assert.ok(fast.calls.length > 0);
+	assert.ok(fast.calls.every(call => JSON.stringify(call.args) === JSON.stringify(IDENTITY_COMBINED) && call.options.cwd === nested), JSON.stringify(fast.calls.map(call => [call.args, call.options.cwd])));
+
+	requests.length = 0;
+	const fallback = recordingReviewGit(args => args.length === 3 ? gitExitError(`${fixture}\n${fixture}\n`) : undefined);
+	__testing.setReviewWorkspaceGitRunnerForTesting(fallback.run);
+	await __testing.executeReviewControllerOperation({ operation: "inspect", workspaceRoot: nested }, nested, native);
+	assert.deepEqual(requests, [root]);
+	assert.ok(fallback.calls.length > 0 && fallback.calls.length % 3 === 0);
+	for (let index = 0; index < fallback.calls.length; index += 3) {
+		assert.deepEqual(fallback.calls.slice(index, index + 3).map(call => [call.args, call.options.cwd]), [[IDENTITY_COMBINED, nested], [IDENTITY_TOPLEVEL, nested], [IDENTITY_COMMON, nested]]);
+	}
+
+	requests.length = 0;
+	const plain = join(fixture, "plain");
+	mkdirSync(plain);
+	const bootstrap = recordingReviewGit();
+	__testing.setReviewWorkspaceGitRunnerForTesting(bootstrap.run);
+	const result = await __testing.executeReviewControllerOperation({ operation: "inspect", workspaceRoot: plain }, plain, native);
+	assert.equal(result.status, "blocked");
+	assert.deepEqual(requests, [plain]);
+	assert.ok(bootstrap.calls.length > 0 && bootstrap.calls.length % 2 === 0);
+	for (let index = 0; index < bootstrap.calls.length; index += 2) {
+		assert.deepEqual(bootstrap.calls.slice(index, index + 2).map(call => [call.args, call.options.cwd]), [[IDENTITY_COMBINED, plain], [IDENTITY_TOPLEVEL, plain]]);
+	}
 });
