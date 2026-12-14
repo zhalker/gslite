@@ -33,6 +33,8 @@ function childProcess(): typeof import("node:child_process") {
 
 function fakeGitResult(command: string, args: readonly string[], cwd: string): string {
 	if (command !== "git") return "";
+	// Batched workspace identity fast path: one terminated answer per query.
+	if (args.length === 3 && args[0] === "rev-parse" && args[1] === "--show-toplevel" && args[2] === "--git-common-dir") return `${cwd}\n${cwd}/.git\n`;
 	if (args.includes("--show-toplevel")) return cwd;
 	if (args.includes("--git-common-dir")) return `${cwd}/.git`;
 	if (args.includes("--show-object-format")) return "sha1";
@@ -157,8 +159,7 @@ async function captureOwnedRoutes(t: TestContext): Promise<{ captures: Capture[]
 		const review = tools.get("gentle_review");
 		assert.ok(review, "gentle_review public handler must be registered");
 		await trace(captures, traces, "gentle_review inspect", () => review.execute("capture", { operation: "inspect", workspaceRoot: cwd }, undefined, undefined, { cwd, hasUI: false } as never), [
-			{ kind: "execFileSync", command: "git", args: ["rev-parse", "--show-toplevel"] },
-			{ kind: "execFileSync", command: "git", args: ["rev-parse", "--git-common-dir"] },
+			{ kind: "execFileSync", command: "git", args: ["rev-parse", "--show-toplevel", "--git-common-dir"] },
 		]);
 
 		const authority = await trace(captures, traces, "repository authority", () => repository.reviewStoreRootForRepositoryV1(cwd), [

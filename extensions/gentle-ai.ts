@@ -9558,16 +9558,43 @@ async function reconcileNativeMutationFailure(
 	}
 }
 
-function reviewWorkspaceGitIdentity(cwd: string): { toplevel: string; commonDir: string } {
+// Test seam for the workspace identity Git child; defaults to `execFileSync`.
+// This module-level override is shared by calls until the test resets it.
+let reviewWorkspaceGitRunner: typeof execFileSync | undefined;
+
+function setReviewWorkspaceGitRunnerForTesting(run: typeof execFileSync | undefined): void {
+	reviewWorkspaceGitRunner = run;
+}
+
+// One answer per query, each ended by the same terminator. Git prints paths
+// raw, so an empty answer, a line break inside a path or any other shape is
+// ambiguous and yields nothing rather than a guess.
+function reviewWorkspaceIdentityAnswers(output: string): [string, string] | undefined {
+	const match = /^([^\r\n]+)(\r?\n)([^\r\n]+)\2$/.exec(output);
+	return match ? [match[1], match[3]] : undefined;
+}
+
+function reviewWorkspaceGitIdentity(cwd: string, run: typeof execFileSync = reviewWorkspaceGitRunner ?? execFileSync): { toplevel: string; commonDir: string } {
 	// Discovery must describe the selected directory, never an ambient Git
 	// override pointing at a different repository or worktree.
 	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 	const git = (...arguments_: string[]): string =>
-		execFileSync("git", arguments_, { cwd, env, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
+		String(run("git", arguments_, { cwd, env, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }));
+	// Fast path (gslite#14): one child answers both queries. A failure or an
+	// ambiguous answer discards all of its output, including any stdout on the
+	// error, and the original separate queries run once each, without retry.
+	let answers: [string, string] | undefined;
+	try { answers = reviewWorkspaceIdentityAnswers(git("rev-parse", "--show-toplevel", "--git-common-dir")); }
+	catch { answers = undefined; }
 	// Native realpath, like the candidate registry's root keys: the JS one keeps
 	// Windows 8.3 short names, so one root could compare as two (#3482).
-	const toplevel = realpathSync.native(git("rev-parse", "--show-toplevel"));
-	const commonDir = realpathSync.native(resolve(cwd, git("rev-parse", "--git-common-dir")));
+	if (answers) {
+		const toplevel = realpathSync.native(answers[0].trim());
+		const commonDir = realpathSync.native(resolve(cwd, answers[1].trim()));
+		return { toplevel, commonDir };
+	}
+	const toplevel = realpathSync.native(git("rev-parse", "--show-toplevel").trim());
+	const commonDir = realpathSync.native(resolve(cwd, git("rev-parse", "--git-common-dir").trim()));
 	return { toplevel, commonDir };
 }
 
@@ -12203,6 +12230,8 @@ export const __testing = {
 	readSavedModelConfig,
 	readSavedModelConfigAsync,
 	setCandidateViewSymlinkProbeForTesting,
+	reviewWorkspaceGitIdentity,
+	setReviewWorkspaceGitRunnerForTesting,
 	CandidateViewSymlinkProbeUnavailableError,
 	scanCandidateTreeForSymlinks,
 	parseReviewControllerParameters,

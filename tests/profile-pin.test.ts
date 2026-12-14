@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -377,9 +377,10 @@ test("repeated profile pin status reads share a single Git resolution through th
 	clearSessionWorktreeMemo();
 
 	let spawns = 0;
+	const gitArguments: string[][] = [];
 	const original = childProcess.execFileSync;
 	childProcess.execFileSync = ((...args: Parameters<typeof original>) => {
-		if (args[0] === "git") spawns++;
+		if (args[0] === "git") { spawns++; gitArguments.push([...(args[1] as readonly string[])]); }
 		return original(...args);
 	}) as typeof original;
 	syncBuiltinESMExports();
@@ -393,5 +394,8 @@ test("repeated profile pin status reads share a single Git resolution through th
 	for (let i = 0; i < 5; i++) {
 		assert.deepEqual(readProfilePinStatus(repo), first);
 	}
-	assert.equal(spawns, 2, "repeated status reads must not spawn additional git rev-parse children");
+	assert.equal(spawns, 1, "repeated status reads must not spawn additional git rev-parse children");
+	// The single child is the batched identity query: both rev-parse flags together.
+	const [query] = gitArguments;
+	assert.deepEqual(query, ["--no-optional-locks", "-C", realpathSync(repo), "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]);
 });
