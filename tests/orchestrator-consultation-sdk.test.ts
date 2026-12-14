@@ -73,13 +73,13 @@ test("public SDK publishes, consults, pages, withdraws and replaces isolated own
 		for (const cwd of roots) git(clone, "worktree", "add", "--detach", cwd, "HEAD");
 		const gitProbes = new Map<string, number>();
 		const metadataQuery = new AsyncLocalStorage<string>();
-		const gitProbeOrigins: Array<{ cwd: string; caller?: string; operation: string; origin: string[] }> = [];
+		const gitProbeOrigins: Array<{ cwd: string; caller?: string; operation: string; args: string[]; origin: string[] }> = [];
 		const runGit = new Proxy(execFileSync, { apply(target, _this, [command, args, options]) {
 			assert.equal(command, "git");
 			assert.ok(String(args[args.indexOf("-C") + 1]).startsWith(root + "/"));
 			const cwd = String(args[args.indexOf("-C") + 1]);
 			const caller = metadataQuery.getStore();
-			gitProbeOrigins.push({ cwd, caller, operation: String(args.at(-1)), origin: (new Error().stack ?? "").split("\n").flatMap(line => {
+			gitProbeOrigins.push({ cwd, caller, operation: String(args.at(-1)), args: args.map(String), origin: (new Error().stack ?? "").split("\n").flatMap(line => {
 				const name = line.match(/\bat (?:async )?([A-Za-z_][\w.$]*)\s*\(/)?.[1];
 				return name ? [name] : [];
 			}).slice(0, 8) });
@@ -357,11 +357,19 @@ test("public SDK publishes, consults, pages, withdraws and replaces isolated own
 		// Negative control: a Git lookup started by an async query is counted,
 		// including after an await. The real metadata operations must add none.
 		const beforeControl = gitProbes.get(roots[1]) ?? 0;
+		const controlStart = gitProbeOrigins.length;
+		let controlIdentity: ReturnType<typeof resolver>;
 		await metadataQuery.run(roots[1], async () => {
 			await new Promise<void>(resolve => setImmediate(resolve));
-			resolver(roots[1], roots[1]);
+			controlIdentity = resolver(roots[1], roots[1]);
 		});
-		assert.equal(gitProbes.get(roots[1]), beforeControl + 2, "query-origin Git probes must remain detectable");
+		assert.equal(gitProbes.get(roots[1]), beforeControl + 1, "query-origin Git probes must remain detectable");
+		// The control resolves through the batched identity route: one child asks
+		// both queries together and its answer is the worktree's real identity.
+		assert.deepEqual(gitProbeOrigins.slice(controlStart).filter(probe => probe.caller === roots[1]).map(({ cwd, args }) => ({ cwd, args })), [{
+			cwd: roots[1], args: ["--no-optional-locks", "-C", roots[1], "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+		}], "one combined identity query answers the control");
+		assert.deepEqual(controlIdentity!, { root: realpathSync(roots[1]), commonDir: realpathSync(join(clone, ".git")) });
 		const first = await consult();
 		assert.equal(first.status, "available");
 		// A discrete publication can race an unrelated query in the real SDK.

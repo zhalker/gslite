@@ -18,21 +18,27 @@ function store(t: test.TestContext): string {
 
 test("workspace identity and tree scans remove mixed-case Git overrides before dispatch", async () => {
  const previousEnv = process.env, original = childProcess.execFileSync;
- const seen: NodeJS.ProcessEnv[] = [];
+ const seen: NodeJS.ProcessEnv[] = [], identityQueries: string[][] = [];
+ let scans = 0;
  const cwd = realpathSync(process.cwd());
  process.env = { ...previousEnv, git_dir: "fixture-must-not-select-a-repository", GiT_WoRk_TrEe: "fixture-must-not-select-a-worktree" };
  childProcess.execFileSync = ((_file, args, options) => {
   assert.equal(args[0], "rev-parse");
+  identityQueries.push([...args]);
   seen.push(options.env);
-  return cwd + "\n";
+  // Only the exact batched query gets its fast-path answer: two terminated paths.
+  const combined = args.length === 3 && args[1] === "--show-toplevel" && args[2] === "--git-common-dir";
+  return combined ? `${cwd}\n${cwd}\n` : cwd + "\n";
  }) as typeof childProcess.execFileSync;
  syncBuiltinESMExports();
  try {
-  const scanner = new CandidateTreeSymlinkScanner((_file, _args, options) => { seen.push(options.env); return ""; });
+  const scanner = new CandidateTreeSymlinkScanner((_file, _args, options) => { scans++; seen.push(options.env); return ""; });
   assert.equal(scanner.scan(cwd, "f".repeat(40)), "no-symlinks");
   const result = await __testing.executeReviewControllerOperation({ operation: "status", workspaceRoot: cwd }, cwd, {} as any);
   assert.equal(result.outcome, "native-status-unsupported");
-  assert.equal(seen.length, 3, "one tree scan and both workspace identity queries exercised");
+  assert.deepEqual(identityQueries, [["rev-parse", "--show-toplevel", "--git-common-dir"]], "one combined workspace identity query, no fallback");
+  assert.equal(scans, 1, "one tree scan exercised");
+  assert.equal(seen.length, 2, "one tree scan and one combined workspace identity query exercised");
   for (const env of seen) assert.deepEqual(Object.keys(env).filter(key => /^git_/i.test(key)), []);
  } finally { process.env = previousEnv; childProcess.execFileSync = original; syncBuiltinESMExports(); }
 });
