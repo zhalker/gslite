@@ -37,13 +37,29 @@ export function nativeRootSpelling(path: string, platform: NodeJS.Platform = pro
 	return platform === "win32" ? path.replaceAll("/", "\\") : path;
 }
 
+// One answer per query, each ended by the same terminator. Git prints paths
+// raw, so an empty answer, a line break inside a path or any other shape is
+// ambiguous and yields nothing rather than a guess.
+function batchedIdentityAnswers(output: string): [string, string] | undefined {
+	const match = /^([^\r\n]+)(\r?\n)([^\r\n]+)\2$/.exec(output);
+	return match ? [match[1], match[3]] : undefined;
+}
+
 export function resolveSessionWorktreeWithGit(path: string, cwd: string, run: typeof execFileSync = execFileSync): WorktreeIdentity | undefined {
 	try {
 		const directory = canonicalDirectory(path, cwd);
 		// Ambient Git routing must not redirect a path into another repository.
 		const env = worktreeGitEnvironment();
-		const git = (arg: string) => String(run("git", ["--no-optional-locks", "-C", directory, "rev-parse", "--path-format=absolute", arg], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, env })).replace(/\r?\n$/, "");
-		return { root: realpathSync(git("--show-toplevel")), commonDir: realpathSync(git("--git-common-dir")) };
+		const git = (...queries: string[]) => String(run("git", ["--no-optional-locks", "-C", directory, "rev-parse", "--path-format=absolute", ...queries], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, env }));
+		// Fast path (gslite#14): one child answers both queries. A failure or an
+		// ambiguous answer discards all of its output, including any stdout on the
+		// error, and the original separate queries run once each, without retry.
+		let answers: [string, string] | undefined;
+		try { answers = batchedIdentityAnswers(git("--show-toplevel", "--git-common-dir")); }
+		catch { answers = undefined; }
+		if (answers) return { root: realpathSync(answers[0]), commonDir: realpathSync(answers[1]) };
+		const single = (query: string) => git(query).replace(/\r?\n$/, "");
+		return { root: realpathSync(single("--show-toplevel")), commonDir: realpathSync(single("--git-common-dir")) };
 	} catch {
 		return undefined;
 	}
@@ -75,7 +91,7 @@ interface MemoEntry { identity: WorktreeIdentity; directory: string; fingerprint
 const memoInvalidators = new Set<() => void>();
 
 // Startup asks the same (cwd, cwd) question from several extensions; each
-// answer costs two synchronous Git children. Only proven repositories are
+// answer costs one synchronous Git child, or three when it falls back. Only proven repositories are
 // memoized, and every hit re-checks their filesystem identity, so removal,
 // replacement, a nested `.git` and bootstrap (never cached) are seen at once.
 // The TTL bounds what stat cannot see, such as Git config edits.

@@ -220,14 +220,184 @@ test("session startup identity lookup hides its direct Git children", (t) => {
 	const calls: Array<{ command: string; args: readonly string[]; options: Record<string, unknown> }> = [];
 	const run = ((command: string, args: readonly string[], options: Record<string, unknown>) => {
 		calls.push({ command, args, options });
-		return args.at(-1) === "--show-toplevel" ? `${f.main}\n` : `${join(f.main, ".git")}\n`;
+		return `${f.main}\n${join(f.main, ".git")}\n`;
 	}) as typeof import("node:child_process").execFileSync;
 	assert.equal(resolveSessionWorktreeWithGit(f.main, f.main, run)?.root, f.main);
-	assert.equal(calls.length, 2);
+	assert.equal(calls.length, 1, "both identity queries share one Git child");
 	for (const call of calls) {
 		assert.equal(call.command, "git");
 		assert.equal(call.options.shell, false);
 		assert.equal(call.options.windowsHide, true);
+	}
+});
+
+// gslite#14 (odd/tasks/session-git-identity.md T1): one Git child answers both
+// identity queries; anything but an unambiguous two-record answer discards the
+// whole batched output and runs today's two separate queries once each.
+type GitCall = { command: string; args: string[]; options: Record<string, unknown> };
+const TOPLEVEL = "--show-toplevel";
+const COMMON_DIR = "--git-common-dir";
+const gitArgs = (directory: string, ...queries: string[]) => ["--no-optional-locks", "-C", directory, "rev-parse", "--path-format=absolute", ...queries];
+
+function scriptedGit(answer: (queries: string[]) => string): { run: typeof execFileSync; calls: GitCall[] } {
+	const calls: GitCall[] = [];
+	const run = ((command: string, args: readonly string[], options: Record<string, unknown>) => {
+		calls.push({ command, args: [...args], options: { ...options } });
+		return answer(args.slice(5));
+	}) as typeof execFileSync;
+	return { run, calls };
+}
+
+// Answers each query alone as Git would, and the batched pair through `batched`.
+function separateAnswers(identity: { root: string; commonDir: string }, batched: () => string, terminator = "\n") {
+	return (queries: string[]) => {
+		if (queries.length > 1) return batched();
+		if (queries[0] === TOPLEVEL) return `${identity.root}${terminator}`;
+		if (queries[0] === COMMON_DIR) return `${identity.commonDir}${terminator}`;
+		throw new Error(`unexpected query ${queries.join(" ")}`);
+	};
+}
+
+function withAmbientGitRouting<T>(foreign: string, action: () => T): T {
+	const poisoned = { GIT_DIR: join(foreign, ".git"), GIT_WORK_TREE: foreign, GIT_COMMON_DIR: join(foreign, ".git"), GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.worktree", GIT_CONFIG_VALUE_0: foreign };
+	const previous = Object.fromEntries(Object.keys(poisoned).map(key => [key, process.env[key]]));
+	try {
+		Object.assign(process.env, poisoned);
+		return action();
+	} finally {
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+	}
+}
+
+// Every child, batched or separate, keeps the original guards and limits.
+function assertGuardedOptions(call: GitCall) {
+	assert.equal(call.command, "git");
+	const { env, ...rest } = call.options;
+	assert.deepEqual(rest, { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true });
+	assert.deepEqual(Object.keys(env as object).filter(key => key.toUpperCase().startsWith("GIT_")), [], "no ambient GIT_* reaches the child");
+	assert.equal((env as NodeJS.ProcessEnv).PATH ?? (env as NodeJS.ProcessEnv).Path, process.env.PATH ?? process.env.Path, "the rest of the environment is passed through");
+}
+
+test("batched identity lookup answers both queries from one guarded Git child", (t) => {
+	const f = fixture(t);
+	const main = { root: f.main, commonDir: realpathSync(join(f.main, ".git")) };
+	const git = scriptedGit(separateAnswers(main, () => `${f.main}\n${join(f.main, ".git")}\n`));
+	const identity = withAmbientGitRouting(f.other, () => resolveSessionWorktreeWithGit(f.main, f.main, git.run));
+	assert.deepEqual(identity, main);
+	assert.deepEqual(git.calls.map(call => call.args), [gitArgs(f.main, TOPLEVEL, COMMON_DIR)]);
+	assertGuardedOptions(git.calls[0]);
+});
+
+test("batched identity lookup accepts Windows CRLF answers and keeps linked worktree semantics", (t) => {
+	const f = fixture(t);
+	const linked = { root: f.linked, commonDir: realpathSync(join(f.main, ".git")) };
+	const git = scriptedGit(separateAnswers(linked, () => `${f.linked.replaceAll("\\", "/")}\r\n${join(f.main, ".git").replaceAll("\\", "/")}\r\n`));
+	assert.deepEqual(resolveSessionWorktreeWithGit(join(f.alias, "src", "file.ts"), f.main, git.run), linked);
+	assert.deepEqual(git.calls.map(call => call.args), [gitArgs(join(f.linked, "src"), TOPLEVEL, COMMON_DIR)], "the alias is canonicalized to the file's directory before Git sees it");
+});
+
+test("batched identity lookup preserves legitimate whitespace in repository paths", (t) => {
+	const f = fixture(t);
+	const spaced = join(f.dir, " spaced  root");
+	const common = join(spaced, " .git dir");
+	mkdirSync(common, { recursive: true });
+	const git = scriptedGit(separateAnswers({ root: spaced, commonDir: common }, () => `${spaced}\n${common}\n`));
+	assert.deepEqual(resolveSessionWorktreeWithGit(spaced, f.dir, git.run), { root: spaced, commonDir: common });
+	assert.equal(git.calls.length, 1);
+});
+
+for (const [name, batched] of [
+	["a failed batched command, even with complete stdout", (foreign: { root: string; commonDir: string }) => () => { throw Object.assign(new Error("git failed"), { status: 128, stdout: `${foreign.root}\n${foreign.commonDir}\n` }); }],
+	["a single record", (foreign: { root: string; commonDir: string }) => () => `${foreign.root}\n`],
+	["empty output", () => () => ""],
+	["an empty first record", (foreign: { root: string; commonDir: string }) => () => `\n${foreign.commonDir}\n`],
+	["an empty second record", (foreign: { root: string; commonDir: string }) => () => `${foreign.root}\n\n`],
+	["an extra record, as a path holding a newline prints", (foreign: { root: string; commonDir: string }) => () => `${foreign.root}\nsuffix\n${foreign.commonDir}\n`],
+	["a missing final terminator", (foreign: { root: string; commonDir: string }) => () => `${foreign.root}\n${foreign.commonDir}`],
+	["mixed line terminators", (foreign: { root: string; commonDir: string }) => () => `${foreign.root}\r\n${foreign.commonDir}\n`],
+	["a lone carriage return inside a record", (foreign: { root: string; commonDir: string }) => () => `${foreign.root}\rx\n${foreign.commonDir}\n`],
+] as const) {
+	test(`batched identity lookup discards ${name} and runs the original separate queries once each`, (t) => {
+		const f = fixture(t);
+		const main = { root: f.main, commonDir: realpathSync(join(f.main, ".git")) };
+		const foreign = { root: f.other, commonDir: join(f.other, ".git") };
+		const git = scriptedGit(separateAnswers(main, batched(foreign)));
+		const identity = withAmbientGitRouting(f.other, () => resolveSessionWorktreeWithGit(f.main, f.main, git.run));
+		assert.deepEqual(identity, main, "no batched record is mixed into the answer");
+		assert.deepEqual(git.calls.map(call => call.args), [gitArgs(f.main, TOPLEVEL, COMMON_DIR), gitArgs(f.main, TOPLEVEL), gitArgs(f.main, COMMON_DIR)]);
+		for (const call of git.calls) assertGuardedOptions(call);
+		assert.deepEqual(git.calls[1].options, git.calls[0].options, "fallback reuses the exact child options");
+		assert.deepEqual(git.calls[2].options, git.calls[0].options);
+	});
+}
+
+test("fallback keeps the original CRLF stripping of each separate answer", (t) => {
+	const f = fixture(t);
+	const main = { root: f.main, commonDir: realpathSync(join(f.main, ".git")) };
+	const git = scriptedGit(separateAnswers(main, () => { throw new Error("batched failed"); }, "\r\n"));
+	assert.deepEqual(resolveSessionWorktreeWithGit(f.main, f.main, git.run), main);
+	assert.equal(git.calls.length, 3);
+});
+
+test("fallback failures stay caught as before and are never retried", (t) => {
+	const f = fixture(t);
+	const main = { root: f.main, commonDir: realpathSync(join(f.main, ".git")) };
+	const failing = (query: string, malformed: boolean) => scriptedGit((queries) => {
+		if (queries.length > 1) { if (malformed) return `${f.main}\n`; throw new Error("batched failed"); }
+		if (queries[0] === query) throw new Error(`${query} failed`);
+		return separateAnswers(main, () => "")(queries);
+	});
+	for (const malformed of [false, true]) {
+		const first = failing(TOPLEVEL, malformed);
+		assert.equal(resolveSessionWorktreeWithGit(f.main, f.main, first.run), undefined);
+		assert.deepEqual(first.calls.map(call => call.args), [gitArgs(f.main, TOPLEVEL, COMMON_DIR), gitArgs(f.main, TOPLEVEL)], "a failed first query stops the fallback");
+		const second = failing(COMMON_DIR, malformed);
+		assert.equal(resolveSessionWorktreeWithGit(f.main, f.main, second.run), undefined);
+		assert.deepEqual(second.calls.map(call => call.args), [gitArgs(f.main, TOPLEVEL, COMMON_DIR), gitArgs(f.main, TOPLEVEL), gitArgs(f.main, COMMON_DIR)]);
+	}
+	const missing = scriptedGit(separateAnswers({ root: join(f.dir, "absent"), commonDir: main.commonDir }, () => { throw new Error("batched failed"); }));
+	assert.equal(resolveSessionWorktreeWithGit(f.main, f.main, missing.run), undefined, "an unresolvable fallback root is still caught");
+	assert.equal(missing.calls.length, 2, "the original order still stops before the second query");
+});
+
+test("an unresolvable batched root is caught without a fallback, as the original first answer was", (t) => {
+	const f = fixture(t);
+	const git = scriptedGit(separateAnswers({ root: f.main, commonDir: join(f.main, ".git") }, () => `${join(f.dir, "absent")}\n${join(f.main, ".git")}\n`));
+	assert.equal(resolveSessionWorktreeWithGit(f.main, f.main, git.run), undefined);
+	assert.equal(git.calls.length, 1);
+});
+
+test("real Git answers repository and worktree identity in one child, matching the original separate queries", (t) => {
+	const f = fixture(t);
+	const bare = join(f.dir, "bare.git");
+	const spaced = join(f.dir, " spaced  repo");
+	const isolated = { ...worktreeGitEnvironment(), GIT_CONFIG_GLOBAL: join(f.dir, "empty", "config"), GIT_CONFIG_NOSYSTEM: "1" };
+	execFileSync("git", ["init", "--quiet", "--bare", `--template=${join(f.dir, "empty")}`, bare], { env: isolated, stdio: "pipe" });
+	execFileSync("git", ["init", "--quiet", `--template=${join(f.dir, "empty")}`, spaced], { env: isolated, stdio: "pipe" });
+	// The reference refuses the batched form, so it runs exactly the original two queries.
+	const original = ((command: string, args: readonly string[], options: object) => {
+		if (args.length > 6) throw new Error("batched form refused");
+		return execFileSync(command, args, options);
+	}) as typeof execFileSync;
+	const main = { root: f.main, commonDir: realpathSync(join(f.main, ".git")) };
+	for (const [path, cwd, expected, spawnsExpected] of [
+		[f.main, f.main, main, 1],
+		[join("src", "file.ts"), f.linked, { root: f.linked, commonDir: main.commonDir }, 1],
+		[f.alias, f.main, { root: f.linked, commonDir: main.commonDir }, 1],
+		[spaced, f.dir, { root: spaced, commonDir: realpathSync(join(spaced, ".git")) }, 1],
+		[join(f.dir, "empty"), f.dir, undefined, 2],
+		[bare, f.dir, undefined, 2],
+		[join(f.dir, "absent"), f.dir, undefined, 0],
+	] as const) {
+		const reference = resolveSessionWorktreeWithGit(path, cwd, original);
+		let spawns = 0;
+		const counted = ((...args: Parameters<typeof execFileSync>) => { spawns++; return execFileSync(...args); }) as typeof execFileSync;
+		const identity = withAmbientGitRouting(f.other, () => resolveSessionWorktreeWithGit(path, cwd, counted));
+		assert.deepEqual(identity, expected, path);
+		assert.deepEqual(identity, reference, `${path} matches the original separate queries`);
+		assert.equal(spawns, spawnsExpected, `${path} Git children`);
 	}
 });
 
@@ -297,10 +467,10 @@ test("repeated startup resolutions of one cwd share a single Git resolution", (t
 	const spawns = countGitSpawns(t);
 	const first = resolveSessionWorktree(f.main, f.main);
 	for (let i = 0; i < 5; i++) assert.deepEqual(resolveSessionWorktree(f.main, f.main), first);
-	assert.equal(spawns(), 2, "one resolution is two rev-parse children");
+	assert.equal(spawns(), 1, "one resolution is one batched rev-parse child");
 	clearSessionWorktreeMemo();
 	resolveSessionWorktree(f.main, f.main);
-	assert.equal(spawns(), 4, "explicit invalidation forces a fresh resolution");
+	assert.equal(spawns(), 2, "explicit invalidation forces a fresh resolution");
 });
 
 test("memoized identity still observes removal, nested repositories and expiry", (t) => {
