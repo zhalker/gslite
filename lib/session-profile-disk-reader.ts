@@ -119,11 +119,12 @@ export function readSessionProfileDisk(
  * Internal seam for the append controller only; not part of the reader's public
  * contract. Same rules and result as readSessionProfileDisk, but the pre-read
  * observation is the caller's own capture: `branch` must be a detached JSON copy
- * taken from the source immediately before this call, and `unchanged` must take
- * a fresh capture of the source after the file read and compare session ID,
- * session file and the complete branch content with that capture. It is called
- * at most once, only after a successful file read; an exception it throws is
- * reported as unserializable-source. Nothing is cached across calls.
+ * taken from the source immediately before this call, and `unchanged` observes
+ * the source again after the file read. The controller may use a file/branch
+ * witness rather than reserialize the complete branch; equal witnesses do not
+ * detect every deep mutation or same-size/mtime rewrite. It is called at most
+ * once, only after a successful file read; an exception it throws is reported as
+ * unserializable-source. Nothing is cached across calls.
  */
 export function readCapturedSessionProfileDisk(
 	captured: { sessionId: unknown; path: unknown; branch: unknown },

@@ -74,6 +74,11 @@ function noProfile(manager: SessionProfileLifecycleManager): boolean {
 export function readSessionProfileAuthority(
  manager: SessionProfileLifecycleManager,
  observed?: { outcome?: SessionProfileAppendOutcome },
+ resumeOutcome?: {
+  outcome: SessionProfileAppendOutcome;
+  sessionId: string;
+  sessionFile: string | undefined;
+ },
 ): SessionProfileAuthority {
  try {
   const id = manager.getSessionId(),
@@ -83,7 +88,13 @@ export function readSessionProfileAuthority(
    clearSessionProfileBinding(id);
    return { available: true };
   }
-  const owned = readCurrentSessionProfileOutcome(manager);
+  // Only the synchronous resume handler passes its freshly corroborated bound
+  // outcome. Later events and all other callers continue to revalidate.
+  const owned = resumeOutcome &&
+   resumeOutcome.sessionId === id && resumeOutcome.sessionFile === file &&
+   resumeOutcome.outcome.status === "persisted" && resumeOutcome.outcome.state.status === "bound"
+    ? resumeOutcome.outcome
+    : readCurrentSessionProfileOutcome(manager);
   const outcome = owned ?? {
    status: "persisted" as const,
    state: readSessionProfileDisk(manager),

@@ -208,6 +208,20 @@ test("U3 independently evaluated binding readers share only process-local snapsh
  assert.equal(SESSION_PROFILE_CUSTOM_TYPE, "gentle-pi.session-profile/v1");
 });
 
+test("resume outcome with a different scope cannot authorize an unreadable profile", () => {
+ const manager = {
+  getSessionId: () => "resume-scope",
+  getSessionFile: () => undefined,
+  getBranch: () => [{ type: "custom", customType: SESSION_PROFILE_CUSTOM_TYPE }],
+ } as unknown as SessionProfileLifecycleManager;
+ const outcome = {
+  status: "persisted" as const,
+  state: { status: "bound" as const, binding: { kind: "bind" as const, origin: "user" as const, name: "wrong", modelProfiles: {} } },
+ };
+ assert.deepEqual(readSessionProfileAuthority(manager, undefined, { outcome, sessionId: "another-session", sessionFile: undefined }), { available: false });
+ assert.equal(readSessionProfileBinding("resume-scope"), undefined);
+});
+
 // Profile-less branches never depend on parsing the rest of the session file.
 function savedProfileLessSession(t: test.TestContext) {
  const root = mkdtempSync(join(tmpdir(), "u3-profileless-"));

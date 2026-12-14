@@ -1,5 +1,5 @@
 // Observable append authority and explicit lifecycle seams; no SDK or consumers.
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import {
  hasSessionProfileCandidateMetadata,
@@ -29,7 +29,8 @@ type Entry = {
  data?: unknown;
  [key: string]: unknown;
 };
-type Capture = { session: string; file: string | undefined; branch: Entry[] };
+type BranchWitness = { length: number; leaf: string | null; size: number; mtimeMs: number };
+type Capture = { session: string; file: string | undefined; branch: Entry[]; json?: string; witness?: BranchWitness };
 type Scope = {
  failed: Set<string>;
  established: boolean;
@@ -169,6 +170,16 @@ function detached<T>(value: T): T {
   throw new TypeError("Unserializable controller snapshot");
  }
 }
+// The default reader opens exactly the path the freshness witness stats. Keep
+// reader and witness eligibility together so lifecycle changes cannot split them;
+// custom readers and a supplied null retain the conservative full capture.
+function readSessionFile(file: string): string {
+ return readFileSync(file, "utf8");
+}
+function configuredReader(options: SessionProfileAppendOptions) {
+ const supplied = options.readFile;
+ return { read: supplied ?? readSessionFile, witnessEligible: supplied === undefined };
+}
 function unavailable(reason: SessionProfileControllerReason): SessionProfileAppendOutcome {
  return { status: "indeterminate", state: { status: "indeterminate", reason } };
 }
@@ -208,9 +219,21 @@ export function createSessionProfileAppendController(
  let generation = 0;
  const identity = {};
  let active: Scope | undefined;
- let readFile: ((file: string) => string) | undefined =
-  options.readFile ?? ((file: string) => readFileSync(file, "utf8"));
- function capture(): Capture {
+ let reader: ReturnType<typeof configuredReader> | undefined = configuredReader(options);
+ function branchWitness(raw: unknown[], file: string | undefined): BranchWitness | undefined {
+  if (!reader?.witnessEligible || file === undefined) return undefined;
+  const last = raw.at(-1) as { id?: unknown } | undefined;
+  const leaf = last === undefined && raw.length === 0 ? null : last?.id;
+  if (leaf !== null && (typeof leaf !== "string" || leaf.length === 0)) return undefined;
+  try {
+   const stat = statSync(file);
+   if (!stat.isFile() || !Number.isFinite(stat.mtimeMs)) return undefined;
+   return { length: raw.length, leaf: typeof leaf === "string" ? leaf : null, size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+   return undefined;
+  }
+ }
+ function capture(reference?: Capture, retainJson = false): Capture {
   if (!source) throw new Error("detached-source");
   const session = source.getSessionId(),
    file = source.getSessionFile();
@@ -227,7 +250,22 @@ export function createSessionProfileAppendController(
    )
     throw new Error("profile-metadata");
   }
-  const branch = detached(raw) as Entry[];
+  // This witness is a performance trade-off, not proof of content equality:
+  // same-leaf, same-length deep mutations and same-size/mtime rewrites can be
+  // missed. A custom reader or unavailable stat always uses the full capture.
+  const witness = retainJson || reference ? branchWitness(raw, file) : undefined;
+  if (reference?.witness && witness && session === reference.session && file === reference.file &&
+      isDeepStrictEqual(reference.witness, witness))
+   return { session, file, branch: reference.branch };
+  // Keep the first serialized observation only for this refresh. Identical JSON
+  // decodes to the same branch; differing text still needs the full comparison
+  // because object property order does not affect isDeepStrictEqual. The reused
+  // detached branch is read-only throughout the refresh; never mutate it in place.
+  const serialize = retainJson || reference !== undefined;
+  const json = serialize ? JSON.stringify(raw) : undefined;
+  const branch = (reference?.json !== undefined && reference.json === json
+   ? reference.branch
+   : serialize ? JSON.parse(json as string) : detached(raw)) as Entry[];
   if (
    branch.some(
     (entry) =>
@@ -240,7 +278,7 @@ export function createSessionProfileAppendController(
    throw new Error("metadata");
   if (new Set(branch.map((entry) => entry.id)).size !== branch.length)
    throw new Error("duplicate");
-  return { session, file, branch };
+  return { session, file, branch, ...(retainJson ? { json, witness } : {}) };
  }
  function scope(c: Capture): Scope {
   let files = scopes.get(c.session);
@@ -277,8 +315,9 @@ export function createSessionProfileAppendController(
    knownFailedEntryIds: s.failed,
    readFile(file: string) {
     try {
-     if (!readFile) throw new Error("detached-reader");
-     const text = readFile(file);
+     const read = reader?.read;
+     if (!read) throw new Error("detached-reader");
+     const text = read(file);
      s.established = true;
      return text;
     } catch (error) {
@@ -329,7 +368,7 @@ export function createSessionProfileAppendController(
    diskOptions(s, track),
    () => {
     try {
-     after.capture = capture();
+     after.capture = capture(c);
     } catch (error) {
      after.threw = true;
      throw error;
@@ -339,7 +378,7 @@ export function createSessionProfileAppendController(
   );
   // An unobservable post-read source fails the refresh as before.
   if (after.threw) throw new Error("source");
-  const current = unchanged(c, after.capture ?? capture());
+  const current = unchanged(c, after.capture ?? capture(c));
   return {
    state,
    current,
@@ -362,7 +401,7 @@ export function createSessionProfileAppendController(
  }
  function refresh(): SessionProfileAppendOutcome {
   try {
-   const c = capture(),
+   const c = capture(undefined, true),
     s = scope(c),
     latest = selected(c, s);
    if (s.pending && !isDeepStrictEqual(s.pending, latest))
@@ -675,7 +714,7 @@ export function createSessionProfileAppendController(
   generation++;
   source = undefined;
   appendEntry = undefined;
-  readFile = undefined;
+  reader = undefined;
   active = undefined;
   return token;
  }
@@ -761,8 +800,7 @@ export function createSessionProfileAppendController(
   detach();
   source = currentSource;
   appendEntry = currentAppend;
-  readFile =
-   currentOptions.readFile ?? ((file: string) => readFileSync(file, "utf8"));
+  reader = configuredReader(currentOptions);
   scopes = sourceScopes.get(currentSource) ?? new Map();
   sourceScopes.set(currentSource, scopes);
   if (context.reason === "fork") {

@@ -123,6 +123,15 @@ The result is the decoder result plus `entryIndex` and `lineNumber`, or
 `unserializable-source` (exported as `DiskProfileIndeterminateReason`).
 Reasons never carry record contents.
 
+The append controller's `refresh` may avoid reserializing the second branch
+observation when its length and leaf ID, and the session file's size and mtime,
+match its first observation. This optimization is used only with the default disk
+reader; a custom reader or unavailable file metadata uses a full second capture.
+An equal witness does **not** prove content equality: it can miss in-place deep
+branch changes or a same-size file rewrite with an unchanged or restored mtime.
+The direct `readSessionProfileDisk` API still takes full snapshots. Neither path
+promises protection against external writers or time-of-check/time-of-use races.
+
 Malformed JSON lines are skipped, matching Pi's session parser, so a file Pi
 opens never becomes permanently indeterminate here; `lineNumber` still counts
 physical lines. A malformed selected record is therefore
