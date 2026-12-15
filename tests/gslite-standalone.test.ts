@@ -24,12 +24,20 @@ import {
 	type GsliteLayout,
 } from "../lib/gslite-launcher.ts";
 import {
+	ensureActivePiRust,
 	ensurePiRust,
+	installedPiRustPath,
+	parsePiRustChecksums,
+	PI_RUST_ACTIVE_FILE,
 	PI_RUST_ASSETS,
 	PI_RUST_RELEASE_BASE_URL,
 	PI_RUST_VERSION,
 	piRustAssetUrl,
+	piRustInstallDir,
+	readActivePiRustVersion,
 	resolvePiRustAsset,
+	upgradePiRust,
+	writeActivePiRustVersion,
 	type PiRustAsset,
 } from "../lib/gslite-pi-rust.ts";
 
@@ -97,8 +105,8 @@ test("env isolates GSLite from inherited Pi homes and records the injection", ()
 	assert.equal(env.PI_EXTENSION_RUNTIME, "node");
 	assert.equal(env.PI_PROGRAM_STATUS_APP, "gslite");
 	assert.equal(env.PI_SKIP_VERSION_CHECK, "1");
-	assert.deepEqual(JSON.parse(env[CHILD_PACKAGE_INJECTION_ENV]!), { version: 1, noExtensions: true, extensionPaths: [packageRoot] });
-	assert.deepEqual(parseChildPackageInjection(env), { noExtensions: true, extensionPaths: [packageRoot] });
+	assert.deepEqual(JSON.parse(env[CHILD_PACKAGE_INJECTION_ENV]!), { version: 1, noExtensions: false, extensionPaths: [packageRoot] });
+	assert.deepEqual(parseChildPackageInjection(env), { noExtensions: false, extensionPaths: [packageRoot] });
 	// The input environment is not mutated.
 	assert.equal(base.GENTLE_PI_CONFIG_HOME, "/elsewhere/gentle-ai");
 	assert.equal(base.PI_CODING_AGENT_DIR, "/user/pi-agent");
@@ -121,17 +129,31 @@ test("env quotes a pi-rust path containing whitespace for child runners", () => 
 
 // ---- arguments and invocation (S5) ----
 
-test("invocation injects the package and passes every argument through", () => {
-	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, []), { command: piRustBin, args: ["--no-extensions", "--extension", packageRoot] });
-	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, ["--mode", "rpc"]), { command: piRustBin, args: ["--no-extensions", "--extension", packageRoot, "--mode", "rpc"] });
+test("invocation injects the package for sessions and leaves subcommands bare", () => {
+	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, []), { command: piRustBin, args: ["--extension", packageRoot] });
+	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, ["--mode", "rpc"]), { command: piRustBin, args: ["--extension", packageRoot, "--mode", "rpc"] });
+	for (const args of [["extensions", "list"], ["install", "npm:foo"], ["update", "--extensions"], ["remove", "npm:foo"], ["list"]]) {
+		assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, args), { command: piRustBin, args });
+	}
 });
 
-test("only leading launcher flags and a lone setup are intercepted", () => {
+test("only leading launcher flags, setup, upgrade and deferred package update are intercepted", () => {
 	assert.deepEqual(parseGsliteArgs(["--help"]), { kind: "help" });
 	assert.deepEqual(parseGsliteArgs(["-h"]), { kind: "help" });
 	assert.deepEqual(parseGsliteArgs(["--version"]), { kind: "version" });
 	assert.deepEqual(parseGsliteArgs(["-v"]), { kind: "version" });
 	assert.deepEqual(parseGsliteArgs(["setup"]), { kind: "setup" });
+	assert.deepEqual(parseGsliteArgs(["upgrade"]), { kind: "upgrade" });
+	assert.deepEqual(parseGsliteArgs(["upgrade", "0.12.57"]), { kind: "upgrade", version: "0.12.57" });
+	assert.deepEqual(parseGsliteArgs(["upgrade", "--help"]), { kind: "help" });
+	assert.deepEqual(parseGsliteArgs(["update"]), { kind: "update-deferred" });
+	assert.deepEqual(parseGsliteArgs(["update", "--help"]), { kind: "run", args: ["update", "--help"] });
+	assert.deepEqual(parseGsliteArgs(["update", "--self"]), { kind: "update-deferred" });
+	assert.deepEqual(parseGsliteArgs(["update", "--all"]), { kind: "update-deferred" });
+	assert.deepEqual(parseGsliteArgs(["update", "pi"]), { kind: "update-deferred" });
+	assert.deepEqual(parseGsliteArgs(["update", "--extensions"]), { kind: "run", args: ["update", "--extensions"] });
+	assert.deepEqual(parseGsliteArgs(["update", "--extension", "npm:foo"]), { kind: "run", args: ["update", "--extension", "npm:foo"] });
+	assert.deepEqual(parseGsliteArgs(["update", "npm:foo"]), { kind: "run", args: ["update", "npm:foo"] });
 	assert.deepEqual(parseGsliteArgs([]), { kind: "run", args: [] });
 	assert.deepEqual(parseGsliteArgs(["setup", "now"]), { kind: "run", args: ["setup", "now"] });
 	assert.deepEqual(parseGsliteArgs(["--mode", "rpc", "--help"]), { kind: "run", args: ["--mode", "rpc", "--help"] });
@@ -140,7 +162,7 @@ test("only leading launcher flags and a lone setup are intercepted", () => {
 
 test("help and version texts name GSLite, the home and pi-rust", () => {
 	const help = helpText("0.1.0", PI_RUST_VERSION);
-	for (const needle of ["gslite", "setup", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc"]) {
+	for (const needle of ["gslite", "setup", "upgrade", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc"]) {
 		assert.ok(help.includes(needle), `help mentions ${needle}`);
 	}
 	assert.equal(versionText("0.1.0", PI_RUST_VERSION), "gslite 0.1.0 (pi-rust 0.12.56)\n");
@@ -170,6 +192,7 @@ function deps(overrides: Partial<GsliteDeps> = {}) {
 		homeDir: userHome,
 		prepareLayout: async (l) => { calls.push(`prepare:${l.home}`); },
 		ensurePiRust: async (l) => { calls.push(`ensure:${l.runtimeDir}`); return piRustBin; },
+		upgradePiRust: async (l, version) => { calls.push(`upgrade:${l.runtimeDir}:${version ?? "latest"}`); return { version: (version ?? "0.12.57").replace(/^v/, ""), previousVersion: PI_RUST_VERSION, binaryPath: piRustBin, changed: true }; },
 		spawn: (command, args, options) => {
 			spawned.push({ command, args, env: options.env });
 			child = fakeChild();
@@ -186,6 +209,7 @@ function deps(overrides: Partial<GsliteDeps> = {}) {
 const forbidden = {
 	prepareLayout: async () => { assert.fail("must not prepare the home"); },
 	ensurePiRust: async (): Promise<string> => { assert.fail("must not provision pi-rust"); },
+	upgradePiRust: async (): Promise<never> => { assert.fail("must not upgrade pi-rust"); },
 	spawn: () => { assert.fail("must not start a session"); },
 };
 
@@ -211,10 +235,30 @@ test("run provisions, spawns pi-rust with isolated env and returns its exit code
 	assert.deepEqual(d.calls, [`prepare:${layout.home}`, `ensure:${layout.runtimeDir}`]);
 	assert.equal(d.spawned.length, 1);
 	assert.equal(d.spawned[0].command, piRustBin);
-	assert.deepEqual(d.spawned[0].args, ["--no-extensions", "--extension", packageRoot, "--mode", "rpc"]);
+	assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, "--mode", "rpc"]);
 	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, layout.agentDir);
 	assert.equal(d.spawned[0].env.GENTLE_PI_AGENTS_PI, piRustBin);
 	assert.equal("GENTLE_PI_CONFIG_HOME" in d.spawned[0].env, false);
+});
+
+test("upgrade provisions the chosen release and reports the result", async () => {
+	const d = deps({ spawn: forbidden.spawn });
+	assert.equal(await runGslite(["upgrade", "v0.12.57"], d.value), 0);
+	assert.deepEqual(d.calls, [`prepare:${layout.home}`, `upgrade:${layout.runtimeDir}:v0.12.57`]);
+	assert.equal(d.out.join(""), `gslite: pi-rust 0.12.57 is now active at ${piRustBin}\n`);
+});
+
+test("upgrade reports failures and exits 1", async () => {
+	const d = deps({ upgradePiRust: async () => { throw new Error("release unavailable"); }, spawn: forbidden.spawn });
+	assert.equal(await runGslite(["upgrade"], d.value), 1);
+	assert.equal(d.err.join(""), "gslite: release unavailable\n");
+});
+
+test("deferred package update fails before preparing the home", async () => {
+	const d = deps(forbidden);
+	assert.equal(await runGslite(["update"], d.value), 1);
+	assert.match(d.err.join(""), /updating the GSLite package is not available yet/);
+	assert.deepEqual(d.calls, []);
 });
 
 test("run reports a spawn error and exits 1", async () => {
@@ -464,4 +508,91 @@ test("ensurePiRust wraps download and extraction failures with pi-rust context",
 	const failedExtract = provisioning(root, { extract: async () => { throw new Error("bad tar"); } });
 	await assert.rejects(ensurePiRust(failedExtract.options), (error: Error) => /pi-rust 0\.12\.56 extraction failed/.test(error.message) && /bad tar/.test(error.message));
 	assert.deepEqual(await readdir(failedDownload.tempRoot), []);
+});
+
+// ---- pi-rust upgrades and extension discovery ----
+
+test("parsePiRustChecksums selects the exact archive entry", () => {
+	const hash = "a".repeat(64);
+	const text = `${hash}  pi-v0.12.57-x86_64-unknown-linux-musl.tar.gz\n${hash}  other.tar.gz\n`;
+	assert.equal(parsePiRustChecksums(text, "pi-v0.12.57-x86_64-unknown-linux-musl.tar.gz"), hash);
+	assert.throws(() => parsePiRustChecksums(text, "missing.tar.gz"), /SHA256SUMS has no entry for missing.tar.gz/);
+	assert.throws(() => parsePiRustChecksums("not a checksum", "missing.tar.gz"), /SHA256SUMS has no entry/);
+});
+
+test("upgradePiRust resolves the latest release, verifies SHA256SUMS and records the active runtime", async (t) => {
+	const root = await tempDir(t);
+	const runtimeDir = join(root, "home", "runtime", "pi-rust");
+	const tempRoot = join(root, "tmp");
+	await mkdir(tempRoot);
+	const archive = Buffer.from("upgrade archive bytes");
+	const sha256 = createHash("sha256").update(archive).digest("hex");
+	const assetName = "pi-v0.12.57-x86_64-unknown-linux-musl.tar.gz";
+	const requested: string[] = [];
+	const downloads: string[] = [];
+	let extracts = 0;
+	const options = {
+		runtimeDir,
+		tempRoot,
+		platform: "linux",
+		arch: "x64",
+		fetchText: async (url: string) => {
+			requested.push(url);
+			if (url.endsWith("/releases/latest")) return JSON.stringify({ tag_name: "v0.12.57" });
+			if (url.endsWith("/v0.12.57/SHA256SUMS")) return `${sha256}  ${assetName}\n`;
+			throw new Error(`unexpected URL ${url}`);
+		},
+		download: async (url: string, destination: string) => {
+			downloads.push(url);
+			await writeFile(destination, archive);
+		},
+		extract: async (_archive: string, destination: string) => {
+			extracts += 1;
+			await mkdir(join(destination, "nested"), { recursive: true });
+			await writeFile(join(destination, "nested", "pi"), "upgrade binary");
+		},
+	};
+	const first = await upgradePiRust(options);
+	assert.deepEqual(first, { version: "0.12.57", previousVersion: undefined, binaryPath: join(runtimeDir, "v0.12.57", "pi"), changed: true });
+	assert.equal(await readActivePiRustVersion(runtimeDir), "0.12.57");
+	assert.equal(await readFile(join(runtimeDir, PI_RUST_ACTIVE_FILE), "utf8"), "{\n\t\"version\": \"0.12.57\"\n}\n");
+	assert.deepEqual(downloads, ["https://github.com/yannelli/pi-rust/releases/download/v0.12.57/" + assetName]);
+	assert.ok(requested.includes("https://api.github.com/repos/yannelli/pi-rust/releases/latest"));
+	assert.equal(extracts, 1);
+
+	const second = await upgradePiRust(options);
+	assert.equal(second.changed, false);
+	assert.equal(second.previousVersion, "0.12.57");
+	assert.equal(extracts, 1);
+	assert.equal(downloads.length, 1);
+
+	const active = await ensureActivePiRust({ runtimeDir, tempRoot, platform: "linux", arch: "x64", download: async () => { assert.fail("active runtime must not download"); }, extract: async () => { assert.fail("active runtime must not extract"); } });
+	assert.equal(active, join(runtimeDir, "v0.12.57", "pi"));
+	assert.equal(await installedPiRustPath(runtimeDir, "0.12.57", "linux", "x64"), active);
+});
+
+test("upgradePiRust rejects an unsupported release checksum and does not activate it", async (t) => {
+	const root = await tempDir(t);
+	const runtimeDir = join(root, "runtime");
+	await mkdir(join(root, "tmp"));
+	await assert.rejects(upgradePiRust({
+		runtimeDir,
+		tempRoot: join(root, "tmp"),
+		version: "0.12.57",
+		platform: "linux",
+		arch: "x64",
+		fetchText: async () => "missing",
+		download: async () => { assert.fail("must not download without a checksum"); },
+		extract: async () => { assert.fail("must not extract"); },
+	}), /SHA256SUMS has no entry/);
+	assert.equal(await readActivePiRustVersion(runtimeDir), undefined);
+});
+
+test("writeActivePiRustVersion validates versions and installedPiRustPath requires a manifest", async (t) => {
+	const root = await tempDir(t);
+	await assert.rejects(writeActivePiRustVersion(root, "../escape"), /invalid pi-rust version/);
+	await writeActivePiRustVersion(root, "v0.12.57");
+	assert.equal(await readActivePiRustVersion(root), "0.12.57");
+	assert.equal(await installedPiRustPath(root, "0.12.57", "linux", "x64"), undefined);
+	assert.equal(piRustInstallDir(root, "0.12.57"), join(root, "v0.12.57"));
 });

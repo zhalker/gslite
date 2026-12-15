@@ -11,7 +11,10 @@ import { downloadGentleAiAsset, extractGentleAiArchive } from "../scripts/gentle
 
 export const PI_RUST_VERSION = "0.12.56";
 export const PI_RUST_TAG = `v${PI_RUST_VERSION}`;
-export const PI_RUST_RELEASE_BASE_URL = `https://github.com/yannelli/pi-rust/releases/download/${PI_RUST_TAG}/`;
+export const PI_RUST_RELEASES_BASE_URL = "https://github.com/yannelli/pi-rust/releases";
+export const PI_RUST_RELEASE_BASE_URL = `${PI_RUST_RELEASES_BASE_URL}/download/${PI_RUST_TAG}/`;
+export const PI_RUST_RELEASES_API_URL = "https://api.github.com/repos/yannelli/pi-rust/releases/latest";
+export const PI_RUST_ACTIVE_FILE = "current.json";
 
 export interface PiRustAsset {
 	target: string;
@@ -41,16 +44,52 @@ export function resolvePiRustAsset(platform: string = process.platform, arch: st
 	return resolved;
 }
 
-export function piRustAssetUrl(value: PiRustAsset): string {
-	return `${PI_RUST_RELEASE_BASE_URL}${value.archive}`;
+export function normalizePiRustVersion(input: string): string {
+	const value = input.trim().replace(/^v/, "");
+	if (!/^[0-9A-Za-z][0-9A-Za-z._+-]*$/.test(value)) {
+		throw new Error(`invalid pi-rust version: ${JSON.stringify(input)}`);
+	}
+	return value;
 }
 
-export function piRustInstallDir(runtimeDir: string): string {
-	return join(runtimeDir, PI_RUST_TAG);
+export function piRustReleaseBaseUrl(version: string = PI_RUST_VERSION): string {
+	return `${PI_RUST_RELEASES_BASE_URL}/download/v${normalizePiRustVersion(version)}/`;
+}
+
+export function piRustAssetUrl(value: PiRustAsset, version: string = PI_RUST_VERSION): string {
+	return `${piRustReleaseBaseUrl(version)}${value.archive}`;
+}
+
+export function piRustInstallDir(runtimeDir: string, version: string = PI_RUST_VERSION): string {
+	return join(runtimeDir, `v${normalizePiRustVersion(version)}`);
+}
+
+export function piRustBinaryPath(runtimeDir: string, platform: string = process.platform, version: string = PI_RUST_VERSION): string {
+	return join(piRustInstallDir(runtimeDir, version), platform === "win32" ? "pi.exe" : "pi");
+}
+
+export function parsePiRustChecksums(text: string, archiveName: string): string {
+	for (const line of text.split(/\r?\n/)) {
+		const match = /^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$/.exec(line.trim());
+		if (match && match[2] === archiveName) return match[1].toLowerCase();
+	}
+	throw new Error(`pi-rust SHA256SUMS has no entry for ${archiveName}`);
+}
+
+function assetForVersion(version: string, platform: string, arch: string): PiRustAsset {
+	const pinned = resolvePiRustAsset(platform, arch);
+	const extension = pinned.archive.endsWith(".zip") ? "zip" : "tar.gz";
+	return {
+		target: pinned.target,
+		archive: `pi-v${version}-${pinned.target}.${extension}`,
+		sha256: "",
+		binary: pinned.binary,
+	};
 }
 
 export interface EnsurePiRustOptions {
 	runtimeDir: string;
+	version?: string;
 	platform?: string;
 	arch?: string;
 	asset?: PiRustAsset;
@@ -60,6 +99,19 @@ export interface EnsurePiRustOptions {
 	tempRoot?: string;
 }
 
+export interface PiRustUpgradeOptions extends EnsurePiRustOptions {
+	version?: string;
+	releasesApiUrl?: string;
+	fetchText?: (url: string) => Promise<string>;
+}
+
+export interface PiRustUpgradeResult {
+	version: string;
+	previousVersion?: string;
+	binaryPath: string;
+	changed: boolean;
+}
+
 interface PiRustManifest {
 	version: string;
 	target: string;
@@ -67,8 +119,8 @@ interface PiRustManifest {
 	sha256: string;
 }
 
-function manifestFor(value: PiRustAsset): PiRustManifest {
-	return { version: PI_RUST_VERSION, target: value.target, asset: value.archive, sha256: value.sha256 };
+function manifestFor(value: PiRustAsset, version: string): PiRustManifest {
+	return { version, target: value.target, asset: value.archive, sha256: value.sha256 };
 }
 
 async function isRegularFile(path: string): Promise<boolean> {
@@ -79,14 +131,14 @@ async function isRegularFile(path: string): Promise<boolean> {
 	}
 }
 
-async function installed(installDir: string, value: PiRustAsset): Promise<boolean> {
+async function installed(installDir: string, value: PiRustAsset, version: string): Promise<boolean> {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(await readFile(join(installDir, "manifest.json"), "utf8"));
 	} catch {
 		return false;
 	}
-	const expected = manifestFor(value) as unknown as Record<string, unknown>;
+	const expected = manifestFor(value, version) as unknown as Record<string, unknown>;
 	if (typeof parsed !== "object" || parsed === null) return false;
 	const record = parsed as Record<string, unknown>;
 	if (!Object.keys(expected).every((key) => record[key] === expected[key])) return false;
@@ -127,29 +179,74 @@ async function placeAtomically(destination: string, write: (staged: string) => P
 	}
 }
 
-function wrap(stage: string, source: string, error: unknown): Error {
+function wrap(version: string, stage: string, source: string, error: unknown): Error {
 	const detail = error instanceof Error ? error.message : String(error);
-	return new Error(`pi-rust ${PI_RUST_VERSION} ${stage} failed (${source}): ${detail}`, { cause: error });
+	return new Error(`pi-rust ${version} ${stage} failed (${source}): ${detail}`, { cause: error });
+}
+
+export async function readActivePiRustVersion(runtimeDir: string): Promise<string | undefined> {
+	try {
+		const parsed = JSON.parse(await readFile(join(runtimeDir, PI_RUST_ACTIVE_FILE), "utf8"));
+		if (typeof parsed !== "object" || parsed === null || typeof (parsed as Record<string, unknown>).version !== "string") return undefined;
+		return normalizePiRustVersion((parsed as Record<string, string>).version);
+	} catch {
+		return undefined;
+	}
+}
+
+export async function writeActivePiRustVersion(runtimeDir: string, version: string): Promise<void> {
+	const normalized = normalizePiRustVersion(version);
+	await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+	await placeAtomically(join(runtimeDir, PI_RUST_ACTIVE_FILE), (staged) =>
+		writeFile(staged, `${JSON.stringify({ version: normalized }, null, "\t")}\n`, { mode: 0o600 }));
+}
+
+export async function installedPiRustPath(
+	runtimeDir: string,
+	version: string,
+	platform: string = process.platform,
+	arch: string = process.arch,
+): Promise<string | undefined> {
+	let normalized: string;
+	let expected: PiRustAsset;
+	try {
+		normalized = normalizePiRustVersion(version);
+		expected = assetForVersion(normalized, platform, arch);
+	} catch {
+		return undefined;
+	}
+	const installDir = piRustInstallDir(runtimeDir, normalized);
+	const binary = join(installDir, expected.binary);
+	if (!(await isRegularFile(binary))) return undefined;
+	try {
+		const parsed = JSON.parse(await readFile(join(installDir, "manifest.json"), "utf8")) as Record<string, unknown>;
+		if (parsed.version !== normalized || parsed.target !== expected.target || parsed.asset !== expected.archive) return undefined;
+	} catch {
+		return undefined;
+	}
+	return binary;
 }
 
 export async function ensurePiRust(options: EnsurePiRustOptions): Promise<string> {
 	const platform = options.platform ?? process.platform;
-	const value = options.asset ?? resolvePiRustAsset(platform, options.arch ?? process.arch);
-	const installDir = piRustInstallDir(options.runtimeDir);
+	const version = normalizePiRustVersion(options.version ?? PI_RUST_VERSION);
+	const value = options.asset ?? (version === PI_RUST_VERSION ? resolvePiRustAsset(platform, options.arch ?? process.arch) : undefined);
+	if (!value) throw new Error(`pi-rust ${version} has no pinned asset; upgrade it from its release SHA256SUMS`);
+	const installDir = piRustInstallDir(options.runtimeDir, version);
 	const binary = join(installDir, value.binary);
-	if (await installed(installDir, value)) return binary;
+	if (await installed(installDir, value, version)) return binary;
 
 	const download = options.download ?? ((url: string, destination: string) => downloadGentleAiAsset(url, destination));
 	const extract = options.extract ?? extractGentleAiArchive;
-	const url = piRustAssetUrl(value);
-	options.log?.(`downloading pi-rust ${PI_RUST_VERSION} (${value.target}) from ${url}`);
+	const url = piRustAssetUrl(value, version);
+	options.log?.(`downloading pi-rust ${version} (${value.target}) from ${url}`);
 	const temp = await mkdtemp(join(options.tempRoot ?? tmpdir(), "gslite-pi-rust-"));
 	try {
 		const archive = join(temp, value.archive);
 		try {
 			await download(url, archive);
 		} catch (error) {
-			throw wrap("download", url, error);
+			throw wrap(version, "download", url, error);
 		}
 		const actual = await sha256File(archive);
 		if (actual !== value.sha256) {
@@ -159,7 +256,7 @@ export async function ensurePiRust(options: EnsurePiRustOptions): Promise<string
 		try {
 			await extract(archive, extracted);
 		} catch (error) {
-			throw wrap("extraction", value.archive, error);
+			throw wrap(version, "extraction", value.archive, error);
 		}
 		const source = await findBinary(extracted, value.binary);
 		await mkdir(installDir, { recursive: true, mode: 0o700 });
@@ -167,10 +264,72 @@ export async function ensurePiRust(options: EnsurePiRustOptions): Promise<string
 			await copyFile(source, staged);
 			if (platform !== "win32") await chmod(staged, 0o755);
 		});
-		await placeAtomically(join(installDir, "manifest.json"), (staged) => writeFile(staged, `${JSON.stringify(manifestFor(value), null, "\t")}\n`, { mode: 0o600 }));
-		options.log?.(`pi-rust ${PI_RUST_VERSION} installed at ${binary}`);
+		await placeAtomically(join(installDir, "manifest.json"), (staged) => writeFile(staged, `${JSON.stringify(manifestFor(value, version), null, "\t")}\n`, { mode: 0o600 }));
+		options.log?.(`pi-rust ${version} installed at ${binary}`);
 		return binary;
 	} finally {
 		await rm(temp, { recursive: true, force: true });
 	}
+}
+
+export async function ensureActivePiRust(options: EnsurePiRustOptions): Promise<string> {
+	const platform = options.platform ?? process.platform;
+	const arch = options.arch ?? process.arch;
+	if (options.version === undefined) {
+		const active = await readActivePiRustVersion(options.runtimeDir);
+		if (active !== undefined && active !== PI_RUST_VERSION) {
+			const binary = await installedPiRustPath(options.runtimeDir, active, platform, arch);
+			if (binary !== undefined) return binary;
+			options.log?.(`active pi-rust v${active} is missing or invalid; falling back to pinned v${PI_RUST_VERSION}`);
+		}
+	}
+	return ensurePiRust(options);
+}
+
+export async function upgradePiRust(options: PiRustUpgradeOptions): Promise<PiRustUpgradeResult> {
+	const platform = options.platform ?? process.platform;
+	const arch = options.arch ?? process.arch;
+	const previousVersion = await readActivePiRustVersion(options.runtimeDir);
+	const fetchText = options.fetchText ?? (async (url: string) => {
+		const temp = await mkdtemp(join(options.tempRoot ?? tmpdir(), "gslite-pi-rust-meta-"));
+		try {
+			const destination = join(temp, "response");
+			if (options.download) await options.download(url, destination);
+			else await downloadGentleAiAsset(url, destination);
+			return await readFile(destination, "utf8");
+		} catch (error) {
+			throw wrap("latest", "request", url, error);
+		} finally {
+			await rm(temp, { recursive: true, force: true });
+		}
+	});
+
+	let version: string;
+	if (options.version !== undefined) {
+		version = normalizePiRustVersion(options.version);
+	} else {
+		const url = options.releasesApiUrl ?? PI_RUST_RELEASES_API_URL;
+		const body = await fetchText(url);
+		let tag: unknown;
+		try {
+			tag = (JSON.parse(body) as { tag_name?: unknown }).tag_name;
+		} catch (error) {
+			throw wrap("latest", "release lookup", url, error);
+		}
+		if (typeof tag !== "string" || tag.length === 0) throw new Error(`pi-rust release lookup failed (${url}): response has no tag_name`);
+		version = normalizePiRustVersion(tag);
+	}
+
+	let asset: PiRustAsset;
+	if (version === PI_RUST_VERSION) {
+		asset = resolvePiRustAsset(platform, arch);
+	} else {
+		const base = assetForVersion(version, platform, arch);
+		const sums = await fetchText(`${piRustReleaseBaseUrl(version)}SHA256SUMS`);
+		asset = { ...base, sha256: parsePiRustChecksums(sums, base.archive) };
+	}
+	const existing = await installedPiRustPath(options.runtimeDir, version, platform, arch);
+	const binaryPath = await ensurePiRust({ ...options, version, asset, platform, arch });
+	await writeActivePiRustVersion(options.runtimeDir, version);
+	return { version, previousVersion, binaryPath, changed: existing === undefined || previousVersion !== version };
 }

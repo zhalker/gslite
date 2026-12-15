@@ -60,7 +60,7 @@ export function buildGsliteEnv(baseEnv: Env, layout: GsliteLayout, options: Gsli
 	env.GENTLE_SHELL_CONFIG_HOME = layout.configDir;
 	env.GENTLE_SHELL_USER_PI_HOME = userPiHome;
 	env.GENTLE_PI_AGENTS_PI = quotePiCommand(options.piRustBin);
-	env[CHILD_PACKAGE_INJECTION_ENV] = encodeChildPackageInjection({ noExtensions: true, extensionPaths: [options.packageRoot] });
+	env[CHILD_PACKAGE_INJECTION_ENV] = encodeChildPackageInjection({ noExtensions: false, extensionPaths: [options.packageRoot] });
 	// GSLite's extensions import Node modules, so pi-rust must host them on Node.
 	if (!env.PI_EXTENSION_RUNTIME) env.PI_EXTENSION_RUNTIME = "node";
 	env.PI_PROGRAM_STATUS_APP = "gslite";
@@ -68,17 +68,51 @@ export function buildGsliteEnv(baseEnv: Env, layout: GsliteLayout, options: Gsli
 	return env;
 }
 
-export function gsliteInvocation(packageRoot: string, piRustBin: string, args: readonly string[]): { command: string; args: string[] } {
-	return { command: piRustBin, args: ["--no-extensions", "--extension", packageRoot, ...args] };
+// pi-rust dispatches these subcommands on argv[0] before flag parsing, so the
+// launcher must not prepend `--extension` to them.
+export const PI_RUST_SUBCOMMANDS = [
+	"install", "remove", "uninstall", "update", "list", "config", "extensions",
+	"auth", "mcp", "completion", "doctor", "sessions", "usage", "stats",
+] as const;
+
+const PI_RUST_SUBCOMMAND_SET = new Set<string>(PI_RUST_SUBCOMMANDS);
+
+export function isPiRustSubcommand(args: readonly string[]): boolean {
+	return args.length > 0 && PI_RUST_SUBCOMMAND_SET.has(args[0]!);
 }
 
-export type GsliteCommand = { kind: "help" } | { kind: "version" } | { kind: "setup" } | { kind: "run"; args: string[] };
+export function gsliteInvocation(packageRoot: string, piRustBin: string, args: readonly string[]): { command: string; args: string[] } {
+	if (isPiRustSubcommand(args)) return { command: piRustBin, args: [...args] };
+	return { command: piRustBin, args: ["--extension", packageRoot, ...args] };
+}
+
+export type GsliteCommand =
+	| { kind: "help" }
+	| { kind: "version" }
+	| { kind: "setup" }
+	| { kind: "upgrade"; version?: string }
+	| { kind: "update-deferred" }
+	| { kind: "run"; args: string[] };
+
+function isExtensionUpdate(argv: readonly string[]): boolean {
+	const rest = argv.slice(1);
+	if (rest.length === 0) return false;
+	if (rest.some((arg) => arg === "--help" || arg === "-h")) return true;
+	if (rest.some((arg) => arg === "--self" || arg === "--all" || arg === "--models" || arg === "self" || arg === "pi")) return false;
+	if (rest.includes("--extensions") || rest.includes("--extension")) return true;
+	return rest.some((arg) => !arg.startsWith("-"));
+}
 
 export function parseGsliteArgs(argv: readonly string[]): GsliteCommand {
 	const first = argv[0];
 	if (first === "--help" || first === "-h") return { kind: "help" };
 	if (first === "--version" || first === "-v") return { kind: "version" };
 	if (argv.length === 1 && first === "setup") return { kind: "setup" };
+	if (first === "upgrade" && argv[1] === "--help") return { kind: "help" };
+	if (first === "upgrade" && argv.length <= 2) {
+		return argv[1] === undefined ? { kind: "upgrade" } : { kind: "upgrade", version: argv[1] };
+	}
+	if (first === "update" && !isExtensionUpdate(argv)) return { kind: "update-deferred" };
 	return { kind: "run", args: [...argv] };
 }
 
@@ -94,6 +128,9 @@ export function helpText(version: string, piRustVersion: string): string {
 		"  gslite [pi arguments...]   start a session; every argument passes through to pi-rust",
 		"  gslite --mode rpc          run pi-rust in RPC mode",
 		"  gslite setup               provision the pinned pi-rust binary and exit",
+		"  gslite upgrade [version]   install the latest (or chosen) pi-rust release",
+		"  gslite extensions ...      list/install/remove/enable/disable extensions",
+		"  gslite update --extensions update installed extensions",
 		"  gslite --help | -h         show this help",
 		"  gslite --version | -v      show the GSLite and pi-rust versions",
 		"",
@@ -186,6 +223,7 @@ export interface GsliteDeps {
 	homeDir: string;
 	prepareLayout(layout: GsliteLayout): void | Promise<void>;
 	ensurePiRust(layout: GsliteLayout): Promise<string>;
+	upgradePiRust(layout: GsliteLayout, version?: string): Promise<{ version: string; previousVersion?: string; binaryPath: string; changed: boolean }>;
 	spawn(command: string, args: string[], options: { env: Env; stdio: "inherit" }): ChildLike;
 	stdout: Writer;
 	stderr: Writer;
@@ -225,11 +263,30 @@ export async function runGslite(argv: readonly string[], deps: GsliteDeps): Prom
 		deps.stdout.write(versionText(deps.version, deps.piRustVersion));
 		return 0;
 	}
+	if (command.kind === "update-deferred") {
+		deps.stderr.write("gslite: updating the GSLite package is not available yet; reinstall it with pnpm. Use 'gslite upgrade' for pi-rust and 'gslite update --extensions' for extensions.\n");
+		return 1;
+	}
 	let layout: GsliteLayout;
-	let piRustBin: string;
 	try {
 		layout = gsliteLayout(resolveGsliteHome(deps.env, deps.homeDir));
 		await deps.prepareLayout(layout);
+	} catch (error) {
+		deps.stderr.write(`gslite: ${message(error)}\n`);
+		return 1;
+	}
+	if (command.kind === "upgrade") {
+		try {
+			const result = await deps.upgradePiRust(layout, command.version);
+			deps.stdout.write(`gslite: pi-rust ${result.version} is now active at ${result.binaryPath}\n`);
+			return 0;
+		} catch (error) {
+			deps.stderr.write(`gslite: ${message(error)}\n`);
+			return 1;
+		}
+	}
+	let piRustBin: string;
+	try {
 		piRustBin = await deps.ensurePiRust(layout);
 	} catch (error) {
 		deps.stderr.write(`gslite: ${message(error)}\n`);
