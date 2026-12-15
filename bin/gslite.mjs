@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gsliteLayout, resolveGsliteHome, resolvePiRustOverride, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
-import { ensureActivePiRust, PI_RUST_VERSION, readActivePiRustVersion, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
+import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -43,7 +43,7 @@ function logProgress(message) {
 async function activePiRustVersion() {
 	try {
 		const layout = gsliteLayout(resolveGsliteHome(process.env, homedir()));
-		return (await readActivePiRustVersion(layout.runtimeDir)) ?? PI_RUST_VERSION;
+		return (await selectPiRustRuntime(layout.runtimeDir)).version;
 	} catch {
 		return PI_RUST_VERSION;
 	}

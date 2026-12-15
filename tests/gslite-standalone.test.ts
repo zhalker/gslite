@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path, { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +36,7 @@ import {
 	piRustInstallDir,
 	readActivePiRustVersion,
 	resolvePiRustAsset,
+	selectPiRustRuntime,
 	upgradePiRust,
 	writeActivePiRustVersion,
 	type PiRustAsset,
@@ -385,6 +386,37 @@ test("bin/gslite.mjs handles version and rejects invalid overrides without provi
 	assert.match(missing.stderr, /GSLITE_PI_RUST_BIN must be an absolute path/);
 });
 
+test("bin/gslite.mjs version reports the managed runtime launch would use", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const packageVersion = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")).version;
+	const home = join(dir, "home");
+	const runtimeDir = join(home, "runtime", "pi-rust");
+	const env = { ...process.env, GSLITE_HOME: home };
+	await writeActivePiRustVersion(runtimeDir, "0.12.57");
+	const missing = spawnSync(process.execPath, [bin, "--version"], { env, encoding: "utf8" });
+	assert.equal(missing.status, 0, missing.stderr);
+	assert.equal(missing.stdout, versionText(packageVersion, PI_RUST_VERSION));
+
+	const platform = process.platform;
+	const arch = process.arch;
+	const pinned = resolvePiRustAsset(platform, arch);
+	const extension = pinned.archive.endsWith(".zip") ? "zip" : "tar.gz";
+	const installDir = join(runtimeDir, "v0.12.57");
+	await mkdir(installDir, { recursive: true });
+	await writeFile(join(installDir, "manifest.json"), JSON.stringify({
+		version: "0.12.57",
+		target: pinned.target,
+		asset: `pi-v0.12.57-${pinned.target}.${extension}`,
+		sha256: "a".repeat(64),
+	}));
+	await writeFile(join(installDir, pinned.binary), "binary");
+	if (platform !== "win32") await chmod(join(installDir, pinned.binary), 0o755);
+	const active = spawnSync(process.execPath, [bin, "--version"], { env, encoding: "utf8" });
+	assert.equal(active.status, 0, active.stderr);
+	assert.equal(active.stdout, versionText(packageVersion, "0.12.57"));
+});
+
 // ---- pi-rust provisioning ----
 
 test("asset table pins every supported target to v0.12.56", () => {
@@ -459,6 +491,70 @@ test("ensurePiRust downloads, verifies, finds the nested binary and writes a man
 	assert.deepEqual(await readdir(p.tempRoot), [], "temp dir is cleaned up");
 	assert.ok(p.record.logs.some((line) => line.includes("pi-rust 0.12.56")));
 	if (process.platform !== "win32") assert.equal((await stat(bin)).mode & 0o777, 0o755);
+});
+
+test("ensurePiRust repairs a non-executable cached binary on Unix", { skip: process.platform === "win32" }, async (t) => {
+	const root = await tempDir(t);
+	const p = provisioning(root);
+	await mkdir(p.tempRoot);
+	const bin = await ensurePiRust(p.options);
+	await chmod(bin, 0o644);
+	assert.equal(await installedPiRustPath(p.runtimeDir, PI_RUST_VERSION, "linux", "x64"), undefined);
+	assert.equal(await ensurePiRust(p.options), bin);
+	assert.equal(p.record.downloads.length, 2);
+	assert.equal((await stat(bin)).mode & 0o111, 0o111);
+});
+
+test("active selection falls back when an upgraded binary cannot run on Unix", { skip: process.platform === "win32" }, async (t) => {
+	const root = await tempDir(t);
+	const p = provisioning(root);
+	await mkdir(p.tempRoot);
+	const installDir = join(p.runtimeDir, "v0.12.57");
+	await mkdir(installDir, { recursive: true });
+	await writeFile(join(installDir, "pi"), "not executable");
+	await writeFile(join(installDir, "manifest.json"), JSON.stringify({
+		version: "0.12.57",
+		target: "x86_64-unknown-linux-musl",
+		asset: "pi-v0.12.57-x86_64-unknown-linux-musl.tar.gz",
+		sha256: "a".repeat(64),
+	}));
+	await writeActivePiRustVersion(p.runtimeDir, "0.12.57");
+	assert.equal(await installedPiRustPath(p.runtimeDir, "0.12.57", "linux", "x64"), undefined);
+	const selected = await selectPiRustRuntime(p.runtimeDir, "linux", "x64");
+	assert.equal(selected.version, PI_RUST_VERSION);
+	assert.equal(selected.invalidActiveVersion, "0.12.57");
+	const active = await ensureActivePiRust({ ...p.options, platform: "linux", arch: "x64", asset: testAsset });
+	assert.equal(active, join(p.runtimeDir, "v0.12.56", "pi"));
+	assert.ok(p.record.logs.some((line) => line.includes("active pi-rust v0.12.57 is missing or invalid")));
+});
+
+test("selectPiRustRuntime reports the pinned runtime when the active install is missing and the active runtime when valid", async (t) => {
+	const root = await tempDir(t);
+	const runtimeDir = join(root, "runtime");
+	const platform = process.platform;
+	const arch = process.arch;
+	const pinned = resolvePiRustAsset(platform, arch);
+	const extension = pinned.archive.endsWith(".zip") ? "zip" : "tar.gz";
+	await writeActivePiRustVersion(runtimeDir, "0.12.57");
+	const missing = await selectPiRustRuntime(runtimeDir, platform, arch);
+	assert.equal(missing.version, PI_RUST_VERSION);
+	assert.equal(missing.binaryPath, undefined);
+	assert.equal(missing.invalidActiveVersion, "0.12.57");
+
+	const installDir = join(runtimeDir, "v0.12.57");
+	await mkdir(installDir, { recursive: true });
+	await writeFile(join(installDir, "manifest.json"), JSON.stringify({
+		version: "0.12.57",
+		target: pinned.target,
+		asset: `pi-v0.12.57-${pinned.target}.${extension}`,
+		sha256: "a".repeat(64),
+	}));
+	await writeFile(join(installDir, pinned.binary), "binary");
+	if (platform !== "win32") await chmod(join(installDir, pinned.binary), 0o755);
+	const active = await selectPiRustRuntime(runtimeDir, platform, arch);
+	assert.equal(active.version, "0.12.57");
+	assert.equal(active.binaryPath, join(installDir, pinned.binary));
+	assert.equal(active.invalidActiveVersion, undefined);
 });
 
 test("ensurePiRust skips the download when the manifest and binary are valid", async (t) => {
@@ -577,6 +673,43 @@ test("upgradePiRust resolves the latest release, verifies SHA256SUMS and records
 	const active = await ensureActivePiRust({ runtimeDir, tempRoot, platform: "linux", arch: "x64", download: async () => { assert.fail("active runtime must not download"); }, extract: async () => { assert.fail("active runtime must not extract"); } });
 	assert.equal(active, join(runtimeDir, "v0.12.57", "pi"));
 	assert.equal(await installedPiRustPath(runtimeDir, "0.12.57", "linux", "x64"), active);
+});
+
+test("upgradePiRust reports changed when it reinstalls the same version after a checksum change", async (t) => {
+	const root = await tempDir(t);
+	const runtimeDir = join(root, "home", "runtime", "pi-rust");
+	const tempRoot = join(root, "tmp");
+	await mkdir(tempRoot);
+	const assetName = "pi-v0.12.57-x86_64-unknown-linux-musl.tar.gz";
+	let archive = Buffer.from("first upgrade archive");
+	let sha256 = createHash("sha256").update(archive).digest("hex");
+	let extracts = 0;
+	const options = {
+		runtimeDir,
+		tempRoot,
+		platform: "linux",
+		arch: "x64",
+		fetchText: async (url: string) => {
+			if (url.endsWith("/releases/latest")) return JSON.stringify({ tag_name: "v0.12.57" });
+			if (url.endsWith("/v0.12.57/SHA256SUMS")) return `${sha256}  ${assetName}\n`;
+			throw new Error(`unexpected URL ${url}`);
+		},
+		download: async (_url: string, destination: string) => { await writeFile(destination, archive); },
+		extract: async (_archive: string, destination: string) => {
+			extracts += 1;
+			await mkdir(join(destination, "nested"), { recursive: true });
+			await writeFile(join(destination, "nested", "pi"), `upgrade binary ${extracts}`);
+		},
+	};
+	const first = await upgradePiRust(options);
+	assert.equal(first.changed, true);
+	archive = Buffer.from("replacement upgrade archive");
+	sha256 = createHash("sha256").update(archive).digest("hex");
+	const reinstalled = await upgradePiRust(options);
+	assert.equal(reinstalled.version, "0.12.57");
+	assert.equal(reinstalled.previousVersion, "0.12.57");
+	assert.equal(reinstalled.changed, true);
+	assert.equal(extracts, 2);
 });
 
 test("upgradePiRust rejects an unsupported release checksum and does not activate it", async (t) => {
