@@ -2,9 +2,10 @@ import nodePath from "node:path";
 import { constants } from "node:os";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "./child-package-injection.ts";
 
-// The standalone `gslite` command (S3-S5): an isolated `.gslite` home, a pinned
-// pi-rust host and the GSLite package injected as its only extension set. Pure
-// logic only; bin/gslite.mjs supplies the filesystem, provisioning and spawn.
+// The standalone `gslite` command (see docs/standalone.md): an isolated
+// `.gslite` home, a pinned pi-rust host and the GSLite package injected as its
+// only extension set. Pure logic only; bin/gslite.mjs supplies the filesystem,
+// provisioning and spawn.
 
 export const GSLITE_HOME_ENV = "GSLITE_HOME";
 
@@ -110,6 +111,67 @@ export function helpText(version: string, piRustVersion: string): string {
 
 interface ChildLike {
 	on(event: string, listener: (...args: any[]) => void): unknown;
+}
+
+interface SignalChild extends ChildLike {
+	exitCode: number | null;
+	signalCode?: string | null;
+	kill(signal: string): unknown;
+}
+
+interface SignalProcess {
+	stdin?: { isTTY?: boolean };
+	on(event: string, listener: (...args: any[]) => void): unknown;
+	off(event: string, listener: (...args: any[]) => void): unknown;
+}
+
+export interface PiRustOverrideChecks {
+	isAbsolute(path: string): boolean;
+	isRegularFile(path: string): boolean;
+}
+
+export function resolvePiRustOverride(override: string | undefined, checks: PiRustOverrideChecks): string | undefined {
+	const value = override?.trim();
+	if (!value) return undefined;
+	if (!checks.isAbsolute(value) || !checks.isRegularFile(value)) {
+		throw new Error(`GSLITE_PI_RUST_BIN must be an absolute path to an existing pi-rust binary (got ${JSON.stringify(value)})`);
+	}
+	return value;
+}
+
+// On a terminal Ctrl+C already reaches pi-rust through the process group, so
+// the launcher only stays alive for it; other signals aimed at the launcher
+// (and SIGINT without a terminal, e.g. an RPC host) are forwarded.
+export function attachChildSignalForwarding(child: SignalChild, proc: SignalProcess = process as unknown as SignalProcess): () => void {
+	const forward = (signal: string) => () => {
+		if (child.exitCode === null && (child.signalCode === undefined || child.signalCode === null)) child.kill(signal);
+	};
+	const sigint = proc.stdin?.isTTY ? () => {} : forward("SIGINT");
+	const sigterm = forward("SIGTERM");
+	const sighup = forward("SIGHUP");
+	proc.on("SIGINT", sigint);
+	proc.on("SIGTERM", sigterm);
+	proc.on("SIGHUP", sighup);
+	const detach = () => {
+		proc.off("SIGINT", sigint);
+		proc.off("SIGTERM", sigterm);
+		proc.off("SIGHUP", sighup);
+	};
+	child.on("exit", detach);
+	child.on("error", detach);
+	return detach;
+}
+
+export function spawnPiRustChild(
+	spawn: (command: string, args: string[], options: { env: Env; stdio: "inherit"; shell: false }) => SignalChild,
+	command: string,
+	args: string[],
+	options: { env: Env; stdio: "inherit" },
+	proc: SignalProcess = process as unknown as SignalProcess,
+): SignalChild {
+	const child = spawn(command, args, { env: options.env, stdio: options.stdio, shell: false });
+	attachChildSignalForwarding(child, proc);
+	return child;
 }
 
 interface Writer {

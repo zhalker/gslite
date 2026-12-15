@@ -556,14 +556,6 @@ export function findWindowsPiCommand(
 	return undefined;
 }
 
-/**
- * Resolves the pi invocation command for subagent execution.
- *
- * Reuses the running pi CLI entry point while it exists on disk.
- * When the running entry point disappears (e.g. after a package upgrade on Windows),
- * re-resolves the current installation from PATH and returns Node plus the target script
- * so arguments are never passed through an unescaped shell wrapper.
- */
 // A leading double-quoted command keeps its whitespace, so a binary under a
 // path with spaces (gslite's `~/.gslite` pi-rust on Windows) survives; the
 // unquoted form keeps the historic whitespace split.
@@ -574,6 +566,14 @@ function splitPiOverride(override: string): string[] {
 	return [override.slice(1, end), ...(rest ? rest.split(/\s+/) : [])];
 }
 
+/**
+ * Resolves the pi invocation command for subagent execution.
+ *
+ * Reuses the running pi CLI entry point while it exists on disk.
+ * When the running entry point disappears (e.g. after a package upgrade on Windows),
+ * re-resolves the current installation from PATH and returns Node plus the target script
+ * so arguments are never passed through an unescaped shell wrapper.
+ */
 export function piCommand(
 	proc: ProcessLike = process,
 	exists: (path: string) => boolean = existsSync,

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path, { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { CHILD_PACKAGE_INJECTION_ENV, parseChildPackageInjection } from "../lib/child-package-injection.ts";
 import {
+	attachChildSignalForwarding,
 	buildGsliteEnv,
 	GSLITE_HOME_ENV,
 	gsliteInvocation,
@@ -13,7 +16,9 @@ import {
 	helpText,
 	parseGsliteArgs,
 	resolveGsliteHome,
+	resolvePiRustOverride,
 	runGslite,
+	spawnPiRustChild,
 	versionText,
 	type GsliteDeps,
 	type GsliteLayout,
@@ -38,7 +43,7 @@ async function tempDir(t: { after(fn: () => Promise<void>): void }): Promise<str
 	return dir;
 }
 
-// ---- home and layout (S3) ----
+// ---- home and layout ----
 
 test("home defaults to ~/.gslite and never to ~/.pi", () => {
 	assert.equal(resolveGsliteHome({}, userHome), join(userHome, ".gslite"));
@@ -67,7 +72,7 @@ test("layout keeps agent, Gentle AI config and pi-rust runtime under the home", 
 	});
 });
 
-// ---- environment isolation (S3, S5) ----
+// ---- environment isolation ----
 
 const layout: GsliteLayout = gsliteLayout(join(userHome, ".gslite"));
 
@@ -235,7 +240,99 @@ test("a relative GSLITE_HOME fails before provisioning", async () => {
 	assert.match(d.err.join(""), /^gslite: GSLITE_HOME must be an absolute path/);
 });
 
-// ---- pi-rust provisioning (S4) ----
+// ---- process-level wiring and overrides ----
+
+test("resolvePiRustOverride accepts an absolute regular file and rejects invalid overrides", () => {
+	const checks = { isAbsolute: (value: string) => value.startsWith("/"), isRegularFile: (value: string) => value === "/ok/pi" };
+	assert.equal(resolvePiRustOverride(undefined, checks), undefined);
+	assert.equal(resolvePiRustOverride("   ", checks), undefined);
+	assert.equal(resolvePiRustOverride(" /ok/pi ", checks), "/ok/pi");
+	assert.throws(() => resolvePiRustOverride("relative/pi", checks), /GSLITE_PI_RUST_BIN must be an absolute path/);
+	assert.throws(() => resolvePiRustOverride("/missing/pi", checks), /GSLITE_PI_RUST_BIN must be an absolute path/);
+});
+
+function signalHarness(isTTY: boolean) {
+	const handlers = new Map<string, Set<() => void>>();
+	const childHandlers = new Map<string, Set<() => void>>();
+	const killed: string[] = [];
+	const add = (map: Map<string, Set<() => void>>, event: string, listener: () => void) => {
+		const set = map.get(event) ?? new Set<() => void>();
+		set.add(listener);
+		map.set(event, set);
+	};
+	const proc = {
+		stdin: { isTTY },
+		on(event: string, listener: () => void) { add(handlers, event, listener); },
+		off(event: string, listener: () => void) { handlers.get(event)?.delete(listener); },
+	};
+	const child = {
+		exitCode: null as number | null,
+		signalCode: null as string | null,
+		on(event: string, listener: () => void) { add(childHandlers, event, listener); },
+		kill(signal: string) { killed.push(signal); },
+	};
+	return {
+		proc,
+		child,
+		killed,
+		handlers,
+		emitSignal(name: string) { for (const listener of handlers.get(name) ?? []) listener(); },
+		emitChild(name: string) { for (const listener of childHandlers.get(name) ?? []) listener(); },
+	};
+}
+
+test("child signal forwarding respects TTY handling and detaches on child exit or error", () => {
+	const nonTty = signalHarness(false);
+	attachChildSignalForwarding(nonTty.child, nonTty.proc);
+	nonTty.emitSignal("SIGINT");
+	nonTty.emitSignal("SIGTERM");
+	nonTty.emitSignal("SIGHUP");
+	assert.deepEqual(nonTty.killed, ["SIGINT", "SIGTERM", "SIGHUP"]);
+	nonTty.child.exitCode = 0;
+	nonTty.emitSignal("SIGTERM");
+	assert.deepEqual(nonTty.killed, ["SIGINT", "SIGTERM", "SIGHUP"]);
+
+	const tty = signalHarness(true);
+	attachChildSignalForwarding(tty.child, tty.proc);
+	tty.emitSignal("SIGINT");
+	assert.deepEqual(tty.killed, []);
+	tty.emitSignal("SIGTERM");
+	assert.deepEqual(tty.killed, ["SIGTERM"]);
+	tty.emitChild("error");
+	assert.equal(tty.handlers.get("SIGTERM")?.size, 0);
+	tty.emitSignal("SIGTERM");
+	assert.deepEqual(tty.killed, ["SIGTERM"]);
+});
+
+test("spawnPiRustChild disables the shell and installs signal forwarding", () => {
+	const h = signalHarness(false);
+	const calls: Array<{ command: string; args: string[]; options: unknown }> = [];
+	const result = spawnPiRustChild((command, args, options) => {
+		calls.push({ command, args, options });
+		return h.child;
+	}, "pi", ["--mode", "rpc"], { env: { A: "1" }, stdio: "inherit" }, h.proc);
+	assert.equal(result, h.child);
+	assert.deepEqual(calls, [{ command: "pi", args: ["--mode", "rpc"], options: { env: { A: "1" }, stdio: "inherit", shell: false } }]);
+	h.emitSignal("SIGINT");
+	assert.deepEqual(h.killed, ["SIGINT"]);
+});
+
+test("bin/gslite.mjs handles version and rejects invalid overrides without provisioning", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const env = { ...process.env, GSLITE_HOME: join(dir, "home") };
+	const version = spawnSync(process.execPath, [bin, "--version"], { env, encoding: "utf8" });
+	assert.equal(version.status, 0, version.stderr);
+	assert.match(version.stdout, /^gslite 0\.1\.0 \(pi-rust 0\.12\.56\)/);
+	const relative = spawnSync(process.execPath, [bin, "setup"], { env: { ...env, GSLITE_PI_RUST_BIN: "relative/pi" }, encoding: "utf8" });
+	assert.equal(relative.status, 1);
+	assert.match(relative.stderr, /GSLITE_PI_RUST_BIN must be an absolute path/);
+	const missing = spawnSync(process.execPath, [bin, "setup"], { env: { ...env, GSLITE_PI_RUST_BIN: join(dir, "missing-pi") }, encoding: "utf8" });
+	assert.equal(missing.status, 1);
+	assert.match(missing.stderr, /GSLITE_PI_RUST_BIN must be an absolute path/);
+});
+
+// ---- pi-rust provisioning ----
 
 test("asset table pins every supported target to v0.12.56", () => {
 	assert.equal(PI_RUST_VERSION, "0.12.56");

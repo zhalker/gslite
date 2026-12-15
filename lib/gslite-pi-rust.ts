@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { downloadGentleAiAsset, extractGentleAiArchive } from "../scripts/gentle-ai-installer.mjs";
 
-// The pinned pi-rust host for the standalone `gslite` command (S4): provisioned
-// into `<home>/runtime/pi-rust/<tag>` on first use, verified against the pinned
-// archive SHA-256 before extraction and never resolved from the user's PATH.
+// The pinned pi-rust host for the standalone `gslite` command (see
+// docs/standalone.md): provisioned into `<home>/runtime/pi-rust/<tag>` on first
+// use, verified against the pinned archive SHA-256 before extraction and never
+// resolved from the user's PATH.
 
 export const PI_RUST_VERSION = "0.12.56";
 export const PI_RUST_TAG = `v${PI_RUST_VERSION}`;

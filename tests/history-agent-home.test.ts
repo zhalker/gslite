@@ -15,7 +15,7 @@ const osHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-history-os-home-"));
 const previousHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
 process.env.HOME = osHome;
 process.env.USERPROFILE = osHome;
-const { default: promptHistoryExtension } = await import("../extensions/history/index.ts");
+const { default: promptHistoryExtension, resolveHistoryAgentDir } = await import("../extensions/history/index.ts");
 const { setBundledInstallForTesting } = await import("../lib/gentle-shell-bundled.ts");
 after(() => {
   for (const [name, value] of Object.entries(previousHome)) {
@@ -56,6 +56,15 @@ function holds(store: string, prompt: string): boolean {
     .filter((file) => fs.statSync(file).isFile())
     .some((file) => fs.readFileSync(file, "utf8").includes(prompt));
 }
+
+test("history agent dir follows the isolated gslite home only when GSLITE_HOME is set", () => {
+  const home = path.join(os.tmpdir(), "pi-history-home");
+  const customAgent = path.join(os.tmpdir(), "custom-agent-home");
+  assert.equal(resolveHistoryAgentDir({ PI_CODING_AGENT_DIR: customAgent }, home), path.join(home, ".pi", "agent"));
+  const gsliteHome = path.join(home, ".gslite");
+  assert.equal(resolveHistoryAgentDir({ GSLITE_HOME: gsliteHome, PI_CODING_AGENT_DIR: customAgent }, home), customAgent);
+  assert.equal(resolveHistoryAgentDir({ GSLITE_HOME: gsliteHome }, home), path.join(gsliteHome, "agent"));
+});
 
 test("outside a bundled install prompt history stays under ~/.pi/agent, whatever agent home Pi runs with", async (t) => {
   const agentHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-history-agent-home-"));
