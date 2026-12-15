@@ -95,6 +95,7 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 
 
 
+
 function isExtensionUpdate(argv                   )          {
 	const rest = argv.slice(1);
 	if (rest.length === 0) return false;
@@ -110,7 +111,8 @@ export function parseGsliteArgs(argv                   )                {
 	if (first === "--version" || first === "-v") return { kind: "version" };
 	if (argv.length === 1 && first === "setup") return { kind: "setup" };
 	if (first === "upgrade" && argv[1] === "--help") return { kind: "help" };
-	if (first === "upgrade" && argv.length <= 2) {
+	if (first === "upgrade") {
+		if (argv.length > 2) return { kind: "usage-error", message: "Usage: gslite upgrade [version]" };
 		return argv[1] === undefined ? { kind: "upgrade" } : { kind: "upgrade", version: argv[1] };
 	}
 	if (first === "update" && !isExtensionUpdate(argv)) return { kind: "update-deferred" };
@@ -266,6 +268,10 @@ export async function runGslite(argv                   , deps            )      
 	}
 	if (command.kind === "update-deferred") {
 		deps.stderr.write("gslite: updating the GSLite package is not available yet; reinstall it with pnpm. Use 'gslite upgrade' for pi-rust and 'gslite update --extensions' for extensions.\n");
+		return 1;
+	}
+	if (command.kind === "usage-error") {
+		deps.stderr.write(`gslite: ${command.message}\n`);
 		return 1;
 	}
 	let layout              ;

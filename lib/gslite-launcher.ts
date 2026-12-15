@@ -92,6 +92,7 @@ export type GsliteCommand =
 	| { kind: "setup" }
 	| { kind: "upgrade"; version?: string }
 	| { kind: "update-deferred" }
+	| { kind: "usage-error"; message: string }
 	| { kind: "run"; args: string[] };
 
 function isExtensionUpdate(argv: readonly string[]): boolean {
@@ -109,7 +110,8 @@ export function parseGsliteArgs(argv: readonly string[]): GsliteCommand {
 	if (first === "--version" || first === "-v") return { kind: "version" };
 	if (argv.length === 1 && first === "setup") return { kind: "setup" };
 	if (first === "upgrade" && argv[1] === "--help") return { kind: "help" };
-	if (first === "upgrade" && argv.length <= 2) {
+	if (first === "upgrade") {
+		if (argv.length > 2) return { kind: "usage-error", message: "Usage: gslite upgrade [version]" };
 		return argv[1] === undefined ? { kind: "upgrade" } : { kind: "upgrade", version: argv[1] };
 	}
 	if (first === "update" && !isExtensionUpdate(argv)) return { kind: "update-deferred" };
@@ -265,6 +267,10 @@ export async function runGslite(argv: readonly string[], deps: GsliteDeps): Prom
 	}
 	if (command.kind === "update-deferred") {
 		deps.stderr.write("gslite: updating the GSLite package is not available yet; reinstall it with pnpm. Use 'gslite upgrade' for pi-rust and 'gslite update --extensions' for extensions.\n");
+		return 1;
+	}
+	if (command.kind === "usage-error") {
+		deps.stderr.write(`gslite: ${command.message}\n`);
 		return 1;
 	}
 	let layout: GsliteLayout;

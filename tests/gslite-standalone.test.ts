@@ -146,6 +146,7 @@ test("only leading launcher flags, setup, upgrade and deferred package update ar
 	assert.deepEqual(parseGsliteArgs(["upgrade"]), { kind: "upgrade" });
 	assert.deepEqual(parseGsliteArgs(["upgrade", "0.12.57"]), { kind: "upgrade", version: "0.12.57" });
 	assert.deepEqual(parseGsliteArgs(["upgrade", "--help"]), { kind: "help" });
+	assert.deepEqual(parseGsliteArgs(["upgrade", "a", "b"]), { kind: "usage-error", message: "Usage: gslite upgrade [version]" });
 	assert.deepEqual(parseGsliteArgs(["update"]), { kind: "update-deferred" });
 	assert.deepEqual(parseGsliteArgs(["update", "--help"]), { kind: "run", args: ["update", "--help"] });
 	assert.deepEqual(parseGsliteArgs(["update", "--self"]), { kind: "update-deferred" });
@@ -258,6 +259,13 @@ test("deferred package update fails before preparing the home", async () => {
 	const d = deps(forbidden);
 	assert.equal(await runGslite(["update"], d.value), 1);
 	assert.match(d.err.join(""), /updating the GSLite package is not available yet/);
+	assert.deepEqual(d.calls, []);
+});
+
+test("invalid upgrade arguments fail without preparing or spawning", async () => {
+	const d = deps(forbidden);
+	assert.equal(await runGslite(["upgrade", "a", "b"], d.value), 1);
+	assert.equal(d.err.join(""), "gslite: Usage: gslite upgrade [version]\n");
 	assert.deepEqual(d.calls, []);
 });
 
