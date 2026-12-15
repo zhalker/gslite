@@ -1182,6 +1182,20 @@ test("piCommand honors the override without checking its entry", () => {
 	assert.deepEqual(piCommand(proc, () => { assert.fail("override must bypass the existence check"); }), { command: "/bin/node", args: ["/override/cli.js"] });
 });
 
+test("piCommand honors a quoted override path containing spaces (gslite pi-rust)", () => {
+	const bin = "C:\\Users\\Jane Doe\\.gslite\\runtime\\pi-rust\\v0.12.56\\pi.exe";
+	const noCheck = () => { assert.fail("override must bypass the existence check"); };
+	const proc = (value: string) => ({ execPath: "/bin/node", argv: ["/bin/node", "/x/dist/cli.js"], env: { GENTLE_PI_AGENTS_PI: value } });
+	assert.deepEqual(piCommand(proc(` "${bin}" `), noCheck), { command: bin, args: [] });
+	assert.deepEqual(piCommand(proc(`"${bin}"  --mode  rpc`), noCheck), { command: bin, args: ["--mode", "rpc"] });
+	const shim = "C:\\Program Files\\pi\\pi.cmd";
+	const target = "C:\\Program Files\\pi\\cli.js";
+	const win = { ...proc(`"${shim}" --model gpt-5`), execPath: "C:\\node\\node.exe", platform: "win32" as const };
+	const exists = (p: string) => p === shim || p === target;
+	const readFile = (p: string) => (p === shim ? `@ECHO off\r\nnode "%~dp0cli.js" %*\r\n` : "");
+	assert.deepEqual(piCommand(win, exists, readFile), { command: win.execPath, args: [target, "--model", "gpt-5"] });
+});
+
 test("runner resolves the pi command at each spawn after the entry disappears", async () => {
 	let exists = true;
 	const proc = { execPath: "/bin/node", argv: ["/bin/node", "/x/dist/cli.js"], env: {} };

@@ -42,6 +42,19 @@ If you want the fuller harness, with everything gentle-shell ships, use [gentle-
 
 ## Install
 
+### Standalone global command (pi-rust)
+
+Until the package is published on npm, install the `gslite` command globally from Git:
+
+```sh
+pnpm add -g "github:zhalker/gslite#<tag-or-commit>"
+gslite
+```
+
+GSLite then keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use. `gslite upgrade` installs a published pi-rust release, and `gslite extensions ...` / `gslite update --extensions` manage extensions installed in the isolated home. See [`docs/standalone.md`](docs/standalone.md) for the `.gslite` layout, upgrade and extension commands, RPC mode and isolation rules.
+
+### As a Pi package
+
 ```sh
 pi install npm:@zhalker/gslite
 ```

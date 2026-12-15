@@ -7,10 +7,9 @@ import { DESKTOP_RPC_SCHEMA } from "../lib/desktop-rpc.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { requiredPaths } from "../scripts/verify-package-files.mjs";
 
-// Phase 3 of retiring the standalone launcher (MASTER_PLAN.md:21, decision L38):
-// the launcher binary, its provisioning and the generated runtime module are
-// gone, leaving `pi install` as the only supported path. bin/gentle-shell.mjs is
-// never imported or run here.
+// The retired Gentle Shell launcher stays absent. GSLite's own standalone
+// command is bin/gslite.mjs — a separate pi-rust launcher — while `pi install`
+// remains a supported package path.
 const root = new URL("../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
 const exists = (path: string) => existsSync(new URL(path, root));
@@ -38,10 +37,11 @@ test("the launcher binary, module, generated runtime and launcher-only modules a
 	}
 });
 
-test("package.json has no bin entry, leaving `pi install` as the only supported path", () => {
+test("package.json exposes the gslite launcher instead of the retired gentle-shell one", () => {
 	const manifest = JSON.parse(read("package.json"));
-	assert.equal("bin" in manifest, false, "package.json must not ship a bin");
+	assert.deepEqual(manifest.bin, { gslite: "bin/gslite.mjs" }, "package.json exposes only the gslite launcher");
 	assert.equal(requiredPaths.includes("bin/gentle-shell.mjs"), false, "bin/gentle-shell.mjs is no longer required");
+	assert.equal(requiredPaths.includes("bin/gslite.mjs"), true, "bin/gslite.mjs is required");
 });
 
 test("the shared helpers live in their new home and are still imported by the retained extensions", () => {

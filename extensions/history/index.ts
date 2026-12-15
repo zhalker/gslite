@@ -122,9 +122,16 @@ const SELECTOR_FOOTER_HELP =
 /** Width of the "→ " / "  " prefix on each entry line. */
 const ENTRY_PREFIX_WIDTH = 2;
 
+// The gslite launcher opts into its isolated home; a plain Pi install keeps the
+// historical ~/.pi/agent location even when PI_CODING_AGENT_DIR moves Pi itself.
+export function resolveHistoryAgentDir(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+	if (env.GSLITE_HOME) return env.PI_CODING_AGENT_DIR || env.GENTLE_PI_AGENT_HOME || join(env.GSLITE_HOME, "agent");
+	return join(home, ".pi", "agent");
+}
+
 // Legacy agent dir: pre-v1 editor-history files live directly here and are
 // migrated into the store root by migrateLegacyStores().
-const AGENT_DIR = join(homedir(), ".pi", "agent");
+const AGENT_DIR = resolveHistoryAgentDir(process.env);
 // v2 multi-concurrency store root (design: tmp/multi-concurrency-design.md).
 // It is also the tombstone state dir: <root>/hidden.json.
 const PI_HISTORY_ROOT = join(AGENT_DIR, "history");

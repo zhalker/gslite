@@ -21,8 +21,12 @@
 		"type": "git",
 		"url": "git+https://github.com/zhalker/gslite.git"
 	},
+	"bin": {
+		"gslite": "bin/gslite.mjs"
+	},
 	"files": [
 		"assets/",
+		"bin/",
 		"contracts/",
 		"docs/",
 		"extensions/",
