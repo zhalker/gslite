@@ -145,8 +145,10 @@ BOM-prefixed header line is skipped as malformed like any other.
 `lib/session-profile-location-index.ts` keeps a derived byte-offset cache of
 the selected profile-family record so a refresh need not scan the whole
 session file. It is a location hint, never profile authority: active-branch
-selection, the records the controller appends and every reported outcome are
-unchanged. The sidecar sits next to the session file as
+selection and the records the controller appends are unchanged. Reported
+outcomes are unchanged whenever a miss or mismatch falls back to the full
+reader; on a hit the accepted limits below apply (unrelated later lines are
+not inspected and `lineNumber` is the cached value). The sidecar sits next to the session file as
 `<session file>.gentle-profile-index` and holds one strict, versioned JSON
 object with exactly these fields:
 
