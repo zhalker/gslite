@@ -320,10 +320,11 @@ test("spawnPiRustChild disables the shell and installs signal forwarding", () =>
 test("bin/gslite.mjs handles version and rejects invalid overrides without provisioning", async (t) => {
 	const dir = await tempDir(t);
 	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const packageVersion = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")).version;
 	const env = { ...process.env, GSLITE_HOME: join(dir, "home") };
 	const version = spawnSync(process.execPath, [bin, "--version"], { env, encoding: "utf8" });
 	assert.equal(version.status, 0, version.stderr);
-	assert.match(version.stdout, /^gslite 0\.1\.0 \(pi-rust 0\.12\.56\)/);
+	assert.equal(version.stdout, versionText(packageVersion, PI_RUST_VERSION));
 	const relative = spawnSync(process.execPath, [bin, "setup"], { env: { ...env, GSLITE_PI_RUST_BIN: "relative/pi" }, encoding: "utf8" });
 	assert.equal(relative.status, 1);
 	assert.match(relative.stderr, /GSLITE_PI_RUST_BIN must be an absolute path/);
