@@ -5,8 +5,14 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
 	type DiskProfileIndeterminateReason,
+	type DiskProfileLocationSeam,
+	type DiskProfileOptions,
 	readSessionProfileDisk,
 } from "../lib/session-profile-disk-reader.ts";
+import {
+	type SessionProfileLocation,
+	writeSessionProfileLocation,
+} from "../lib/session-profile-location-index.ts";
 import { profileDefinitionDigest } from "../lib/agent-profiles.ts";
 import {
 	SESSION_PROFILE_CUSTOM_TYPE as customType,
@@ -327,4 +333,189 @@ test("all origins, legacy routes and orchestrator are detached and preserved", (
 				model: "provider/model",
 			});
 	}
+});
+
+// Derived location index (odd/tasks/session-profile-location-index.md, T1).
+function indexed(t: TestContext, branch: unknown[], rows: unknown[] = [header, ...branch]) {
+	const f = fixture(t, branch, rows);
+	let fullReads = 0;
+	const verified: SessionProfileLocation[] = [];
+	const counters = { onRead: 0 };
+	const seam: DiskProfileLocationSeam = {
+		onRead: () => {
+			counters.onRead++;
+		},
+		onVerified: (location) => {
+			verified.push(location);
+		},
+	};
+	const options = (extra: Partial<DiskProfileOptions> = {}): DiskProfileOptions => ({
+		readFile: (path) => {
+			fullReads++;
+			return readFileSync(path, "utf8");
+		},
+		location: seam,
+		...extra,
+	});
+	return {
+		...f,
+		seam,
+		verified,
+		counters,
+		get fullReads() {
+			return fullReads;
+		},
+		read: (extra?: Partial<DiskProfileOptions>) => readSessionProfileDisk(f.source, options(extra)),
+		stateless: (extra: DiskProfileOptions = {}) => readSessionProfileDisk(f.source, extra),
+		cache() {
+			assert.equal(verified.length > 0, true, "no verified location");
+			writeSessionProfileLocation(verified.at(-1)!);
+		},
+	};
+}
+const unicodeMessage = { type: "message", id: "message", parentId: null, timestamp: "fixture", text: "ñ € 😀" };
+
+for (const eol of ["\n", "\r\n"]) {
+	test(`a full read reports the selected byte offset and the next read hits the cache (${JSON.stringify(eol)})`, (t) => {
+		const selected = entry();
+		const branch = [unicodeMessage, selected];
+		const f = indexed(t, branch);
+		const text = [JSON.stringify(header), "", "{malformed", JSON.stringify(unicodeMessage), JSON.stringify(selected)].join(eol) + eol;
+		writeFileSync(f.path, text);
+		const first = f.read();
+		assert.deepEqual(first, { status: "cleared", entryIndex: 1, lineNumber: 5 });
+		assert.equal(f.fullReads, 1);
+		const lines = text.split("\n");
+		assert.deepEqual(f.verified, [{
+			version: 1,
+			sessionFile: f.path,
+			sessionId: "session",
+			entryId: "selected",
+			byteOffset: Buffer.byteLength(lines.slice(0, 4).join("\n") + "\n"),
+			lineNumber: 5,
+		}]);
+		f.cache();
+		assert.deepEqual(f.read(), first);
+		assert.equal(f.fullReads, 1, "a cache hit never runs the full reader");
+		assert.equal(f.counters.onRead, 1);
+		assert.equal(f.verified.length, 1, "a cache hit reports no new location");
+	});
+}
+
+for (const [label, line, reason] of [
+	["duplicate", JSON.stringify(entry("older")), "duplicate-id"],
+	["invalid", "null", "invalid-record"],
+] as const) {
+	test(`a later unrelated ${label} line does not block a hit, but the full reader still reports it on a miss`, (t) => {
+		const older = entry("older");
+		const selected = entry();
+		const f = indexed(t, [older, selected]);
+		f.read();
+		f.cache();
+		writeFileSync(f.path, `${readFileSync(f.path, "utf8")}${line}\n`);
+		assert.deepEqual(f.read(), { status: "cleared", entryIndex: 1, lineNumber: 3 });
+		assert.equal(f.fullReads, 1);
+		rmSync(`${f.path}.gentle-profile-index`);
+		assert.deepEqual(f.read(), { status: "indeterminate", reason, lineNumber: 4 });
+		assert.deepEqual(f.stateless(), { status: "indeterminate", reason, lineNumber: 4 });
+	});
+}
+
+test("cache misses and mismatches fall back to the exact full-reader result", async (t) => {
+	const older = entry("older");
+	const selected = entry();
+	const cases: Record<string, (f: ReturnType<typeof indexed>) => DiskProfileOptions | void> = {
+		"missing cache": (f) => rmSync(`${f.path}.gentle-profile-index`),
+		"corrupt cache": (f) => writeFileSync(`${f.path}.gentle-profile-index`, "{"),
+		"foreign cache": (f) =>
+			writeFileSync(`${f.path}.gentle-profile-index`, JSON.stringify({ ...f.verified[0], sessionFile: `${f.path}.other` })),
+		"other session cache": (f) =>
+			writeFileSync(`${f.path}.gentle-profile-index`, JSON.stringify({ ...f.verified[0], sessionId: "other" })),
+		"offset inside a line": (f) => writeSessionProfileLocation({ ...f.verified[0], byteOffset: f.verified[0].byteOffset + 1 }),
+		"offset past the end": (f) => writeSessionProfileLocation({ ...f.verified[0], byteOffset: 1_000_000 }),
+		"offset of another line": (f) => writeSessionProfileLocation({ ...f.verified[0], byteOffset: Buffer.byteLength(`${JSON.stringify(header)}\n`) }),
+		"changed target bytes": (f) =>
+			writeFileSync(f.path, [header, older, entry("selected", { kind: "broken" })].map((row) => JSON.stringify(row)).join("\n") + "\n"),
+		"wrong header SID": (f) =>
+			writeFileSync(f.path, [{ ...header, id: "other" }, older, selected].map((row) => JSON.stringify(row)).join("\n") + "\n"),
+		"header not a session": (f) =>
+			writeFileSync(f.path, [{ ...header, type: "message" }, older, selected].map((row) => JSON.stringify(row)).join("\n") + "\n"),
+		"non-record header": (f) =>
+			writeFileSync(f.path, ["[]", older, selected].map((row) => (typeof row === "string" ? row : JSON.stringify(row))).join("\n") + "\n"),
+		"cached entry excluded as failed": () => ({ knownFailedEntryIds: new Set(["selected"]) }),
+		"missing session file": (f) => rmSync(f.path),
+	};
+	for (const [label, arrange] of Object.entries(cases)) {
+		await t.test(label, (t) => {
+			const f = indexed(t, [older, selected]);
+			f.read();
+			f.cache();
+			const extra = (arrange(f) ?? {}) as DiskProfileOptions;
+			const expected = f.stateless(extra);
+			const reads = f.fullReads;
+			const verified = f.verified.length;
+			assert.deepEqual(f.read(extra), expected);
+			assert.equal(f.fullReads, reads + 1, "the full reader ran");
+			assert.equal(f.counters.onRead, 0, "no cache hit was reported");
+			assert.equal(f.verified.length, verified + (expected.status === "indeterminate" ? 0 : 1));
+		});
+	}
+});
+
+test("a branch-selection change misses the cache and reports the new verified location", (t) => {
+	const selected = entry();
+	const newer = entry("newer", { kind: "bind", origin: "user", name: "next", modelProfiles: {} });
+	const branch: unknown[] = [selected];
+	const f = indexed(t, branch, [header, selected, newer]);
+	f.read();
+	f.cache();
+	branch.push(newer);
+	const result = f.read();
+	assert.equal(result.status, "bound");
+	assert.equal(result.entryIndex, 1);
+	assert.equal(f.fullReads, 2);
+	assert.equal(f.verified.at(-1)?.entryId, "newer");
+	assert.equal(f.verified.at(-1)?.lineNumber, 3);
+});
+
+test("a source change after a cache hit is source-changed without a full read", (t) => {
+	const branch: unknown[] = [entry()];
+	const f = indexed(t, branch);
+	f.read();
+	f.cache();
+	f.seam.onRead = () => {
+		branch.push(entry("changed"));
+	};
+	assert.deepEqual(f.read(), { status: "indeterminate", reason: "source-changed" });
+	assert.equal(f.fullReads, 1);
+});
+
+test("absent selection is never cached and never takes the fast path", (t) => {
+	const f = indexed(t, [unicodeMessage], [header, unicodeMessage]);
+	assert.deepEqual(f.read(), { status: "absent" });
+	assert.deepEqual(f.read(), { status: "absent" });
+	assert.equal(f.fullReads, 2);
+	assert.deepEqual(f.verified, []);
+});
+
+test("a failing verified hook never changes the reader result", (t) => {
+	const f = indexed(t, [entry()]);
+	f.seam.onVerified = () => {
+		throw new Error("cache write failed");
+	};
+	assert.deepEqual(f.read(), f.stateless());
+	assert.deepEqual(f.read(), { status: "cleared", entryIndex: 0, lineNumber: 2 });
+});
+
+test("the direct reader without the seam neither reads nor writes the index", (t) => {
+	const older = entry("older");
+	const f = indexed(t, [older, entry()]);
+	f.read();
+	f.cache();
+	const sidecar = `${f.path}.gentle-profile-index`;
+	const before = readFileSync(sidecar, "utf8");
+	writeFileSync(f.path, `${readFileSync(f.path, "utf8")}${JSON.stringify(older)}\n`);
+	assert.deepEqual(f.read({ location: undefined }), { status: "indeterminate", reason: "duplicate-id", lineNumber: 4 });
+	assert.equal(f.fullReads, 2);
+	assert.equal(readFileSync(sidecar, "utf8"), before);
 });

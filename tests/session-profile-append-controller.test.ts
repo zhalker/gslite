@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,6 +9,7 @@ import {
 } from "../lib/session-profile-append-controller.ts";
 import { normalizeModelConfig } from "../lib/model-routing-authority.ts";
 import { SESSION_PROFILE_CUSTOM_TYPE as customType, createSessionProfileSnapshotBind } from "../lib/session-profile-persistence.ts";
+import { readSessionProfileLocation, sessionProfileLocationPath } from "../lib/session-profile-location-index.ts";
 
 function fixture() {
  let id = "session",
@@ -1247,4 +1248,140 @@ test("detached and reloaded attachments reject bindSnapshot without appending", 
  assert.deepEqual(owner.bindSnapshot("stale", team, "digest-2"), rejected);
  assert.deepEqual(f.rows, entries);
  assert.equal(calls, 1);
+});
+
+// Derived location index (odd/tasks/session-profile-location-index.md, T1).
+function indexedFixture(t: TestContext, options?: { readFile?: (path: string) => string }) {
+ const { f, dir, file } = witnessFixture(t, []);
+ const sync = () => {
+  f.save();
+  writeFileSync(file, `${f.text!}\n`);
+ };
+ let write = true;
+ const append = (type: string, data: unknown) => {
+  f.append(type, data);
+  if (write) sync();
+ };
+ const controller = createSessionProfileAppendController(f.source, append, options);
+ return {
+  f,
+  dir,
+  file,
+  sync,
+  controller,
+  sidecar: sessionProfileLocationPath(file),
+  set write(value: boolean) {
+   write = value;
+  },
+ };
+}
+const headerBytes = Buffer.byteLength(`${JSON.stringify({ type: "session", id: "session" })}\n`);
+
+test("a verified bind writes the location and the next refresh reads only the cached line", (t) => {
+ const x = indexedFixture(t);
+ const outcome = x.controller.bind("chosen", {});
+ assert.equal(outcome.status, "persisted");
+ assert.deepEqual(readSessionProfileLocation(x.file, "session"), {
+  version: 1,
+  sessionFile: x.file,
+  sessionId: "session",
+  entryId: x.f.rows[0].id,
+  byteOffset: headerBytes,
+  lineNumber: 2,
+ });
+ // Accepted relaxation: an unrelated later duplicate is invisible to a hit.
+ appendFileSync(x.file, `${JSON.stringify(x.f.rows[0])}\n`);
+ assert.deepEqual(x.controller.refresh(), outcome);
+ rmSync(x.sidecar);
+ assert.deepEqual(x.controller.refresh(), {
+  status: "indeterminate",
+  state: { status: "indeterminate", reason: "duplicate-id", lineNumber: 3 },
+ });
+ assert.equal(existsSync(x.sidecar), false, "an indeterminate read writes no location");
+});
+
+test("a verified full refresh writes the location of the selected record", (t) => {
+ const x = indexedFixture(t);
+ x.f.rows.push(structuredClone(firstMessage));
+ x.f.append(customType, { kind: "clear" });
+ x.sync();
+ assert.equal(existsSync(x.sidecar), false);
+ assert.deepEqual(x.controller.refresh(), {
+  status: "persisted",
+  state: { status: "cleared", entryIndex: 1, lineNumber: 3 },
+ });
+ assert.deepEqual(readSessionProfileLocation(x.file, "session"), {
+  version: 1,
+  sessionFile: x.file,
+  sessionId: "session",
+  entryId: x.f.rows[1].id,
+  byteOffset: headerBytes + Buffer.byteLength(`${JSON.stringify(x.f.rows[0])}\n`),
+  lineNumber: 3,
+ });
+});
+
+test("a failed append verification writes no location and keeps the previous one", (t) => {
+ const x = indexedFixture(t);
+ assert.equal(x.controller.bind("good", {}).status, "persisted");
+ const before = readFileSync(x.sidecar, "utf8");
+ x.write = false;
+ assert.deepEqual(x.controller.bind("unwritten", {}), {
+  status: "indeterminate",
+  state: { status: "indeterminate", reason: "append-not-corroborated" },
+ });
+ assert.equal(readFileSync(x.sidecar, "utf8"), before);
+ x.sync();
+ assert.equal(x.controller.refresh().status, "indeterminate", "no automatic adoption or retry");
+ assert.equal(readFileSync(x.sidecar, "utf8"), before);
+ x.write = true;
+ bound(x.controller.bind("reselected", {}), "reselected");
+ assert.equal(readSessionProfileLocation(x.file, "session")?.entryId, x.f.rows.at(-1).id);
+});
+
+test("a custom readFile never reads or writes the location index", (t) => {
+ let reads = 0;
+ const x = indexedFixture(t, {
+  readFile: (path) => {
+   reads++;
+   return readFileSync(path, "utf8");
+  },
+ });
+ assert.equal(x.controller.bind("chosen", {}).status, "persisted");
+ assert.equal(existsSync(x.sidecar), false);
+ const located = createSessionProfileAppendController(x.f.source, () => {});
+ assert.equal(located.refresh().status, "persisted");
+ assert.equal(existsSync(x.sidecar), true);
+ appendFileSync(x.file, `${JSON.stringify(x.f.rows[0])}\n`);
+ const count = reads;
+ assert.deepEqual(x.controller.refresh(), {
+  status: "indeterminate",
+  state: { status: "indeterminate", reason: "duplicate-id", lineNumber: 3 },
+ });
+ assert.equal(reads, count + 1);
+});
+
+test("a location write failure leaves every profile outcome unchanged", (t) => {
+ const x = indexedFixture(t);
+ mkdirSync(x.sidecar);
+ assert.deepEqual(x.controller.bind("chosen", {}), {
+  status: "persisted",
+  state: { status: "bound", binding: { kind: "bind", origin: "user", name: "chosen", modelProfiles: {} }, entryIndex: 0, lineNumber: 2 },
+ });
+ bound(x.controller.refresh(), "chosen");
+ assert.deepEqual(readdirSync(x.dir).sort(), ["session.jsonl", "session.jsonl.gentle-profile-index"]);
+ assert.deepEqual(readdirSync(x.sidecar), []);
+});
+
+test("a cache hit establishes the session file like a full read", (t) => {
+ const x = indexedFixture(t);
+ assert.equal(x.controller.bind("chosen", {}).status, "persisted");
+ const fresh = createSessionProfileAppendController(x.f.source, (type, data) => x.f.append(type, data));
+ // The later invalid line proves the fresh refresh took the cache hit.
+ appendFileSync(x.file, "null\n");
+ bound(fresh.refresh(), "chosen");
+ rmSync(x.file);
+ assert.deepEqual(fresh.bind("after-loss", {}), {
+  status: "indeterminate",
+  state: { status: "indeterminate", reason: "append-not-corroborated" },
+ });
 });

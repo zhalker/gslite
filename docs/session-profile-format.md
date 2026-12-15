@@ -113,7 +113,8 @@ newest profile-family entry on the branch (excluding caller-supplied known
 failed append IDs), and admits it only when the record on disk is identical.
 It performs no writes, fallback policy, caching, ancestry repair or fsync, and
 a missing file is conservative: it never restores a profile found only in
-memory.
+memory. The append controller's location index (below) is the only caching
+layer, and it is opt-in through an internal seam.
 
 The result is the decoder result plus `entryIndex` and `lineNumber`, or
 `indeterminate` with one reason: `missing-source`, `invalid-candidate-metadata`,
@@ -138,3 +139,47 @@ physical lines. A malformed selected record is therefore
 `selected-record-missing`. `missing-header` means no line parsed at all (an
 empty, all-blank or all-malformed file). Pi writes no byte order mark, so a
 BOM-prefixed header line is skipped as malformed like any other.
+
+## Location index
+
+`lib/session-profile-location-index.ts` keeps a derived byte-offset cache of
+the selected profile-family record so a refresh need not scan the whole
+session file. It is a location hint, never profile authority: active-branch
+selection, the records the controller appends and every reported outcome are
+unchanged. The sidecar sits next to the session file as
+`<session file>.gentle-profile-index` and holds one strict, versioned JSON
+object with exactly these fields:
+
+```json
+{"version":1,"sessionFile":"/path/session.jsonl","sessionId":"<session id>","entryId":"<record id>","byteOffset":412,"lineNumber":5}
+```
+
+`byteOffset` is the UTF-8 byte offset where the record's physical line starts
+(CRLF, blank and malformed lines count as bytes and lines like the full reader
+counts them) and `lineNumber` is its 1-based physical line. Malformed JSON,
+missing or extra fields, another version, or another session file or session
+ID read as a cache miss; reading the sidecar never throws.
+
+Only the append controller uses the index, and only with the default disk
+reader; a custom `readFile` keeps full reads and never reads or writes the
+sidecar. Direct `readSessionProfileDisk` calls stay stateless and full-scan:
+the index is consulted only through the reader's internal `location` seam.
+When the branch selects a profile-family record (after known failed IDs are
+excluded), a cache hit requires the cached `entryId` to be the selected
+record's ID, the offset to be a line start inside the file, the first
+parseable line before it to be the `session` header with the session ID, and
+the line at the offset to parse as exactly the selected branch record. The
+usual source-change check follows the read. Any miss or mismatch, including a
+missing or corrupt sidecar, falls back to the full reader, so every
+`indeterminate` reason above is reported exactly as before; the index adds no
+reason of its own. An absent selection is never cached.
+
+After a full read verifies the selected record, the controller writes its
+location through a same-directory temp file and a rename, and only when the
+refresh or append outcome is `persisted`; a failed append verification writes
+nothing. A write failure is ignored: it never changes a profile outcome and
+only costs the next read a full scan. There is no automatic retry: after a
+failed persistence the user chooses the profile again. A hit does not scan
+the rest of the file, so an unrelated later invalid or duplicate line is not
+seen until a cache miss forces a full read (accepted limit). The index offers
+no durability or external-writer guarantee beyond the full reader's.

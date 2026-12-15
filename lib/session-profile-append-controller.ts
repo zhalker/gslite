@@ -5,9 +5,14 @@ import {
  hasSessionProfileCandidateMetadata,
  readCapturedSessionProfileDisk,
  readSessionProfileDisk,
+ type DiskProfileOptions,
  type DiskProfileResult,
  type SessionProfileSource,
 } from "./session-profile-disk-reader.ts";
+import {
+ writeSessionProfileLocation,
+ type SessionProfileLocation,
+} from "./session-profile-location-index.ts";
 import {
  createSessionProfileBind,
  createSessionProfileSnapshotBind,
@@ -310,8 +315,13 @@ export function createSessionProfileAppendController(
  function stable(c: Capture): boolean {
   return unchanged(c, capture());
  }
- function diskOptions(s: Scope, track: { missing: boolean }) {
-  return {
+ type Track = { missing: boolean; location?: SessionProfileLocation };
+ // The derived location index is used only with the default reader: it reads
+ // the same file path directly, so a custom reader keeps full reads. A hit
+ // keeps the same file-read bookkeeping as `readFile`; a verified location is
+ // only remembered here and written once the outcome is persisted.
+ function diskOptions(s: Scope, track: Track): DiskProfileOptions {
+  const options: DiskProfileOptions = {
    knownFailedEntryIds: s.failed,
    readFile(file: string) {
     try {
@@ -327,6 +337,26 @@ export function createSessionProfileAppendController(
     }
    },
   };
+  if (reader?.witnessEligible)
+   options.location = {
+    onRead() {
+     track.missing = false;
+     s.established = true;
+    },
+    onVerified(location) {
+     track.location = location;
+    },
+   };
+  return options;
+ }
+ // Best-effort derived cache; never profile authority and never an outcome change.
+ function remember(location: SessionProfileLocation | undefined) {
+  if (!location) return;
+  try {
+   writeSessionProfileLocation(location);
+  } catch {
+   /* A stale or missing index only costs the next read a full scan. */
+  }
  }
  // Accepted observable evidence, not proof of first flush. Only append's exact
  // NEW record or this controller's still-exact pending selection can activate.
@@ -348,9 +378,13 @@ export function createSessionProfileAppendController(
  }
  // Append path: the reader takes its own captures around the file read.
  function authority(c: Capture, s: Scope) {
-  const track = { missing: c.file === undefined };
+  const track: Track = { missing: c.file === undefined };
   const state = readSessionProfileDisk(source, diskOptions(s, track));
-  return { state, preflush: preflush(track.missing, c, s, () => stable(c)) };
+  return {
+   state,
+   preflush: preflush(track.missing, c, s, () => stable(c)),
+   location: track.location,
+  };
  }
  // Refresh path: `c` is the one capture before the disk read, and exactly one
  // fresh capture follows it (inside the reader after a successful file read,
@@ -361,7 +395,7 @@ export function createSessionProfileAppendController(
  // A source whose own getters mutate what they read would defeat any number of
  // observations, and a cheaper proxy such as the leaf id cannot see that either.
  function capturedAuthority(c: Capture, s: Scope) {
-  const track = { missing: c.file === undefined };
+  const track: Track = { missing: c.file === undefined };
   const after: { capture?: Capture; threw?: boolean } = {};
   const state = readCapturedSessionProfileDisk(
    { sessionId: c.session, path: c.file, branch: c.branch },
@@ -383,6 +417,7 @@ export function createSessionProfileAppendController(
    state,
    current,
    preflush: preflush(track.missing, c, s, () => current),
+   location: track.location,
   };
  }
  function selected(c: Capture, s: Scope): Entry | undefined {
@@ -415,6 +450,7 @@ export function createSessionProfileAppendController(
     s.pending = undefined;
     if (s.ambiguous || uncertainSelection(c, s))
      return unavailable("ambiguous-append");
+    remember(observed.location);
     return detached({ status: "persisted", state: observed.state });
    }
    if (observed.preflush && s.pending)
@@ -546,6 +582,7 @@ export function createSessionProfileAppendController(
    ) {
     s.ambiguous = false;
     s.certified.set(entry.id, detached(entry));
+    remember(observed.location);
     return detached({ status: "persisted", state: observed.state });
    }
    // The new exact explicit record is locally witnessed, not restored memory.
