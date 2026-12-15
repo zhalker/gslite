@@ -8,7 +8,7 @@ import { mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gsliteLayout, resolveGsliteHome, resolvePiRustOverride, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
+import { gsliteLayout, gsliteOwnedDirs, resolveGsliteHome, resolvePiRustOverride, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
 import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -17,8 +17,9 @@ function packageVersion() {
 	return JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version;
 }
 
+// Only launcher-owned directories: a linked Pi home (--link) is never created.
 function prepareLayout(layout) {
-	for (const dir of [layout.home, layout.agentDir, layout.configDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+	for (const dir of gsliteOwnedDirs(layout)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
 function isRegularFile(path) {

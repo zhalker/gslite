@@ -13,6 +13,16 @@ export const GSLITE_HOME_ENV = "GSLITE_HOME";
 
 
 
+// isolated: <home>/agent; link: the user's Pi agent home; path: `--home <dir>`.
+
+
+
+
+// `home` is the launcher state root (runtime and GSLite config in every mode);
+// `agentDir` is the effective Pi agent home. The launcher never creates or
+// writes an agent dir it does not own (a linked Pi home).
+
+
 
 
 
@@ -29,11 +39,32 @@ export function resolveGsliteHome(env     , homeDir        , path             = 
 
 export function gsliteLayout(home        , path             = nodePath)               {
 	return {
+		mode: "isolated",
 		home,
 		agentDir: path.join(home, "agent"),
 		configDir: path.join(home, "gentle-ai"),
 		runtimeDir: path.join(home, "runtime", "pi-rust"),
+		ownsAgentDir: true,
 	};
+}
+
+// The user's own Pi agent home, read from the base env before GSLite
+// overwrites PI_CODING_AGENT_DIR (nested launches carry it in
+// GENTLE_SHELL_USER_PI_HOME).
+export function resolveUserPiHome(env     , homeDir        , path             = nodePath)         {
+	return env.GENTLE_SHELL_USER_PI_HOME || env.PI_CODING_AGENT_DIR || path.join(homeDir, ".pi", "agent");
+}
+
+export function resolveGsliteLayout(choice                  , env     , homeDir        , path             = nodePath)               {
+	const layout = gsliteLayout(resolveGsliteHome(env, homeDir, path), path);
+	if (choice.mode === "link") return { ...layout, mode: "link", agentDir: resolveUserPiHome(env, homeDir, path), ownsAgentDir: false };
+	if (choice.mode === "path") return { ...layout, mode: "path", agentDir: choice.dir, ownsAgentDir: true };
+	return layout;
+}
+
+// Directories the launcher may create before a launch.
+export function gsliteOwnedDirs(layout              )           {
+	return layout.ownsAgentDir ? [layout.home, layout.agentDir, layout.configDir] : [layout.home, layout.configDir];
 }
 
 
@@ -54,7 +85,7 @@ export function buildGsliteEnv(baseEnv     , layout              , options      
 	// A user's Gentle Pi config home or bundled prefix must never become GSLite's.
 	delete env.GENTLE_PI_CONFIG_HOME;
 	delete env.GENTLE_SHELL_PREFIX;
-	const userPiHome = baseEnv.GENTLE_SHELL_USER_PI_HOME || baseEnv.PI_CODING_AGENT_DIR || path.join(options.userHomeDir, ".pi", "agent");
+	const userPiHome = resolveUserPiHome(baseEnv, options.userHomeDir, path);
 	env[GSLITE_HOME_ENV] = layout.home;
 	env.PI_CODING_AGENT_DIR = layout.agentDir;
 	env.GENTLE_PI_AGENT_HOME = layout.agentDir;
@@ -87,6 +118,7 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 	return { command: piRustBin, args: ["--extension", packageRoot, ...args] };
 }
 
+// `home` is present only when a leading home flag was given.
 
 
 
@@ -95,6 +127,29 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 
 
 
+
+const HOME_FLAG_CONFLICT = "use only one of --link, --isolated or --home <dir>";
+const HOME_FLAG_MISSING = "--home requires an absolute directory: gslite --home <dir> [pi arguments...]";
+
+// Consumes leading `--link`, `--isolated`, `--home <dir>` / `--home=<dir>`.
+function parseHomeFlags(argv                   , path                                )                                                                  {
+	let home                              ;
+	let index = 0;
+	while (index < argv.length) {
+		const arg = argv[index] ;
+		const isPath = arg === "--home" || arg.startsWith("--home=");
+		if (arg !== "--link" && arg !== "--isolated" && !isPath) break;
+		if (home) return { error: HOME_FLAG_CONFLICT };
+		if (isPath) {
+			const dir = (arg === "--home" ? argv[++index] : arg.slice("--home=".length))?.trim();
+			if (!dir) return { error: HOME_FLAG_MISSING };
+			if (!path.isAbsolute(dir)) return { error: `--home must be an absolute path (got ${JSON.stringify(dir)})` };
+			home = { mode: "path", dir };
+		} else home = arg === "--link" ? { mode: "link" } : { mode: "isolated" };
+		index += 1;
+	}
+	return { home, rest: argv.slice(index) };
+}
 
 function isExtensionUpdate(argv                   )          {
 	const rest = argv.slice(1);
@@ -105,7 +160,14 @@ function isExtensionUpdate(argv                   )          {
 	return rest.some((arg) => !arg.startsWith("-"));
 }
 
-export function parseGsliteArgs(argv                   )                {
+export function parseGsliteArgs(argv                   , path                                 = nodePath)                {
+	const parsed = parseHomeFlags(argv, path);
+	if ("error" in parsed) return { kind: "usage-error", message: parsed.error };
+	const command = parseLauncherCommand(parsed.rest);
+	return parsed.home && command.kind !== "usage-error" ? { ...command, home: parsed.home } : command;
+}
+
+function parseLauncherCommand(argv                   )                {
 	const first = argv[0];
 	if (first === "--help" || first === "-h") return { kind: "help" };
 	if (first === "--version" || first === "-v") return { kind: "version" };
@@ -129,6 +191,9 @@ export function helpText(version        , piRustVersion        )         {
 		"",
 		"Usage:",
 		"  gslite [pi arguments...]   start a session; every argument passes through to pi-rust",
+		"  gslite --link [pi arguments...]        use your Pi agent home (~/.pi/agent), e.g. --link --session <id-or-path>",
+		"  gslite --isolated [pi arguments...]    use the GSLite agent home <home>/agent (default)",
+		"  gslite --home <dir> [pi arguments...]  use an absolute agent home directory",
 		"  gslite --mode rpc          run pi-rust in RPC mode",
 		"  gslite setup               provision the pinned pi-rust binary and exit",
 		"  gslite upgrade [version]   install the latest (or chosen) pi-rust release",
@@ -276,7 +341,7 @@ export async function runGslite(argv                   , deps            )      
 	}
 	let layout              ;
 	try {
-		layout = gsliteLayout(resolveGsliteHome(deps.env, deps.homeDir));
+		layout = resolveGsliteLayout(command.home ?? { mode: "isolated" }, deps.env, deps.homeDir);
 		await deps.prepareLayout(layout);
 	} catch (error) {
 		deps.stderr.write(`gslite: ${message(error)}\n`);
