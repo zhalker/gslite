@@ -335,7 +335,7 @@ test("all origins, legacy routes and orchestrator are detached and preserved", (
 	}
 });
 
-// Derived location index (odd/tasks/session-profile-location-index.md, T1).
+// Derived location index.
 function indexed(t: TestContext, branch: unknown[], rows: unknown[] = [header, ...branch]) {
 	const f = fixture(t, branch, rows);
 	let fullReads = 0;

@@ -169,10 +169,14 @@ excluded), a cache hit requires the cached `entryId` to be the selected
 record's ID, the offset to be a line start inside the file, the first
 parseable line before it to be the `session` header with the session ID, and
 the line at the offset to parse as exactly the selected branch record. The
-usual source-change check follows the read. Any miss or mismatch, including a
-missing or corrupt sidecar, falls back to the full reader, so every
-`indeterminate` reason above is reported exactly as before; the index adds no
-reason of its own. An absent selection is never cached.
+usual source-change check follows the read. On a hit, the returned
+`lineNumber` is the cached sidecar value and is not recomputed: the fast path
+does not count earlier physical lines, so an edit before the offset that
+preserves the header, byte offset and selected record can leave `lineNumber`
+stale even though the selected record itself is validated. Any miss or
+mismatch, including a missing or corrupt sidecar, falls back to the full
+reader, so every `indeterminate` reason above is reported exactly as before;
+the index adds no reason of its own. An absent selection is never cached.
 
 After a full read verifies the selected record, the controller writes its
 location through a same-directory temp file and a rename, and only when the
