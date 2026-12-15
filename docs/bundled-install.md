@@ -1,6 +1,6 @@
 # Bundled install
 
-GSLite installs only as a Pi package (`pi install`). The standalone Gentle Shell that carried its own pinned Node, pnpm, Go, Pi and Engram in a private prefix is retired: its launcher, web and bundled installers, `gentle-shell update`, the main channel and the release distribution assets are gone, and nothing in this package creates a bundled prefix anymore.
+GSLite supports two installation paths: as a Pi package (`pi install`) and as the standalone global `gslite` command powered by pi-rust (see [Standalone GSLite](standalone.md)). The older bundled Gentle Shell that carried its own pinned Node, pnpm, Go, Pi and Engram in a private prefix is retired: its launcher, web and bundled installers, `gentle-shell update`, the main channel and the release distribution assets are gone, and nothing in this package creates a bundled prefix anymore.
 
 What remains is the code that recognizes a prefix such an install left behind, so a gentle-pi running from inside one keeps its state there instead of writing the user's. Outside such a prefix every rule below is off, and everything behaves as in an ordinary pnpm or npm install.
 

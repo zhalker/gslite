@@ -12,6 +12,12 @@ const root = join(fileURLToPath(new URL("..", import.meta.url)));
 // none of their modules. scripts/installer-downloads.mjs stays only for the
 // Engram version lib/gentle-ai-binary.ts imports.
 export const requiredPaths = [
+  "bin/gslite.mjs",
+  "docs/standalone.md",
+  "lib/gslite-launcher.ts",
+  "lib/gslite-pi-rust.ts",
+  "runtime/gslite-launcher.mjs",
+  "runtime/gslite-pi-rust.mjs",
   "scripts/installer-downloads.mjs",
   "extensions/gentle-notifications.ts",
   "lib/notification-events.ts",
