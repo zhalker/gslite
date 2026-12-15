@@ -564,6 +564,16 @@ export function findWindowsPiCommand(
  * re-resolves the current installation from PATH and returns Node plus the target script
  * so arguments are never passed through an unescaped shell wrapper.
  */
+// A leading double-quoted command keeps its whitespace, so a binary under a
+// path with spaces (gslite's `~/.gslite` pi-rust on Windows) survives; the
+// unquoted form keeps the historic whitespace split.
+function splitPiOverride(override: string): string[] {
+	const end = override.startsWith("\"") ? override.indexOf("\"", 1) : -1;
+	if (end <= 1) return override.split(/\s+/);
+	const rest = override.slice(end + 1).trim();
+	return [override.slice(1, end), ...(rest ? rest.split(/\s+/) : [])];
+}
+
 export function piCommand(
 	proc: ProcessLike = process,
 	exists: (path: string) => boolean = existsSync,
@@ -571,7 +581,7 @@ export function piCommand(
 ): PiCommand {
 	const override = proc.env.GENTLE_PI_AGENTS_PI?.trim();
 	if (override) {
-		const [command, ...args] = override.split(/\s+/);
+		const [command, ...args] = splitPiOverride(override);
 		if (/\.(?:cmd|bat)$/i.test(command) && exists(command)) {
 			const script = resolvePiScriptFromCmd(command, exists, readFile);
 			if (script) return { command: proc.execPath, args: [script, ...args] };

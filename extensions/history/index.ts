@@ -18,7 +18,6 @@
 // (docs/prompt-history.md).
 
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   DynamicBorder,
@@ -37,7 +36,7 @@ import {
   type TuiMouseEvent,
   truncateToWidth,
 } from "@earendil-works/pi-tui";
-import { bundledGentlePiAgentHome, gentlePiConfigHome } from "../../lib/agent-home.ts";
+import { bundledGentlePiAgentHome, gentlePiConfigHome, resolveGentlePiAgentHome } from "../../lib/agent-home.ts";
 import {
   historyCaptureEnabled,
   historyCaptureEnvOverride,
@@ -123,8 +122,9 @@ const SELECTOR_FOOTER_HELP =
 const ENTRY_PREFIX_WIDTH = 2;
 
 // Legacy agent dir: pre-v1 editor-history files live directly here and are
-// migrated into the store root by migrateLegacyStores().
-const AGENT_DIR = join(homedir(), ".pi", "agent");
+// migrated into the store root by migrateLegacyStores(). It follows the Pi agent
+// home (~/.pi/agent unless PI_CODING_AGENT_DIR or gslite's isolated home moves it).
+const AGENT_DIR = resolveGentlePiAgentHome(process.env);
 // v2 multi-concurrency store root (design: tmp/multi-concurrency-design.md).
 // It is also the tombstone state dir: <root>/hidden.json.
 const PI_HISTORY_ROOT = join(AGENT_DIR, "history");
