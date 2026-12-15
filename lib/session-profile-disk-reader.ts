@@ -6,6 +6,13 @@ import {
 	readSessionProfileEntry,
 	type SessionProfileReadResult,
 } from "./session-profile-persistence.ts";
+import {
+	readSessionProfileLocatedLines,
+	readSessionProfileLocation,
+	sessionProfileLineByteOffset,
+	SESSION_PROFILE_LOCATION_VERSION,
+	type SessionProfileLocation,
+} from "./session-profile-location-index.ts";
 
 export interface SessionProfileSource {
 	getSessionId(): string;
@@ -39,6 +46,21 @@ export interface DiskProfileOptions {
 	 * invalid/future entries. This reader owns no quarantine or append controller.
 	 * Failed IDs remain excluded even if they subsequently appear on disk. */
 	knownFailedEntryIds?: ReadonlySet<string>;
+	/** Internal append-controller seam, supplied only with the default file
+	 * reader. Without it the reader stays stateless and always reads the full file. */
+	location?: DiskProfileLocationSeam;
+}
+
+/**
+ * Derived location index seam (lib/session-profile-location-index.ts). With it,
+ * a selected record is first looked up at its cached byte offset; any miss or
+ * mismatch falls back to the full read, which then reports the verified location.
+ */
+export interface DiskProfileLocationSeam {
+	/** A cache hit read the file directly, without `readFile`. */
+	onRead?(): void;
+	/** A full read verified the selected record at this location. Errors are ignored. */
+	onVerified?(location: SessionProfileLocation): void;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -87,6 +109,7 @@ function unavailable(
  * An orphan selected record can be corroborated: complete disk ancestry is NOT
  * required. No external-writer/TOCTOU guarantee is implied by source checks.
  * Missing disk is conservative and does not decide future memory-only activation.
+ * Without the internal `location` seam it never touches the location index.
  */
 export function readSessionProfileDisk(
 	source: SessionProfileSource,
@@ -124,7 +147,8 @@ export function readSessionProfileDisk(
  * witness rather than reserialize the complete branch; equal witnesses do not
  * detect every deep mutation or same-size/mtime rewrite. It is called at most
  * once, only after a successful file read; an exception it throws is reported as
- * unserializable-source. Nothing is cached across calls.
+ * unserializable-source. Nothing is cached across calls here; the optional
+ * `location` seam lets the controller keep the derived location index.
  */
 export function readCapturedSessionProfileDisk(
 	captured: { sessionId: unknown; path: unknown; branch: unknown },
@@ -186,6 +210,10 @@ function readCaptured(
 			break;
 		}
 	}
+	if (entryIndex >= 0 && options.location) {
+		const hit = readLocated(sessionId, path, branch, entryIndex, options.location, unchanged);
+		if (hit) return hit;
+	}
 	let text: string;
 	try {
 		text = (options.readFile ?? ((file) => readFileSync(file, "utf8")))(path);
@@ -230,10 +258,66 @@ function readCaptured(
 	if (!saved) return unavailable("selected-record-missing");
 	if (!isDeepStrictEqual(selected, saved.value))
 		return unavailable("selected-record-mismatch", saved.lineNumber);
-	const semantic = readSessionProfileEntry({
+	const onVerified = options.location?.onVerified;
+	if (onVerified) {
+		try {
+			const byteOffset = sessionProfileLineByteOffset(text, saved.lineNumber);
+			if (byteOffset !== undefined)
+				onVerified({
+					version: SESSION_PROFILE_LOCATION_VERSION,
+					sessionFile: path,
+					sessionId,
+					entryId: selected.id as string,
+					byteOffset,
+					lineNumber: saved.lineNumber,
+				});
+		} catch {
+			// A derived cache problem never alters the verified result.
+		}
+	}
+	return { ...decode(selected), entryIndex, lineNumber: saved.lineNumber };
+}
+
+function decode(selected: Record<string, unknown>): SessionProfileReadResult {
+	return readSessionProfileEntry({
 		type: selected.type as string,
 		customType: selected.customType as string,
 		data: selected.data,
 	});
-	return { ...semantic, entryIndex, lineNumber: saved.lineNumber };
+}
+
+/**
+ * Cache hit: the session header and the exact selected record at the cached
+ * byte offset, without a full scan. Unrelated later lines are not inspected
+ * (accepted limit). Undefined on any miss so the full reader decides with its
+ * own exact reasons; `unchanged` is only called on a hit, keeping its at-most-once
+ * contract.
+ */
+function readLocated(
+	sessionId: string,
+	path: string,
+	branch: unknown[],
+	entryIndex: number,
+	seam: DiskProfileLocationSeam,
+	unchanged: () => boolean,
+): DiskProfileResult | undefined {
+	const selected = branch[entryIndex] as Record<string, unknown>;
+	// The full reader reports a record reusing the session ID as duplicate-id.
+	if (selected.id === sessionId) return undefined;
+	const location = readSessionProfileLocation(path, sessionId);
+	if (!location || location.entryId !== selected.id) return undefined;
+	const lines = readSessionProfileLocatedLines(path, location.byteOffset);
+	if (!lines) return undefined;
+	const { header } = lines;
+	if (!record(header) || header.type !== "session" || header.id !== sessionId) return undefined;
+	let value: unknown;
+	try {
+		value = JSON.parse(lines.target);
+	} catch {
+		return undefined;
+	}
+	if (!isDeepStrictEqual(selected, value)) return undefined;
+	seam.onRead?.();
+	if (!unchanged()) return unavailable("source-changed");
+	return { ...decode(selected), entryIndex, lineNumber: location.lineNumber };
 }
