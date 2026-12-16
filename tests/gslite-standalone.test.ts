@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path, { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,8 @@ import {
 	spawnPiRustChild,
 	versionText,
 	type GsliteDeps,
+	type GsliteEntryKind,
+	type GsliteImportFs,
 	type GsliteLayout,
 	type GslitePersistedHome,
 } from "../lib/gslite-launcher.ts";
@@ -348,6 +350,39 @@ function fakeChild(): FakeChild {
 	return child;
 }
 
+// In-memory filesystem for `home import-pi`: entries are regular files (text)
+// or `other` (symlink, directory); `ops` records every write.
+type MemoryEntry = { kind: "file"; text: string } | { kind: "other" };
+function memoryFs(initial: Record<string, string | MemoryEntry> = {}, options: { canonical?: (p: string) => string; fail?: (op: string, p: string) => Error | undefined } = {}) {
+	const entries = new Map<string, MemoryEntry>(Object.entries(initial).map(([p, e]) => [p, typeof e === "string" ? { kind: "file", text: e } : e]));
+	const ops: string[] = [];
+	const check = (op: string, p: string) => { const error = options.fail?.(op, p); if (error) throw error; };
+	const fs: GsliteImportFs = {
+		canonicalPath: (p) => options.canonical?.(p) ?? p,
+		entryKind: (p): GsliteEntryKind => entries.get(p)?.kind ?? "missing",
+		readFile: (p) => {
+			check("read", p);
+			const entry = entries.get(p);
+			if (entry?.kind !== "file") throw new Error(`ENOENT: ${p}`);
+			return entry.text;
+		},
+		copyFile: (source, target, mode) => {
+			check("copy", target);
+			const entry = entries.get(source);
+			if (entry?.kind !== "file") throw new Error(`ENOENT: ${source}`);
+			if (entries.has(target)) throw new Error(`EEXIST: ${target}`);
+			entries.set(target, { ...entry });
+			ops.push(`copy:${source}->${target}:${mode}`);
+		},
+		writeFileAtomic: (p, text) => {
+			check("write", p);
+			entries.set(p, { kind: "file", text });
+			ops.push(`write:${p}`);
+		},
+	};
+	return { fs, ops, entries, snapshot: (prefix: string) => [...entries].filter(([p]) => p.startsWith(prefix)).map(([p, e]) => [p, JSON.stringify(e)]).sort() };
+}
+
 function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHome) {
 	const out: string[] = [], err: string[] = [], calls: string[] = [], reads: string[] = [];
 	const spawned: { command: string; args: string[]; env: Record<string, string | undefined> }[] = [];
@@ -360,6 +395,7 @@ function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHo
 		homeDir: userHome,
 		readHomePreference: async (root) => { reads.push(root); return persisted; },
 		writeHomePreference: async (root, mode) => { calls.push(`write:${root}:${mode}`); },
+		importFs: memoryFs().fs,
 		prepareLayout: async (l) => { calls.push(`prepare:${l.home}`); },
 		ensurePiRust: async (l) => { calls.push(`ensure:${l.runtimeDir}`); return piRustBin; },
 		upgradePiRust: async (l, version) => { calls.push(`upgrade:${l.runtimeDir}:${version ?? "latest"}`); return { version: (version ?? "0.12.57").replace(/^v/, ""), previousVersion: PI_RUST_VERSION, binaryPath: piRustBin, changed: true }; },
@@ -376,8 +412,10 @@ function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHo
 	return { value, out, err, calls, reads, spawned };
 }
 
+const forbiddenImport = (): never => assert.fail("must not touch the import filesystem");
 const forbidden = {
 	writeHomePreference: async () => { assert.fail("must not persist the home mode"); },
+	importFs: { canonicalPath: forbiddenImport, entryKind: forbiddenImport, readFile: forbiddenImport, copyFile: forbiddenImport, writeFileAtomic: forbiddenImport } satisfies GsliteImportFs,
 	prepareLayout: async () => { assert.fail("must not prepare the home"); },
 	ensurePiRust: async (): Promise<string> => { assert.fail("must not provision pi-rust"); },
 	upgradePiRust: async (): Promise<never> => { assert.fail("must not upgrade pi-rust"); },
@@ -645,6 +683,203 @@ test("a relative GSLITE_HOME fails before provisioning", async () => {
 	assert.match(d.err.join(""), /^gslite: GSLITE_HOME must be an absolute path/);
 });
 
+// ---- home import-pi (T3, S3) ----
+
+const src = (name: string) => join(linkedPiHome, name);
+const dst = (name: string) => join(isolatedAgentDir, name);
+const fullSettings = { defaultProvider: "anthropic", defaultModel: "claude-x", defaultThinkingLevel: "high", theme: "dark", npmCommand: ["pnpm"], packages: ["npm:pkg"], extensions: ["/ext"] };
+const fullSource: Record<string, string | MemoryEntry> = {
+	[src("auth.json")]: "{\"anthropic\":{\"type\":\"api_key\",\"key\":\"synthetic\"}}",
+	[src("mcp.json")]: "{\"mcpServers\":{}}",
+	[src("settings.json")]: JSON.stringify(fullSettings),
+	[src("sessions")]: { kind: "other" },
+	[src("extensions")]: { kind: "other" },
+	[src("AGENTS.md")]: "project context",
+	[src("models.json")]: "{}",
+};
+const importUsage = { kind: "usage-error", message: "Usage: gslite home import-pi [--dry-run]" };
+const importFlagged = { kind: "usage-error", message: "gslite home import-pi always imports into the isolated GSLite home and does not take --link or --home" };
+
+function report(lines: string[], summary: string, dryRun = false, source = linkedPiHome, target = isolatedAgentDir): string {
+	const header = dryRun ? `Dry run: would import from ${source} into ${target}\n` : `Importing from ${source} into ${target}\n`;
+	return header + lines.map((line) => `  ${line}\n`).join("") + `Summary: ${summary}${dryRun ? "; nothing was written" : ""}\n`;
+}
+
+async function runImport(files: Record<string, string | MemoryEntry>, options: Parameters<typeof memoryFs>[1] = {}, argv = ["home", "import-pi"], overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHome) {
+	const mem = memoryFs(files, options);
+	const sourceBefore = mem.snapshot(linkedPiHome);
+	const d = deps({ ...forbidden, importFs: mem.fs, ...overrides }, persisted);
+	const code = await runGslite(argv, d.value);
+	assert.deepEqual(mem.snapshot(linkedPiHome), sourceBefore, "the source Pi home is never modified");
+	assert.deepEqual(d.calls, []);
+	assert.deepEqual(d.reads, [], "the persisted home mode is not consulted");
+	return { code, out: d.out.join(""), err: d.err.join(""), ops: mem.ops, mem };
+}
+
+test("home import-pi parses --dry-run and help, and rejects extra arguments and non-isolated home flags", () => {
+	const abs = resolve("/work/agent-home");
+	assert.deepEqual(parseGsliteArgs(["home", "import-pi"]), { kind: "home-import-pi", dryRun: false });
+	assert.deepEqual(parseGsliteArgs(["home", "import-pi", "--dry-run"]), { kind: "home-import-pi", dryRun: true });
+	assert.deepEqual(parseGsliteArgs(["--isolated", "home", "import-pi"]), { kind: "home-import-pi", dryRun: false });
+	assert.deepEqual(parseGsliteArgs(["--isolated", "home", "import-pi", "--dry-run"]), { kind: "home-import-pi", dryRun: true });
+	for (const argv of [["home", "import-pi", "--help"], ["home", "import-pi", "-h"], ["home", "import-pi", "--dry-run", "--help"]]) assert.deepEqual(parseGsliteArgs(argv), { kind: "help" }, argv.join(" "));
+	for (const argv of [["home", "import-pi", "extra"], ["home", "import-pi", "--dry-run", "--dry-run"], ["home", "import-pi", "--force"], ["home", "import-pi", "--help", "x"], ["home", "import-pi", ""], ["home", "import-pi", "--link"]]) {
+		assert.deepEqual(parseGsliteArgs(argv), importUsage, argv.join(" "));
+	}
+	for (const argv of [["--link", "home", "import-pi"], ["--link", "home", "import-pi", "--dry-run"], ["--home", abs, "home", "import-pi"], [`--home=${abs}`, "home", "import-pi", "--dry-run"]]) {
+		assert.deepEqual(parseGsliteArgs(argv), importFlagged, argv.join(" "));
+	}
+	// Other home words and non-leading uses are unchanged.
+	assert.deepEqual(parseGsliteArgs(["home", "Import-pi"]), { kind: "usage-error", message: "Usage: gslite home [link|isolated]" });
+	assert.deepEqual(parseGsliteArgs(["-p", "home", "import-pi"]), { kind: "run", args: ["-p", "home", "import-pi"] });
+});
+
+test("home import-pi usage errors and help touch nothing", async () => {
+	const cases: [string[], number, string, string][] = [
+		[["home", "import-pi", "extra"], 1, "", "gslite: Usage: gslite home import-pi [--dry-run]\n"],
+		[["--link", "home", "import-pi"], 1, "", `gslite: ${importFlagged.message}\n`],
+		[["--home", resolve("/work/agent-home"), "home", "import-pi", "--dry-run"], 1, "", `gslite: ${importFlagged.message}\n`],
+		[["home", "import-pi", "--help"], 0, helpText("0.1.0", PI_RUST_VERSION), ""],
+	];
+	for (const [argv, code, out, err] of cases) {
+		const d = deps(forbidden, "link");
+		assert.equal(await runGslite(argv, d.value), code, argv.join(" "));
+		assert.equal(d.out.join(""), out);
+		assert.equal(d.err.join(""), err);
+		assert.deepEqual(d.calls, []);
+	}
+});
+
+test("home import-pi copies only the credential store, MCP config and missing default keys into the isolated home", async () => {
+	const r = await runImport(fullSource, {}, ["home", "import-pi"], {}, "link");
+	assert.equal(r.code, 0);
+	assert.equal(r.err, "");
+	assert.equal(r.out, report(["auth.json: copied", "mcp.json: copied", "settings.json: copied defaultProvider, defaultModel, defaultThinkingLevel"], "3 copied, 0 kept, 0 not found, 0 skipped, 0 failed"));
+	assert.deepEqual(r.ops, [
+		`copy:${src("auth.json")}->${dst("auth.json")}:private`,
+		`copy:${src("mcp.json")}->${dst("mcp.json")}:preserve`,
+		`write:${dst("settings.json")}`,
+	]);
+	assert.deepEqual(r.mem.snapshot(isolatedAgentDir).map(([p]) => p), [dst("auth.json"), dst("mcp.json"), dst("settings.json")].sort(), "sessions, extensions, context and other files are not copied");
+	const settings = r.mem.entries.get(dst("settings.json"));
+	assert.equal(settings?.kind === "file" && settings.text, `${JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-x", defaultThinkingLevel: "high" }, null, 2)}\n`);
+});
+
+test("home import-pi --dry-run reports the same plan and writes nothing", async () => {
+	const empty = await runImport(fullSource, {}, ["home", "import-pi", "--dry-run"]);
+	assert.equal(empty.code, 0);
+	assert.equal(empty.out, report(["auth.json: would copy", "mcp.json: would copy", "settings.json: would copy defaultProvider, defaultModel, defaultThinkingLevel"], "3 would copy, 0 kept, 0 not found, 0 skipped, 0 failed", true));
+	assert.deepEqual(empty.ops, []);
+	assert.deepEqual(empty.mem.snapshot(isolatedAgentDir), []);
+	const existing = await runImport({ ...fullSource, [dst("auth.json")]: "mine", [dst("settings.json")]: "{\"defaultModel\":\"mine\"}" }, {}, ["--isolated", "home", "import-pi", "--dry-run"]);
+	assert.equal(existing.out, report(["auth.json: already present, kept", "mcp.json: would copy", "settings.json: would copy defaultProvider, defaultThinkingLevel"], "2 would copy, 1 kept, 0 not found, 0 skipped, 0 failed", true));
+	assert.deepEqual(existing.ops, []);
+	const settings = existing.mem.entries.get(dst("settings.json"));
+	assert.equal(settings?.kind === "file" && settings.text, "{\"defaultModel\":\"mine\"}");
+});
+
+test("home import-pi keeps existing target files and keys and rewrites settings only when a key is added", async () => {
+	const target = { [dst("auth.json")]: "mine", [dst("mcp.json")]: "{\"mcpServers\":{\"own\":{}}}", [dst("settings.json")]: "{\"defaultModel\":\"mine\",\"theme\":\"light\",\"nested\":{\"a\":1}}" };
+	const first = await runImport({ ...fullSource, ...target });
+	assert.equal(first.code, 0);
+	assert.equal(first.out, report(["auth.json: already present, kept", "mcp.json: already present, kept", "settings.json: copied defaultProvider, defaultThinkingLevel"], "1 copied, 2 kept, 0 not found, 0 skipped, 0 failed"));
+	assert.deepEqual(first.ops, [`write:${dst("settings.json")}`]);
+	const text = (p: string) => { const e = first.mem.entries.get(p); return e?.kind === "file" ? e.text : undefined; };
+	assert.equal(text(dst("auth.json")), "mine");
+	assert.equal(text(dst("mcp.json")), "{\"mcpServers\":{\"own\":{}}}");
+	assert.equal(text(dst("settings.json")), `${JSON.stringify({ defaultModel: "mine", theme: "light", nested: { a: 1 }, defaultProvider: "anthropic", defaultThinkingLevel: "high" }, null, 2)}\n`);
+
+	const again = await runImport(Object.fromEntries([...first.mem.entries].map(([p, e]) => [p, e])));
+	assert.equal(again.code, 0);
+	assert.equal(again.out, report(["auth.json: already present, kept", "mcp.json: already present, kept", "settings.json: already present, kept"], "0 copied, 3 kept, 0 not found, 0 skipped, 0 failed"));
+	assert.deepEqual(again.ops, [], "settings are not rewritten when nothing changes");
+
+	const nullKey = await runImport({ ...fullSource, [dst("settings.json")]: "{\"defaultProvider\":null,\"defaultModel\":\"\",\"defaultThinkingLevel\":\"off\"}" });
+	assert.match(nullKey.out, /\n {2}settings\.json: already present, kept\n/, "existing target keys are never overwritten, even null or empty");
+	assert.deepEqual(nullKey.ops.filter((op) => op.startsWith("write:")), []);
+});
+
+test("home import-pi reports missing, non-regular and malformed items without writing them", async () => {
+	const none = await runImport({ [src("sessions")]: { kind: "other" } });
+	assert.equal(none.code, 0);
+	assert.equal(none.out, report(["auth.json: not found", "mcp.json: not found", "settings.json: not found"], "0 copied, 0 kept, 3 not found, 0 skipped, 0 failed"));
+	assert.deepEqual(none.ops, []);
+
+	const links = await runImport({ [src("auth.json")]: { kind: "other" }, [src("mcp.json")]: { kind: "other" }, [src("settings.json")]: { kind: "other" } });
+	assert.equal(links.code, 0);
+	assert.equal(links.out, report(["auth.json: skipped: source is not a regular file", "mcp.json: skipped: source is not a regular file", "settings.json: skipped: source is not a regular file"], "0 copied, 0 kept, 0 not found, 3 skipped, 0 failed"));
+	assert.deepEqual(links.ops, []);
+
+	const settingsCases: [Record<string, string | MemoryEntry>, string][] = [
+		[{ [src("settings.json")]: "{ not json" }, "skipped: source is not a JSON object"],
+		[{ [src("settings.json")]: "[1]" }, "skipped: source is not a JSON object"],
+		[{ [src("settings.json")]: "null" }, "skipped: source is not a JSON object"],
+		[{ [src("settings.json")]: JSON.stringify(fullSettings), [dst("settings.json")]: "{ broken" }, "skipped: target is not a JSON object, left unchanged"],
+		[{ [src("settings.json")]: JSON.stringify(fullSettings), [dst("settings.json")]: "[]" }, "skipped: target is not a JSON object, left unchanged"],
+		[{ [src("settings.json")]: JSON.stringify(fullSettings), [dst("settings.json")]: { kind: "other" } }, "skipped: target is not a regular file, left unchanged"],
+		[{ [src("settings.json")]: "{\"theme\":\"dark\",\"npmCommand\":[\"npm\"]}" }, "not found (no defaultProvider, defaultModel or defaultThinkingLevel)"],
+		[{ [src("settings.json")]: "{\"defaultModel\":5,\"defaultProvider\":\"\"}" }, "not found (no defaultProvider, defaultModel or defaultThinkingLevel)"],
+	];
+	for (const [files, status] of settingsCases) {
+		const r = await runImport(files);
+		assert.equal(r.code, 0, status);
+		assert.equal(r.out.split("\n")[3], `  settings.json: ${status}`);
+		assert.deepEqual(r.ops, [], status);
+		for (const [p, e] of Object.entries(files)) assert.deepEqual(r.mem.entries.get(p), typeof e === "string" ? { kind: "file", text: e } : e, "a malformed target is left unchanged");
+	}
+});
+
+test("home import-pi refuses when the source and target are the same directory", async () => {
+	const message = `gslite: home import-pi source and target are the same directory (${isolatedAgentDir}); nothing was imported\n`;
+	const files = { [dst("settings.json")]: JSON.stringify(fullSettings), [dst("auth.json")]: "x" };
+	for (const argv of [["home", "import-pi"], ["home", "import-pi", "--dry-run"]]) {
+		const mem = memoryFs(files);
+		const d = deps({ ...forbidden, importFs: mem.fs, env: { PI_CODING_AGENT_DIR: isolatedAgentDir } });
+		assert.equal(await runGslite(argv, d.value), 1);
+		assert.equal(d.err.join(""), message);
+		assert.deepEqual(d.out, []);
+		assert.deepEqual(mem.ops, []);
+	}
+	// A symlinked alias of the target is the same canonical directory.
+	const alias = memoryFs(fullSource, { canonical: (p) => (p === linkedPiHome ? isolatedAgentDir : p) });
+	const d = deps({ ...forbidden, importFs: alias.fs });
+	assert.equal(await runGslite(["home", "import-pi"], d.value), 1);
+	assert.equal(d.err.join(""), message);
+	assert.deepEqual(alias.ops, []);
+	const relative = deps({ ...forbidden, importFs: memoryFs().fs, env: { GSLITE_HOME: "rel" } });
+	assert.equal(await runGslite(["home", "import-pi"], relative.value), 1);
+	assert.match(relative.err.join(""), /^gslite: GSLITE_HOME must be an absolute path/);
+});
+
+test("home import-pi reads the user Pi home recorded by a nested launch and imports into a custom GSLITE_HOME", async () => {
+	const custom = resolve("/data/gslite-home");
+	const recorded = resolve("/recorded/pi");
+	const mem = memoryFs({ [join(recorded, "auth.json")]: "k" });
+	const d = deps({ ...forbidden, importFs: mem.fs, env: { GSLITE_HOME: custom, GENTLE_SHELL_USER_PI_HOME: recorded, PI_CODING_AGENT_DIR: join(custom, "agent") } });
+	assert.equal(await runGslite(["home", "import-pi"], d.value), 0);
+	assert.equal(d.out.join(""), report(["auth.json: copied", "mcp.json: not found", "settings.json: not found"], "1 copied, 0 kept, 2 not found, 0 skipped, 0 failed", false, recorded, join(custom, "agent")));
+	assert.deepEqual(mem.ops, [`copy:${join(recorded, "auth.json")}->${join(custom, "agent", "auth.json")}:private`]);
+});
+
+test("home import-pi reports a failed item, exits 1 and keeps items already copied", async () => {
+	const failCopy = await runImport(fullSource, { fail: (op, p) => (op === "copy" && p === dst("mcp.json") ? new Error("EACCES: permission denied") : undefined) });
+	assert.equal(failCopy.code, 1);
+	assert.equal(failCopy.out, report(["auth.json: copied", "mcp.json: failed: EACCES: permission denied", "settings.json: copied defaultProvider, defaultModel, defaultThinkingLevel"], "2 copied, 0 kept, 0 not found, 0 skipped, 1 failed"));
+	assert.equal(failCopy.err, "gslite: home import-pi failed for 1 item(s); items already copied were kept\n");
+	assert.ok(failCopy.mem.entries.has(dst("auth.json")), "the credential copy stays");
+	assert.equal(failCopy.mem.entries.has(dst("mcp.json")), false);
+
+	const failWrite = await runImport(fullSource, { fail: (op) => (op === "write" ? new Error("ENOSPC: no space left") : undefined) });
+	assert.equal(failWrite.code, 1);
+	assert.equal(failWrite.out.split("\n")[3], "  settings.json: failed: ENOSPC: no space left");
+	assert.deepEqual(failWrite.ops, [`copy:${src("auth.json")}->${dst("auth.json")}:private`, `copy:${src("mcp.json")}->${dst("mcp.json")}:preserve`]);
+
+	const failRead = await runImport(fullSource, { fail: (op, p) => (op === "read" && p === src("settings.json") ? new Error("EACCES: settings") : undefined) }, ["home", "import-pi", "--dry-run"]);
+	assert.equal(failRead.code, 1);
+	assert.equal(failRead.out.split("\n")[3], "  settings.json: failed: EACCES: settings");
+	assert.deepEqual(failRead.ops, []);
+});
+
 // ---- process-level wiring and overrides ----
 
 test("resolvePiRustOverride accepts an absolute regular file and rejects invalid overrides", () => {
@@ -821,6 +1056,131 @@ test("bin/gslite.mjs home link/isolated persist config.json under GSLITE_HOME wi
 	await writeFile(config, "{\"home\":\"path\"}\n");
 	assert.equal(run("home").stdout, `isolated ${join(home, "agent")}\n`, "an unknown mode falls back to isolated");
 	assert.deepEqual((await readdir(home)).sort(), ["config.json", "gentle-ai"]);
+});
+
+// Every entry under root with its type, mode and content, without following symlinks.
+async function treeSnapshot(root: string): Promise<string[]> {
+	const out: string[] = [];
+	const walk = async (dir: string) => {
+		for (const name of (await readdir(dir)).sort()) {
+			const full = join(dir, name);
+			const info = await lstat(full);
+			const rel = path.relative(root, full);
+			if (info.isDirectory()) {
+				out.push(`dir ${rel} ${info.mode & 0o777}`);
+				await walk(full);
+			} else if (info.isFile()) out.push(`file ${rel} ${info.mode & 0o777} ${createHash("sha256").update(await readFile(full)).digest("hex")}`);
+			else out.push(`other ${rel}`);
+		}
+	};
+	await walk(root);
+	return out;
+}
+
+async function importFixture(t: { after(fn: () => Promise<void>): void }) {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const home = join(dir, "gslite-home");
+	const piHome = join(dir, "user-pi", "agent");
+	const target = join(home, "agent");
+	const env: Record<string, string | undefined> = { ...process.env, GSLITE_HOME: home, GENTLE_SHELL_USER_PI_HOME: piHome, PI_CODING_AGENT_DIR: piHome, GSLITE_PI_RUST_BIN: join(dir, "missing-pi") };
+	const run = (...argv: string[]) => spawnSync(process.execPath, [bin, ...argv], { env, encoding: "utf8" });
+	return { dir, bin, home, piHome, target, env, run };
+}
+
+test("bin/gslite.mjs home import-pi copies only credentials, MCP config and missing default keys from a synthetic Pi home", async (t) => {
+	const { home, piHome, target, env, bin, run } = await importFixture(t);
+	const settings = { defaultProvider: "anthropic", defaultModel: "claude-x", defaultThinkingLevel: "high", theme: "dark", npmCommand: ["pnpm"], packages: ["npm:pkg"], extensions: ["/ext"] };
+	for (const sub of ["sessions", "packages", "extensions", "themes", "cache"]) await mkdir(join(piHome, sub), { recursive: true });
+	await writeFile(join(piHome, "auth.json"), "{\"anthropic\":{\"type\":\"api_key\",\"key\":\"synthetic\"}}");
+	await writeFile(join(piHome, "mcp.json"), "{\"mcpServers\":{}}");
+	await writeFile(join(piHome, "settings.json"), JSON.stringify(settings));
+	await writeFile(join(piHome, "sessions", "s.jsonl"), "{}\n");
+	await writeFile(join(piHome, "extensions", "e.ts"), "export {}");
+	await writeFile(join(piHome, "themes", "t.json"), "{}");
+	await writeFile(join(piHome, "cache", "c"), "cache");
+	await writeFile(join(piHome, "AGENTS.md"), "context");
+	await writeFile(join(piHome, "models.json"), "{}");
+	if (process.platform !== "win32") {
+		await chmod(join(piHome, "auth.json"), 0o644);
+		await chmod(join(piHome, "mcp.json"), 0o640);
+	}
+	const sourceBefore = await treeSnapshot(piHome);
+
+	const dry = run("home", "import-pi", "--dry-run");
+	assert.equal(dry.status, 0, dry.stderr);
+	assert.equal(dry.stderr, "");
+	assert.equal(dry.stdout, report(["auth.json: would copy", "mcp.json: would copy", "settings.json: would copy defaultProvider, defaultModel, defaultThinkingLevel"], "3 would copy, 0 kept, 0 not found, 0 skipped, 0 failed", true, piHome, target));
+	await assert.rejects(stat(home), "a dry run creates nothing");
+
+	const real = run("home", "import-pi");
+	assert.equal(real.status, 0, real.stderr);
+	assert.equal(real.stderr, "");
+	assert.equal(real.stdout, report(["auth.json: copied", "mcp.json: copied", "settings.json: copied defaultProvider, defaultModel, defaultThinkingLevel"], "3 copied, 0 kept, 0 not found, 0 skipped, 0 failed", false, piHome, target));
+	assert.deepEqual(await readdir(home), ["agent"]);
+	assert.deepEqual((await readdir(target)).sort(), ["auth.json", "mcp.json", "settings.json"], "no sessions, packages, extensions, themes, caches, context or temp files");
+	assert.equal(await readFile(join(target, "auth.json"), "utf8"), "{\"anthropic\":{\"type\":\"api_key\",\"key\":\"synthetic\"}}");
+	assert.equal(await readFile(join(target, "mcp.json"), "utf8"), "{\"mcpServers\":{}}");
+	assert.deepEqual(JSON.parse(await readFile(join(target, "settings.json"), "utf8")), { defaultProvider: "anthropic", defaultModel: "claude-x", defaultThinkingLevel: "high" });
+	if (process.platform !== "win32") {
+		assert.equal((await stat(join(target, "auth.json"))).mode & 0o777, 0o600, "the credential store is private");
+		assert.equal((await stat(join(target, "mcp.json"))).mode & 0o777, 0o640, "the MCP config keeps the source mode");
+		assert.equal((await stat(target)).mode & 0o777, 0o700);
+	}
+	assert.deepEqual(await treeSnapshot(piHome), sourceBefore, "the source Pi home is unchanged");
+
+	const targetBefore = await treeSnapshot(target);
+	const again = run("home", "import-pi");
+	assert.equal(again.status, 0, again.stderr);
+	assert.equal(again.stdout, report(["auth.json: already present, kept", "mcp.json: already present, kept", "settings.json: already present, kept"], "0 copied, 3 kept, 0 not found, 0 skipped, 0 failed", false, piHome, target));
+	assert.deepEqual(await treeSnapshot(target), targetBefore);
+
+	const same = spawnSync(process.execPath, [bin, "home", "import-pi"], { env: { ...env, GENTLE_SHELL_USER_PI_HOME: target, PI_CODING_AGENT_DIR: target }, encoding: "utf8" });
+	assert.equal(same.status, 1);
+	assert.equal(same.stdout, "");
+	assert.equal(same.stderr, `gslite: home import-pi source and target are the same directory (${target}); nothing was imported\n`);
+	const flagged = run("--link", "home", "import-pi");
+	assert.equal(flagged.status, 1);
+	assert.equal(flagged.stderr, "gslite: gslite home import-pi always imports into the isolated GSLite home and does not take --link or --home\n");
+	assert.deepEqual(await treeSnapshot(target), targetBefore);
+	assert.deepEqual(await treeSnapshot(piHome), sourceBefore);
+});
+
+test("bin/gslite.mjs home import-pi merges missing default keys, keeps existing files and leaves malformed settings alone", async (t) => {
+	const { home, piHome, target, run } = await importFixture(t);
+	await mkdir(piHome, { recursive: true });
+	await mkdir(target, { recursive: true });
+	await writeFile(join(piHome, "auth.json"), "source");
+	await writeFile(join(piHome, "settings.json"), JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-x", defaultThinkingLevel: "high", theme: "dark" }));
+	await writeFile(join(target, "auth.json"), "mine");
+	await writeFile(join(target, "settings.json"), "{\"defaultModel\":\"mine\",\"theme\":\"light\"}\n");
+
+	const merged = run("--isolated", "home", "import-pi");
+	assert.equal(merged.status, 0, merged.stderr);
+	assert.equal(merged.stdout, report(["auth.json: already present, kept", "mcp.json: not found", "settings.json: copied defaultProvider, defaultThinkingLevel"], "1 copied, 1 kept, 1 not found, 0 skipped, 0 failed", false, piHome, target));
+	assert.equal(await readFile(join(target, "auth.json"), "utf8"), "mine");
+	assert.deepEqual(JSON.parse(await readFile(join(target, "settings.json"), "utf8")), { defaultModel: "mine", theme: "light", defaultProvider: "anthropic", defaultThinkingLevel: "high" });
+	assert.deepEqual((await readdir(target)).sort(), ["auth.json", "settings.json"], "no temp file is left behind");
+	assert.deepEqual(await readdir(home), ["agent"]);
+
+	await writeFile(join(target, "settings.json"), "{ broken");
+	const malformed = run("home", "import-pi");
+	assert.equal(malformed.status, 0, malformed.stderr);
+	assert.equal(malformed.stdout.split("\n")[3], "  settings.json: skipped: target is not a JSON object, left unchanged");
+	assert.equal(await readFile(join(target, "settings.json"), "utf8"), "{ broken");
+});
+
+test("bin/gslite.mjs home import-pi skips symlinked source files and creates nothing when nothing is copied", { skip: process.platform === "win32" }, async (t) => {
+	const { dir, home, piHome, target, run } = await importFixture(t);
+	await mkdir(piHome, { recursive: true });
+	const outside = join(dir, "outside");
+	await writeFile(outside, "{\"defaultModel\":\"outside\"}");
+	await symlink(outside, join(piHome, "auth.json"));
+	await symlink(outside, join(piHome, "settings.json"));
+	const result = run("home", "import-pi");
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stdout, report(["auth.json: skipped: source is not a regular file", "mcp.json: not found", "settings.json: skipped: source is not a regular file"], "0 copied, 0 kept, 1 not found, 2 skipped, 0 failed", false, piHome, target));
+	await assert.rejects(stat(home), "no target directory is created when nothing is written");
 });
 
 test("bin/gslite.mjs version reports the managed runtime launch would use", async (t) => {

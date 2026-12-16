@@ -5,9 +5,9 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
 import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
@@ -34,13 +34,11 @@ function readHomePreference(home) {
 	return parseGsliteConfig(text);
 }
 
-// Atomic replace: a private temp file in the state root, then rename.
-function writeHomePreference(home, mode) {
-	mkdirSync(home, { recursive: true, mode: 0o700 });
-	const target = gsliteConfigPath(home);
+// Atomic replace: a temp file beside the target, then rename.
+function writeFileAtomic(target, text, mode) {
 	const temp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	try {
-		writeFileSync(temp, gsliteConfigText(mode), { mode: 0o600, flag: "wx" });
+		writeFileSync(temp, text, { mode, flag: "wx" });
 		renameSync(temp, target);
 	} catch (error) {
 		try {
@@ -49,6 +47,95 @@ function writeHomePreference(home, mode) {
 		throw error;
 	}
 }
+
+// A private config.json in the state root.
+function writeHomePreference(home, mode) {
+	mkdirSync(home, { recursive: true, mode: 0o700 });
+	writeFileAtomic(gsliteConfigPath(home), gsliteConfigText(mode), 0o600);
+}
+
+// ---- home import-pi: source reads never follow a symlink, copies never overwrite ----
+
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+
+function entryKind(path) {
+	try {
+		return lstatSync(path).isFile() ? "file" : "other";
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return "missing";
+		throw error;
+	}
+}
+
+function readRegularFile(path) {
+	const fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW);
+	try {
+		const stats = fstatSync(fd);
+		if (!stats.isFile()) throw new Error(`${path} is not a regular file`);
+		return { data: readFileSync(fd), mode: stats.mode & 0o777 };
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function copyImportFile(source, target, mode) {
+	const { data, mode: sourceMode } = readRegularFile(source);
+	const fileMode = mode === "private" ? 0o600 : sourceMode;
+	mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+	const fd = openSync(target, "wx", fileMode);
+	let written = false;
+	try {
+		writeFileSync(fd, data);
+		if (process.platform !== "win32") fchmodSync(fd, fileMode);
+		written = true;
+	} finally {
+		closeSync(fd);
+		if (!written) {
+			try {
+				unlinkSync(target);
+			} catch {}
+		}
+	}
+}
+
+// Keeps the mode of an existing settings file; a new one is private.
+function writeImportFileAtomic(target, text) {
+	mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+	let mode = 0o600;
+	try {
+		mode = statSync(target).mode & 0o777;
+	} catch {}
+	writeFileAtomic(target, text, mode);
+}
+
+// Resolves symlinks in the existing part of the path; case-insensitive on Windows.
+function canonicalPath(path) {
+	let current = resolve(path);
+	const tail = [];
+	for (;;) {
+		let real;
+		try {
+			real = join(realpathSync.native(current), ...tail);
+		} catch {
+			const parent = dirname(current);
+			if (parent === current) real = join(current, ...tail);
+			else {
+				tail.unshift(basename(current));
+				current = parent;
+				continue;
+			}
+		}
+		return process.platform === "win32" ? real.toLowerCase() : real;
+	}
+}
+
+const importFs = {
+	canonicalPath,
+	entryKind,
+	readFile: (path) => readRegularFile(path).data.toString("utf8"),
+	copyFile: copyImportFile,
+	writeFileAtomic: writeImportFileAtomic,
+};
 
 function isRegularFile(path) {
 	try {
@@ -87,6 +174,7 @@ try {
 		homeDir: homedir(),
 		readHomePreference,
 		writeHomePreference,
+		importFs,
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),
