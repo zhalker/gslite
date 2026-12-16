@@ -868,19 +868,24 @@ test("home import-pi refuses when the source and target are the same directory",
 		assert.deepEqual(overlap.out, []);
 		assert.deepEqual(mem.ops, []);
 	}
-	// An alias that canonicalizes to an ancestor is still overlapping.
-	const aliasOverlap = memoryFs(files, { canonical: (p) => (p === "/alias/pi" ? join(userHome, ".gslite") : p) });
-	const aliased = deps({ ...forbidden, importFs: aliasOverlap.fs, env: { GENTLE_SHELL_USER_PI_HOME: "/alias/pi" } });
-	assert.equal(await runGslite(["home", "import-pi"], aliased.value), 1);
-	assert.match(aliased.err.join(""), /^gslite: home import-pi source and target overlap \(.+ and .+\); nothing was imported\n$/);
-	assert.deepEqual(aliased.out, []);
-	assert.deepEqual(aliasOverlap.ops, []);
-	// A sibling sharing a name prefix with the target is not overlapping.
-	const sibling = memoryFs();
-	const siblingRun = deps({ ...forbidden, importFs: sibling.fs, env: { PI_CODING_AGENT_DIR: `${isolatedAgentDir}-old` } });
+	// Aliases that canonicalize to a strict ancestor or descendant are still overlapping.
+	for (const [alias, resolved] of [["/alias/ancestor", join(userHome, ".gslite")], ["/alias/descendant", join(isolatedAgentDir, "nested")]] as const) {
+		const aliasOverlap = memoryFs(files, { canonical: (p) => (p === alias ? resolved : p) });
+		const aliased = deps({ ...forbidden, importFs: aliasOverlap.fs, env: { GENTLE_SHELL_USER_PI_HOME: alias } });
+		assert.equal(await runGslite(["home", "import-pi"], aliased.value), 1);
+		assert.match(aliased.err.join(""), /^gslite: home import-pi source and target overlap \(.+ and .+\); nothing was imported\n$/);
+		assert.deepEqual(aliased.out, []);
+		assert.deepEqual(aliasOverlap.ops, []);
+	}
+	// A sibling sharing a name prefix with the target is not overlapping and imports normally.
+	const siblingSource = `${isolatedAgentDir}-old`;
+	const sibling = memoryFs({ [join(siblingSource, "auth.json")]: "sibling-key" });
+	const siblingRun = deps({ ...forbidden, importFs: sibling.fs, env: { PI_CODING_AGENT_DIR: siblingSource } });
 	assert.equal(await runGslite(["home", "import-pi"], siblingRun.value), 0);
 	assert.equal(siblingRun.err.join(""), "");
-	assert.match(siblingRun.out.join(""), /^Importing from /);
+	assert.match(siblingRun.out.join(""), /auth\.json: copied/);
+	assert.deepEqual(sibling.ops, [`copy:${join(siblingSource, "auth.json")}->${dst("auth.json")}:private`]);
+	assert.deepEqual(sibling.entries.get(dst("auth.json")), { kind: "file", text: "sibling-key" });
 });
 
 test("home import-pi reads the user Pi home recorded by a nested launch and imports into a custom GSLITE_HOME", async () => {
