@@ -17,6 +17,12 @@ export type GsliteHomeMode = "isolated" | "link" | "path";
 
 export type GsliteHomeChoice = { mode: "isolated" } | { mode: "link" } | { mode: "path"; dir: string };
 
+// The home mode `gslite home link|isolated` persists in <home>/config.json.
+// Only the mode is stored, never a user Pi path.
+export type GslitePersistedHome = "link" | "isolated";
+
+export const GSLITE_CONFIG_FILE = "config.json";
+
 // `home` is the launcher state root (runtime and GSLite config in every mode);
 // `agentDir` is the effective Pi agent home. The launcher never creates or
 // writes an agent dir it does not own (a linked Pi home).
@@ -34,6 +40,34 @@ export function resolveGsliteHome(env: Env, homeDir: string, path: PathFlavor = 
 	if (!override) return path.join(homeDir, ".gslite");
 	if (!path.isAbsolute(override)) throw new Error(`${GSLITE_HOME_ENV} must be an absolute path (got ${JSON.stringify(override)})`);
 	return override;
+}
+
+export function gsliteConfigPath(home: string, path: Pick<PathFlavor, "join"> = nodePath): string {
+	return path.join(home, GSLITE_CONFIG_FILE);
+}
+
+export function gsliteConfigText(mode: GslitePersistedHome): string {
+	return `${JSON.stringify({ home: mode })}\n`;
+}
+
+// A missing, malformed or unknown config is no preference (isolated default).
+export function parseGsliteConfig(text: string | undefined): GslitePersistedHome | undefined {
+	if (text === undefined) return undefined;
+	let value: unknown;
+	try {
+		value = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const home = (value as { home?: unknown }).home;
+	return home === "link" || home === "isolated" ? home : undefined;
+}
+
+// Precedence: a leading home flag (this invocation only), then the persisted
+// mode, then isolated.
+export function resolveHomeChoice(explicit: GsliteHomeChoice | undefined, persisted: GslitePersistedHome | undefined): GsliteHomeChoice {
+	return explicit ?? { mode: persisted ?? "isolated" };
 }
 
 export function gsliteLayout(home: string, path: PathFlavor = nodePath): GsliteLayout {
@@ -124,9 +158,12 @@ export type GsliteCommand = (
 	| { kind: "setup" }
 	| { kind: "upgrade"; version?: string }
 	| { kind: "update-deferred" }
+	| { kind: "home-show" }
 	| { kind: "run"; args: string[] }
-) & { home?: GsliteHomeChoice } | { kind: "usage-error"; message: string };
+) & { home?: GsliteHomeChoice } | { kind: "home-set"; mode: GslitePersistedHome } | { kind: "usage-error"; message: string };
 
+const HOME_USAGE = "Usage: gslite home [link|isolated]";
+const HOME_SET_WITH_FLAG = "gslite home link|isolated does not take --link, --isolated or --home";
 const HOME_FLAG_CONFLICT = "use only one of --link, --isolated or --home <dir>";
 const HOME_FLAG_MISSING = "--home requires an absolute directory: gslite --home <dir> [pi arguments...]";
 
@@ -163,7 +200,17 @@ export function parseGsliteArgs(argv: readonly string[], path: Pick<PathFlavor, 
 	const parsed = parseHomeFlags(argv, path);
 	if ("error" in parsed) return { kind: "usage-error", message: parsed.error };
 	const command = parseLauncherCommand(parsed.rest);
-	return parsed.home && command.kind !== "usage-error" ? { ...command, home: parsed.home } : command;
+	if (!parsed.home || command.kind === "usage-error") return command;
+	if (command.kind === "home-set") return { kind: "usage-error", message: HOME_SET_WITH_FLAG };
+	return { ...command, home: parsed.home };
+}
+
+function parseHomeCommand(argv: readonly string[]): GsliteCommand {
+	if (argv.length === 1) return { kind: "home-show" };
+	const action = argv[1];
+	if (argv.length === 2 && (action === "--help" || action === "-h")) return { kind: "help" };
+	if (argv.length === 2 && (action === "link" || action === "isolated")) return { kind: "home-set", mode: action };
+	return { kind: "usage-error", message: HOME_USAGE };
 }
 
 function parseLauncherCommand(argv: readonly string[]): GsliteCommand {
@@ -171,6 +218,7 @@ function parseLauncherCommand(argv: readonly string[]): GsliteCommand {
 	if (first === "--help" || first === "-h") return { kind: "help" };
 	if (first === "--version" || first === "-v") return { kind: "version" };
 	if (argv.length === 1 && first === "setup") return { kind: "setup" };
+	if (first === "home") return parseHomeCommand(argv);
 	if (first === "upgrade" && argv[1] === "--help") return { kind: "help" };
 	if (first === "upgrade") {
 		if (argv.length > 2) return { kind: "usage-error", message: "Usage: gslite upgrade [version]" };
@@ -193,6 +241,8 @@ export function helpText(version: string, piRustVersion: string): string {
 		"  gslite --link [pi arguments...]        use your Pi agent home (~/.pi/agent), e.g. --link --session <id-or-path>",
 		"  gslite --isolated [pi arguments...]    use the GSLite agent home <home>/agent (default)",
 		"  gslite --home <dir> [pi arguments...]  use an absolute agent home directory",
+		"  gslite home                show the effective home mode and agent directory",
+		"  gslite home link|isolated  save the default home mode; a leading --link, --isolated or --home overrides it once",
 		"  gslite --mode rpc          run pi-rust in RPC mode",
 		"  gslite setup               provision the pinned pi-rust binary and exit",
 		"  gslite upgrade [version]   install the latest (or chosen) pi-rust release",
@@ -203,6 +253,7 @@ export function helpText(version: string, piRustVersion: string): string {
 		"",
 		"Home:",
 		`  ${GSLITE_HOME_ENV}  state directory (absolute path); default ~/.gslite`,
+		"    <home>/config.json       saved home mode (gslite home link|isolated)",
 		"    <home>/agent             agent state (sessions, settings, auth)",
 		"    <home>/gentle-ai         GSLite configuration",
 		"    <home>/runtime/pi-rust   pinned pi-rust binaries, downloaded on first use",
@@ -288,6 +339,10 @@ export interface GsliteDeps {
 	packageRoot: string;
 	env: Env;
 	homeDir: string;
+	// Read/write <home>/config.json; `home` is the GSLite state root. A missing,
+	// malformed or unknown file reads as undefined.
+	readHomePreference(home: string): GslitePersistedHome | undefined | Promise<GslitePersistedHome | undefined>;
+	writeHomePreference(home: string, mode: GslitePersistedHome): void | Promise<void>;
 	prepareLayout(layout: GsliteLayout): void | Promise<void>;
 	ensurePiRust(layout: GsliteLayout): Promise<string>;
 	upgradePiRust(layout: GsliteLayout, version?: string): Promise<{ version: string; previousVersion?: string; binaryPath: string; changed: boolean }>;
@@ -338,9 +393,26 @@ export async function runGslite(argv: readonly string[], deps: GsliteDeps): Prom
 		deps.stderr.write(`gslite: ${command.message}\n`);
 		return 1;
 	}
+	if (command.kind === "home-set") {
+		try {
+			const home = resolveGsliteHome(deps.env, deps.homeDir);
+			await deps.writeHomePreference(home, command.mode);
+			const selected = resolveGsliteLayout({ mode: command.mode }, deps.env, deps.homeDir);
+			deps.stdout.write(`${selected.mode} ${selected.agentDir}\n`);
+			return 0;
+		} catch (error) {
+			deps.stderr.write(`gslite: ${message(error)}\n`);
+			return 1;
+		}
+	}
 	let layout: GsliteLayout;
 	try {
-		layout = resolveGsliteLayout(command.home ?? { mode: "isolated" }, deps.env, deps.homeDir);
+		const persisted = command.home ? undefined : await deps.readHomePreference(resolveGsliteHome(deps.env, deps.homeDir));
+		layout = resolveGsliteLayout(resolveHomeChoice(command.home, persisted), deps.env, deps.homeDir);
+		if (command.kind === "home-show") {
+			deps.stdout.write(`${layout.mode} ${layout.agentDir}\n`);
+			return 0;
+		}
 		await deps.prepareLayout(layout);
 	} catch (error) {
 		deps.stderr.write(`gslite: ${message(error)}\n`);

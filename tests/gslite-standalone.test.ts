@@ -11,13 +11,18 @@ import {
 	attachChildSignalForwarding,
 	buildGsliteEnv,
 	GSLITE_HOME_ENV,
+	GSLITE_CONFIG_FILE,
+	gsliteConfigPath,
+	gsliteConfigText,
 	gsliteInvocation,
 	gsliteLayout,
 	gsliteOwnedDirs,
 	helpText,
 	parseGsliteArgs,
+	parseGsliteConfig,
 	resolveGsliteHome,
 	resolveGsliteLayout,
+	resolveHomeChoice,
 	resolveUserPiHome,
 	resolvePiRustOverride,
 	runGslite,
@@ -25,6 +30,7 @@ import {
 	versionText,
 	type GsliteDeps,
 	type GsliteLayout,
+	type GslitePersistedHome,
 } from "../lib/gslite-launcher.ts";
 import {
 	ensureActivePiRust,
@@ -166,6 +172,53 @@ test("conflicting home flags and missing, empty or relative --home values are us
 	assert.deepEqual(parseGsliteArgs(["--home=./here", "-p", "hi"]), { kind: "usage-error", message: "--home must be an absolute path (got \"./here\")" });
 });
 
+// ---- persisted home preference (T2, S2) ----
+
+test("config.json lives at the GSLite state root and stores only the home mode", () => {
+	const root = join(userHome, ".gslite");
+	assert.equal(GSLITE_CONFIG_FILE, "config.json");
+	assert.equal(gsliteConfigPath(root), join(root, "config.json"));
+	assert.equal(gsliteConfigPath("D:\\gslite", path.win32), "D:\\gslite\\config.json");
+	assert.equal(gsliteConfigText("link"), "{\"home\":\"link\"}\n");
+	assert.equal(gsliteConfigText("isolated"), "{\"home\":\"isolated\"}\n");
+});
+
+test("a missing, malformed or unknown config is no persisted preference", () => {
+	assert.equal(parseGsliteConfig(gsliteConfigText("link")), "link");
+	assert.equal(parseGsliteConfig(gsliteConfigText("isolated")), "isolated");
+	assert.equal(parseGsliteConfig("{ \"home\": \"link\", \"other\": 1 }"), "link");
+	for (const text of [undefined, "", "not json", "{\"home\":", "null", "[]", "\"link\"", "{}", "{\"home\":\"path\"}", "{\"home\":\"LINK\"}", "{\"home\":1}", "{\"home\":\"/users/jane/.pi/agent\"}"]) {
+		assert.equal(parseGsliteConfig(text), undefined, String(text));
+	}
+});
+
+test("home choice precedence is explicit flag, then persisted mode, then isolated", () => {
+	const chosen = resolve("/work/agent-home");
+	assert.deepEqual(resolveHomeChoice(undefined, undefined), { mode: "isolated" });
+	assert.deepEqual(resolveHomeChoice(undefined, "link"), { mode: "link" });
+	assert.deepEqual(resolveHomeChoice(undefined, "isolated"), { mode: "isolated" });
+	assert.deepEqual(resolveHomeChoice({ mode: "isolated" }, "link"), { mode: "isolated" });
+	assert.deepEqual(resolveHomeChoice({ mode: "link" }, "isolated"), { mode: "link" });
+	assert.deepEqual(resolveHomeChoice({ mode: "path", dir: chosen }, "link"), { mode: "path", dir: chosen });
+});
+
+test("the home subcommand parses after leading home flags", () => {
+	const abs = resolve("/work/agent-home");
+	assert.deepEqual(parseGsliteArgs(["home"]), { kind: "home-show" });
+	assert.deepEqual(parseGsliteArgs(["--link", "home"]), { kind: "home-show", home: { mode: "link" } });
+	assert.deepEqual(parseGsliteArgs(["--home", abs, "home"]), { kind: "home-show", home: { mode: "path", dir: abs } });
+	assert.deepEqual(parseGsliteArgs(["home", "link"]), { kind: "home-set", mode: "link" });
+	assert.deepEqual(parseGsliteArgs(["home", "isolated"]), { kind: "home-set", mode: "isolated" });
+	assert.deepEqual(parseGsliteArgs(["home", "--help"]), { kind: "help" });
+	const usage = { kind: "usage-error", message: "Usage: gslite home [link|isolated]" };
+	for (const argv of [["home", "path"], ["home", "Link"], ["home", "link", "extra"], ["home", "--link"], ["home", ""]]) assert.deepEqual(parseGsliteArgs(argv), usage, argv.join(" "));
+	const flagged = { kind: "usage-error", message: "gslite home link|isolated does not take --link, --isolated or --home" };
+	assert.deepEqual(parseGsliteArgs(["--link", "home", "isolated"]), flagged);
+	assert.deepEqual(parseGsliteArgs(["--isolated", "home", "isolated"]), flagged);
+	// `home` is a launcher word only in the leading position.
+	assert.deepEqual(parseGsliteArgs(["-p", "home"]), { kind: "run", args: ["-p", "home"] });
+});
+
 // ---- environment isolation ----
 
 const layout: GsliteLayout = gsliteLayout(join(userHome, ".gslite"));
@@ -277,7 +330,7 @@ test("only leading launcher flags, setup, upgrade and deferred package update ar
 
 test("help and version texts name GSLite, the home and pi-rust", () => {
 	const help = helpText("0.1.0", PI_RUST_VERSION);
-	for (const needle of ["gslite", "setup", "upgrade", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc"]) {
+	for (const needle of ["gslite", "setup", "upgrade", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "<home>/config.json"]) {
 		assert.ok(help.includes(needle), `help mentions ${needle}`);
 	}
 	assert.equal(versionText("0.1.0", PI_RUST_VERSION), "gslite 0.1.0 (pi-rust 0.12.56)\n");
@@ -295,8 +348,8 @@ function fakeChild(): FakeChild {
 	return child;
 }
 
-function deps(overrides: Partial<GsliteDeps> = {}) {
-	const out: string[] = [], err: string[] = [], calls: string[] = [];
+function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHome) {
+	const out: string[] = [], err: string[] = [], calls: string[] = [], reads: string[] = [];
 	const spawned: { command: string; args: string[]; env: Record<string, string | undefined> }[] = [];
 	let child = fakeChild();
 	const value: GsliteDeps = {
@@ -305,6 +358,8 @@ function deps(overrides: Partial<GsliteDeps> = {}) {
 		packageRoot,
 		env: { GENTLE_PI_CONFIG_HOME: "/inherited" },
 		homeDir: userHome,
+		readHomePreference: async (root) => { reads.push(root); return persisted; },
+		writeHomePreference: async (root, mode) => { calls.push(`write:${root}:${mode}`); },
 		prepareLayout: async (l) => { calls.push(`prepare:${l.home}`); },
 		ensurePiRust: async (l) => { calls.push(`ensure:${l.runtimeDir}`); return piRustBin; },
 		upgradePiRust: async (l, version) => { calls.push(`upgrade:${l.runtimeDir}:${version ?? "latest"}`); return { version: (version ?? "0.12.57").replace(/^v/, ""), previousVersion: PI_RUST_VERSION, binaryPath: piRustBin, changed: true }; },
@@ -318,10 +373,11 @@ function deps(overrides: Partial<GsliteDeps> = {}) {
 		stderr: { write: (text) => { err.push(text); } },
 		...overrides,
 	};
-	return { value, out, err, calls, spawned };
+	return { value, out, err, calls, reads, spawned };
 }
 
 const forbidden = {
+	writeHomePreference: async () => { assert.fail("must not persist the home mode"); },
 	prepareLayout: async () => { assert.fail("must not prepare the home"); },
 	ensurePiRust: async (): Promise<string> => { assert.fail("must not provision pi-rust"); },
 	upgradePiRust: async (): Promise<never> => { assert.fail("must not upgrade pi-rust"); },
@@ -458,6 +514,131 @@ test("run reports a synchronous spawn throw and a provisioning failure", async (
 	assert.equal(failed.err.join(""), "gslite: pi-rust download failed\n");
 });
 
+// ---- home subcommand and persisted precedence (T2, S2) ----
+
+const isolatedAgentDir = join(userHome, ".gslite", "agent");
+const noLaunch = { prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, spawn: forbidden.spawn };
+
+test("home reports the effective mode and agent dir without persisting, preparing or provisioning", async () => {
+	const chosen = resolve("/work/agent-home");
+	const cases: [string[], GslitePersistedHome | undefined, string][] = [
+		[["home"], undefined, `isolated ${isolatedAgentDir}\n`],
+		[["home"], "isolated", `isolated ${isolatedAgentDir}\n`],
+		[["home"], "link", `link ${linkedPiHome}\n`],
+		[["--isolated", "home"], "link", `isolated ${isolatedAgentDir}\n`],
+		[["--link", "home"], "isolated", `link ${linkedPiHome}\n`],
+		[["--home", chosen, "home"], "link", `path ${chosen}\n`],
+	];
+	for (const [argv, persisted, expected] of cases) {
+		const d = deps(forbidden, persisted);
+		assert.equal(await runGslite(argv, d.value), 0, argv.join(" "));
+		assert.equal(d.out.join(""), expected, argv.join(" "));
+		assert.deepEqual(d.err, []);
+		assert.deepEqual(d.calls, []);
+	}
+});
+
+test("home link and home isolated persist the mode at the state root and print the agent dir without provisioning", async () => {
+	const root = join(userHome, ".gslite");
+	const link = deps(noLaunch);
+	assert.equal(await runGslite(["home", "link"], link.value), 0);
+	assert.deepEqual(link.calls, [`write:${root}:link`]);
+	assert.equal(link.out.join(""), `link ${linkedPiHome}\n`);
+	assert.deepEqual(link.err, []);
+	const isolated = deps(noLaunch, "link");
+	assert.equal(await runGslite(["home", "isolated"], isolated.value), 0);
+	assert.deepEqual(isolated.calls, [`write:${root}:isolated`]);
+	assert.equal(isolated.out.join(""), `isolated ${isolatedAgentDir}\n`);
+	assert.deepEqual(isolated.err, []);
+});
+
+test("a custom GSLITE_HOME is where the home mode is read and written", async () => {
+	const custom = resolve("/data/gslite-home");
+	const set = deps({ ...noLaunch, env: { GSLITE_HOME: custom, PI_CODING_AGENT_DIR: "/user/pi-agent" } });
+	assert.equal(await runGslite(["home", "link"], set.value), 0);
+	assert.deepEqual(set.calls, [`write:${custom}:link`]);
+	assert.equal(set.out.join(""), "link /user/pi-agent\n");
+	const show = deps({ ...forbidden, env: { GSLITE_HOME: custom } }, "isolated");
+	assert.equal(await runGslite(["home"], show.value), 0);
+	assert.deepEqual(show.reads, [custom]);
+	assert.equal(show.out.join(""), `isolated ${join(custom, "agent")}\n`);
+	const run = deps({ env: { GSLITE_HOME: custom } }, "isolated");
+	assert.equal(await runGslite([], run.value), 7);
+	assert.deepEqual(run.reads, [custom]);
+});
+
+test("invalid home arguments are usage errors without persisting or provisioning", async () => {
+	const cases: [string[], string][] = [
+		[["home", "path"], "gslite: Usage: gslite home [link|isolated]\n"],
+		[["home", "link", "extra"], "gslite: Usage: gslite home [link|isolated]\n"],
+		[["home", "--link"], "gslite: Usage: gslite home [link|isolated]\n"],
+		[["--link", "home", "isolated"], "gslite: gslite home link|isolated does not take --link, --isolated or --home\n"],
+	];
+	for (const [argv, expected] of cases) {
+		const d = deps(forbidden, "link");
+		assert.equal(await runGslite(argv, d.value), 1, argv.join(" "));
+		assert.equal(d.err.join(""), expected);
+		assert.deepEqual(d.out, []);
+		assert.deepEqual(d.calls, []);
+	}
+});
+
+test("home link fails without persisting on a relative GSLITE_HOME and reports a write failure", async () => {
+	const relative = deps({ ...forbidden, env: { GSLITE_HOME: "rel" } });
+	assert.equal(await runGslite(["home", "link"], relative.value), 1);
+	assert.match(relative.err.join(""), /^gslite: GSLITE_HOME must be an absolute path/);
+	assert.deepEqual(relative.out, []);
+	const failed = deps({ ...noLaunch, writeHomePreference: async () => { throw new Error("EACCES: config.json"); } });
+	assert.equal(await runGslite(["home", "isolated"], failed.value), 1);
+	assert.equal(failed.err.join(""), "gslite: EACCES: config.json\n");
+	assert.deepEqual(failed.out, []);
+});
+
+test("a persisted link applies to sessions, setup, upgrade and extension subcommands", async () => {
+	const root = join(userHome, ".gslite");
+	const prepared: GsliteLayout[] = [];
+	const run = deps({ writeHomePreference: forbidden.writeHomePreference, prepareLayout: async (l) => { prepared.push(l); } }, "link");
+	assert.equal(await runGslite(["--session", "abc123"], run.value), 7);
+	assert.deepEqual(prepared.map((l) => [l.mode, l.agentDir, l.ownsAgentDir]), [["link", linkedPiHome, false]]);
+	assert.deepEqual(run.spawned[0].args, ["--extension", packageRoot, "--session", "abc123"]);
+	assert.equal(run.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome);
+	assert.equal(run.spawned[0].env.GENTLE_SHELL_CONFIG_HOME, join(root, "gentle-ai"));
+	const ext = deps({ writeHomePreference: forbidden.writeHomePreference }, "link");
+	assert.equal(await runGslite(["extensions", "list"], ext.value), 7);
+	assert.deepEqual(ext.spawned[0].args, ["extensions", "list"]);
+	assert.equal(ext.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome);
+	for (const argv of [["setup"], ["upgrade"]]) {
+		const layouts: GsliteLayout[] = [];
+		const d = deps({ writeHomePreference: forbidden.writeHomePreference, spawn: forbidden.spawn, prepareLayout: async (l) => { layouts.push(l); } }, "link");
+		assert.equal(await runGslite(argv, d.value), 0, argv.join(" "));
+		assert.deepEqual(layouts.map((l) => [l.mode, l.agentDir, l.runtimeDir]), [["link", linkedPiHome, join(root, "runtime", "pi-rust")]]);
+	}
+});
+
+test("a persisted isolated mode or no preference launches the isolated home", async () => {
+	for (const persisted of ["isolated", undefined] as const) {
+		const d = deps({ writeHomePreference: forbidden.writeHomePreference }, persisted);
+		assert.equal(await runGslite([], d.value), 7);
+		assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, isolatedAgentDir);
+		assert.deepEqual(d.reads, [join(userHome, ".gslite")]);
+	}
+});
+
+test("explicit home flags override the persisted mode for one invocation and never rewrite it", async () => {
+	const chosen = resolve("/work/agent-home");
+	const cases: [string[], GslitePersistedHome, string][] = [
+		[["--isolated", "-p", "hi"], "link", isolatedAgentDir],
+		[["--home", chosen, "-p", "hi"], "link", chosen],
+		[["--link", "-p", "hi"], "isolated", linkedPiHome],
+	];
+	for (const [argv, persisted, agentDir] of cases) {
+		const d = deps({ writeHomePreference: forbidden.writeHomePreference }, persisted);
+		assert.equal(await runGslite(argv, d.value), 7, argv.join(" "));
+		assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, "-p", "hi"]);
+		assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, agentDir);
+	}
+});
+
 test("a relative GSLITE_HOME fails before provisioning", async () => {
 	const d = deps({ ...forbidden, env: { GSLITE_HOME: "rel" } });
 	assert.equal(await runGslite([], d.value), 1);
@@ -581,6 +762,65 @@ test("bin/gslite.mjs --link setup creates GSLite state but never the linked Pi h
 	const conflict = spawnSync(process.execPath, [bin, "--link", "--isolated"], { env, encoding: "utf8" });
 	assert.equal(conflict.status, 1);
 	assert.equal(conflict.stderr, "gslite: use only one of --link, --isolated or --home <dir>\n");
+});
+
+test("bin/gslite.mjs home link/isolated persist config.json under GSLITE_HOME without creating the linked Pi home", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const home = join(dir, "gslite-home");
+	const piHome = join(dir, "user-pi", "agent");
+	const config = join(home, "config.json");
+	const fakePi = join(dir, "fake-pi");
+	await writeFile(fakePi, "binary");
+	const env: Record<string, string | undefined> = { ...process.env, GSLITE_HOME: home, GENTLE_SHELL_USER_PI_HOME: piHome, PI_CODING_AGENT_DIR: piHome, GSLITE_PI_RUST_BIN: fakePi };
+	const run = (...argv: string[]) => spawnSync(process.execPath, [bin, ...argv], { env, encoding: "utf8" });
+
+	const initial = run("home");
+	assert.equal(initial.status, 0, initial.stderr);
+	assert.equal(initial.stdout, `isolated ${join(home, "agent")}\n`);
+	await assert.rejects(stat(home), "home must not create the GSLite state root");
+
+	const link = run("home", "link");
+	assert.equal(link.status, 0, link.stderr);
+	assert.equal(link.stdout, `link ${piHome}\n`);
+	assert.equal(link.stderr, "");
+	assert.equal(await readFile(config, "utf8"), "{\"home\":\"link\"}\n");
+	assert.deepEqual(await readdir(home), ["config.json"], "only config.json, no temp file, layout or runtime");
+	if (process.platform !== "win32") {
+		assert.equal((await stat(config)).mode & 0o777, 0o600);
+		assert.equal((await stat(home)).mode & 0o777, 0o700);
+	}
+	await assert.rejects(stat(piHome), "the linked Pi home must not be created");
+
+	const shown = run("home");
+	assert.equal(shown.status, 0, shown.stderr);
+	assert.equal(shown.stdout, `link ${piHome}\n`);
+	const override = run("--isolated", "home");
+	assert.equal(override.stdout, `isolated ${join(home, "agent")}\n`);
+	assert.equal(await readFile(config, "utf8"), "{\"home\":\"link\"}\n", "an explicit flag never rewrites config");
+
+	const setup = run("setup");
+	assert.equal(setup.status, 0, setup.stderr);
+	assert.ok((await stat(join(home, "gentle-ai"))).isDirectory());
+	await assert.rejects(stat(join(home, "agent")), "a persisted link must not create the isolated agent dir");
+	await assert.rejects(stat(piHome), "a persisted link must not create the linked Pi home");
+
+	const invalid = run("home", "bogus");
+	assert.equal(invalid.status, 1);
+	assert.equal(invalid.stderr, "gslite: Usage: gslite home [link|isolated]\n");
+	assert.equal(await readFile(config, "utf8"), "{\"home\":\"link\"}\n");
+
+	const isolated = run("home", "isolated");
+	assert.equal(isolated.status, 0, isolated.stderr);
+	assert.equal(isolated.stdout, `isolated ${join(home, "agent")}\n`);
+	assert.equal(await readFile(config, "utf8"), "{\"home\":\"isolated\"}\n");
+	assert.equal(run("home").stdout, `isolated ${join(home, "agent")}\n`);
+
+	await writeFile(config, "{ not json");
+	assert.equal(run("home").stdout, `isolated ${join(home, "agent")}\n`, "a malformed config falls back to isolated");
+	await writeFile(config, "{\"home\":\"path\"}\n");
+	assert.equal(run("home").stdout, `isolated ${join(home, "agent")}\n`, "an unknown mode falls back to isolated");
+	assert.deepEqual((await readdir(home)).sort(), ["config.json", "gentle-ai"]);
 });
 
 test("bin/gslite.mjs version reports the managed runtime launch would use", async (t) => {
