@@ -2,14 +2,14 @@
 
 A minimal, independently maintained derivative of [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell), released under the MIT license. It starts from the gentle-shell codebase and keeps only what a small, focused Pi harness needs: sessions, jobs, profiles, usage, permissions and the ODD workflow with subagents and native review.
 
-> **Status: 0.1.0.** GSLite is published as `@zhalker/gslite`. It keeps the parts of gentle-shell a small, focused Pi harness needs and drops the rest; the current surface is what this README documents.
+> **Status: 0.1.0 — first GitHub release.** GSLite is distributed as `@zhalker/gslite` from [GitHub releases](https://github.com/zhalker/gslite/releases/tag/v0.1.0). It keeps the parts of gentle-shell a small, focused Pi harness needs and drops the rest; the current surface is what this README documents.
 
 ## What it is
 
-GSLite is a [Pi](https://redirect.github.com/badlogic/pi-mono) package. It turns a Pi session into an ODD (Organic Driven Development) harness:
+GSLite is a [Pi](https://redirect.github.com/badlogic/pi-mono) package and a standalone `gslite` command on a pinned pi-rust host. It turns a session into an ODD (Organic Driven Development) harness:
 
 - a persona and workflow prompt for the orchestrator;
-- bounded subagents (explorer, writer, verifier) run as isolated `pi` children;
+- bounded subagents (explorer, writer, verifier) run as isolated `pi`/pi-rust children over RPC;
 - task tracking with a feature document and a visible todo list;
 - native review for high-risk candidates;
 - the retained Desktop RPC bridge that a desktop client uses over Pi's RPC mode.
@@ -44,14 +44,14 @@ If you want the fuller harness, with everything gentle-shell ships, use [gentle-
 
 ### Standalone global command (pi-rust)
 
-Until the package is published on npm, install the `gslite` command globally from Git:
+The first release is [`v0.1.0`](https://github.com/zhalker/gslite/releases/tag/v0.1.0). Install the `gslite` command globally from that tag:
 
 ```sh
-pnpm add -g "github:zhalker/gslite#<tag-or-commit>"
+pnpm add -g "github:zhalker/gslite#v0.1.0"
 gslite
 ```
 
-GSLite then keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use. `gslite update [version]` installs a published pi-rust release, `gslite upgrade` reinstalls the latest GSLite release (npm first, GitHub as fallback) and `gslite upgrade --channel main` follows GSLite and Gentle AI `main` (it builds Gentle AI and needs Go 1.25.10 or newer). `gslite extensions ...` / `gslite update --extensions` manage extensions installed in the selected home. `gslite --link` (or `gslite --link --session <id>`) reuses an existing Pi home, `gslite home link|isolated` persists the choice, and `gslite home import-pi` copies Pi credentials/settings into the isolated home. See [`docs/standalone.md`](docs/standalone.md) for the `.gslite` layout, home modes, update, upgrade and extension commands, RPC mode and isolation rules.
+The package is not on npm yet; use a release tag or commit instead of a moving branch so an installation stays reproducible. GSLite then keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use. `gslite update [version]` installs a published pi-rust release, `gslite upgrade` reinstalls the latest GSLite release (npm first, GitHub release tag as fallback, then `main`) and `gslite upgrade --channel main` follows GSLite and Gentle AI `main` (it builds Gentle AI and needs Go 1.25.10 or newer). `gslite extensions ...` / `gslite update --extensions` manage extensions installed in the selected home. `gslite --link` (or `gslite --link --session <id>`) reuses an existing Pi home, `gslite home link|isolated` persists the choice, and `gslite home import-pi` copies Pi credentials/settings into the isolated home. See [`docs/standalone.md`](docs/standalone.md) for the `.gslite` layout, home modes, update, upgrade and extension commands, RPC mode and isolation rules.
 
 ### As a Pi package
 
