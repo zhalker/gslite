@@ -76,7 +76,7 @@ gslite home import-pi --dry-run
 gslite home import-pi
 ```
 
-`home import-pi` reads the resolved Pi home and targets the isolated `<GSLITE_HOME>/agent` home. It copies only the Pi credential store (created with private permissions), the MCP configuration file (preserving its mode), and the missing `defaultProvider`, `defaultModel`, and `defaultThinkingLevel` keys from Pi settings. Existing target files and keys are never overwritten. It never copies sessions, packages, extensions, caches, or project context files, never follows symlinks, and never writes to the source Pi home. The command refuses when the source and target resolve to the same directory, supports `--dry-run` without writing anything, and reports each item and a summary.
+`home import-pi` reads the resolved Pi home and targets the isolated `<GSLITE_HOME>/agent` home. It copies only the Pi credential store (created with private permissions), the MCP configuration file (preserving its mode), and the missing `defaultProvider`, `defaultModel`, and `defaultThinkingLevel` keys from Pi settings. Existing target files and keys are never overwritten. It never copies sessions, packages, extensions, caches, or project context files, never follows symlinks, and never writes to the source Pi home. The command refuses when the source and target resolve to the same or overlapping directories, supports `--dry-run` without writing anything, and reports each item and a summary.
 
 ## Upgrade pi-rust
 

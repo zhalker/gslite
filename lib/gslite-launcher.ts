@@ -371,7 +371,8 @@ export function helpText(version: string, piRustVersion: string): string {
 		"  gslite --home <dir> [pi arguments...]  use an absolute agent home directory",
 		"  gslite home                show the effective home mode and agent directory",
 		"  gslite home link|isolated  save the default home mode; a leading --link, --isolated or --home overrides it once",
-		"  gslite home import-pi [--dry-run] copy Pi credentials, MCP config and missing default model keys into the isolated home",
+		"  gslite home import-pi [--dry-run]",
+		"      copy Pi credentials, MCP config and missing default model keys into the isolated home",
 		"  gslite --mode rpc          run pi-rust in RPC mode",
 		"  gslite setup               provision the pinned pi-rust binary and exit",
 		"  gslite upgrade [version]   install the latest (or chosen) pi-rust release",
@@ -506,6 +507,13 @@ function waitForChild(child: ChildLike, command: string, stderr: Writer): Promis
 	});
 }
 
+function pathsOverlap(source: string, target: string, sep: string = nodePath.sep): boolean {
+	if (source === target) return true;
+	const sourcePrefix = source.endsWith(sep) ? source : `${source}${sep}`;
+	const targetPrefix = target.endsWith(sep) ? target : `${target}${sep}`;
+	return target.startsWith(sourcePrefix) || source.startsWith(targetPrefix);
+}
+
 // Source: the user's Pi agent home; target: the isolated <home>/agent. The
 // persisted home mode does not matter and nothing else is prepared.
 function runImportPi(dryRun: boolean, deps: GsliteDeps): number {
@@ -514,8 +522,14 @@ function runImportPi(dryRun: boolean, deps: GsliteDeps): number {
 	try {
 		source = resolveUserPiHome(deps.env, deps.homeDir);
 		target = gsliteLayout(resolveGsliteHome(deps.env, deps.homeDir)).agentDir;
-		if (deps.importFs.canonicalPath(source) === deps.importFs.canonicalPath(target)) {
+		const canonicalSource = deps.importFs.canonicalPath(source);
+		const canonicalTarget = deps.importFs.canonicalPath(target);
+		if (canonicalSource === canonicalTarget) {
 			deps.stderr.write(`gslite: home import-pi source and target are the same directory (${target}); nothing was imported\n`);
+			return 1;
+		}
+		if (pathsOverlap(canonicalSource, canonicalTarget)) {
+			deps.stderr.write(`gslite: home import-pi source and target overlap (${source} and ${target}); nothing was imported\n`);
 			return 1;
 		}
 	} catch (error) {
@@ -568,8 +582,9 @@ export async function runGslite(argv: readonly string[], deps: GsliteDeps): Prom
 		if (!command.home) {
 			try {
 				persisted = await deps.readHomePreference(stateRoot);
-			} catch {
+			} catch (error) {
 				// A missing or unreadable config is no preference; never block a launch.
+				deps.stderr.write(`gslite: could not read saved home preference (${message(error)}); using isolated home\n`);
 				persisted = undefined;
 			}
 		}

@@ -104,7 +104,9 @@ function writeImportFileAtomic(target, text) {
 	let mode = 0o600;
 	try {
 		mode = statSync(target).mode & 0o777;
-	} catch {}
+	} catch (error) {
+		if (error?.code !== "ENOENT") throw error;
+	}
 	writeFileAtomic(target, text, mode);
 }
 

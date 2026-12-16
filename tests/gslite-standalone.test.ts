@@ -457,6 +457,7 @@ test("a persisted preference read failure falls back to isolated without blockin
 	assert.equal(await runGslite([], d.value), 7);
 	assert.equal(d.spawned.length, 1);
 	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, join(userHome, ".gslite", "agent"));
+	assert.deepEqual(d.err, ["gslite: could not read saved home preference (unreadable config); using isolated home\n"]);
 });
 
 test("default run prepares the isolated layout", async () => {
@@ -858,6 +859,15 @@ test("home import-pi refuses when the source and target are the same directory",
 	const relative = deps({ ...forbidden, importFs: memoryFs().fs, env: { GSLITE_HOME: "rel" } });
 	assert.equal(await runGslite(["home", "import-pi"], relative.value), 1);
 	assert.match(relative.err.join(""), /^gslite: GSLITE_HOME must be an absolute path/);
+	// Overlapping directories are refused in both directions, even with canonical aliases.
+	for (const env of [{ GENTLE_SHELL_USER_PI_HOME: join(userHome, ".gslite") }, { PI_CODING_AGENT_DIR: join(isolatedAgentDir, "nested") }]) {
+		const mem = memoryFs(files);
+		const overlap = deps({ ...forbidden, importFs: mem.fs, env });
+		assert.equal(await runGslite(["home", "import-pi"], overlap.value), 1);
+		assert.match(overlap.err.join(""), /^gslite: home import-pi source and target overlap \(.+ and .+\); nothing was imported\n$/);
+		assert.deepEqual(overlap.out, []);
+		assert.deepEqual(mem.ops, []);
+	}
 });
 
 test("home import-pi reads the user Pi home recorded by a nested launch and imports into a custom GSLITE_HOME", async () => {
