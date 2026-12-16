@@ -213,6 +213,63 @@ export function piImportReport(source: string, target: string, items: readonly P
 	return header + items.map((item) => piImportItemLine(item, dryRun)).join("") + summary;
 }
 
+// ---- a linked Pi home that declares gentle-pi (issue #24) ----
+
+// The agent home's Pi settings. The launcher only reads it, never writes it.
+export function agentSettingsPath(agentDir: string, path: Pick<PathFlavor, "join"> = nodePath): string {
+	return path.join(agentDir, PI_IMPORT_SETTINGS_FILE);
+}
+
+export const GENTLE_PI_PACKAGE = "gentle-pi";
+
+// pi-rust 0.12.56 installs a user npm package (and loads it from) here.
+export function agentNpmPackageManifestPath(agentDir: string, name: string, path: Pick<PathFlavor, "join"> = nodePath): string {
+	return path.join(agentDir, "npm", "node_modules", name, "package.json");
+}
+
+function isInstalledManifest(text: string | undefined, name: string): boolean {
+	return text !== undefined && parseSettingsObject(text)?.name === name;
+}
+
+// pi-rust skips settings packages under --no-extensions / -ne but still loads
+// an explicit --extension; arguments after `--` are messages.
+export function disablesExtensionDiscovery(args: readonly string[]): boolean {
+	for (const arg of args) {
+		if (arg === "--") return false;
+		if (arg === "--no-extensions" || arg === "-ne") return true;
+	}
+	return false;
+}
+
+// `npm:gentle-pi` with an optional version or range, exactly as Pi writes it.
+const GENTLE_PI_NPM_SOURCE = /^npm:gentle-pi(?:@\S+)?$/;
+
+// `declared`: the settings load the whole npm gentle-pi package, from a plain
+// source string or an object holding only `source`. `uncertain`: a gentle-pi
+// entry carries options (resource filters or keys the launcher does not
+// know) that may leave part of it unloaded, so nothing is assumed. `none`: no
+// npm gentle-pi entry, or settings that are missing or not a JSON object.
+export type GentlePiDeclaration = "declared" | "uncertain" | "none";
+
+export function gentlePiDeclaration(settingsText: string | undefined): GentlePiDeclaration {
+	if (settingsText === undefined) return "none";
+	const packages = parseSettingsObject(settingsText)?.packages;
+	if (!Array.isArray(packages)) return "none";
+	let declared = false;
+	for (const entry of packages) {
+		if (typeof entry === "string") {
+			if (GENTLE_PI_NPM_SOURCE.test(entry)) declared = true;
+			continue;
+		}
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+		const source = (entry as { source?: unknown }).source;
+		if (typeof source !== "string" || !GENTLE_PI_NPM_SOURCE.test(source)) continue;
+		if (Object.keys(entry).length !== 1) return "uncertain";
+		declared = true;
+	}
+	return declared ? "declared" : "none";
+}
+
 // Directories the launcher may create before a launch.
 export function gsliteOwnedDirs(layout: GsliteLayout): string[] {
 	return layout.ownsAgentDir ? [layout.home, layout.agentDir, layout.configDir] : [layout.home, layout.configDir];
@@ -223,6 +280,9 @@ export interface GsliteEnvOptions {
 	piRustBin: string;
 	userHomeDir: string;
 	path?: PathFlavor;
+	// False when the agent home loads its own gentle-pi: no package is injected,
+	// so no injection signal is recorded and an inherited one is dropped.
+	injectPackage?: boolean;
 }
 
 // Child runners split GENTLE_PI_AGENTS_PI on whitespace unless it is quoted.
@@ -243,7 +303,8 @@ export function buildGsliteEnv(baseEnv: Env, layout: GsliteLayout, options: Gsli
 	env.GENTLE_SHELL_CONFIG_HOME = layout.configDir;
 	env.GENTLE_SHELL_USER_PI_HOME = userPiHome;
 	env.GENTLE_PI_AGENTS_PI = quotePiCommand(options.piRustBin);
-	env[CHILD_PACKAGE_INJECTION_ENV] = encodeChildPackageInjection({ noExtensions: false, extensionPaths: [options.packageRoot] });
+	if (options.injectPackage === false) delete env[CHILD_PACKAGE_INJECTION_ENV];
+	else env[CHILD_PACKAGE_INJECTION_ENV] = encodeChildPackageInjection({ noExtensions: false, extensionPaths: [options.packageRoot] });
 	// GSLite's extensions import Node modules, so pi-rust must host them on Node.
 	if (!env.PI_EXTENSION_RUNTIME) env.PI_EXTENSION_RUNTIME = "node";
 	env.PI_PROGRAM_STATUS_APP = "gslite";
@@ -264,8 +325,8 @@ export function isPiRustSubcommand(args: readonly string[]): boolean {
 	return args.length > 0 && PI_RUST_SUBCOMMAND_SET.has(args[0]!);
 }
 
-export function gsliteInvocation(packageRoot: string, piRustBin: string, args: readonly string[]): { command: string; args: string[] } {
-	if (isPiRustSubcommand(args)) return { command: piRustBin, args: [...args] };
+export function gsliteInvocation(packageRoot: string, piRustBin: string, args: readonly string[], injectPackage = true): { command: string; args: string[] } {
+	if (!injectPackage || isPiRustSubcommand(args)) return { command: piRustBin, args: [...args] };
 	return { command: piRustBin, args: ["--extension", packageRoot, ...args] };
 }
 
@@ -512,6 +573,13 @@ export interface GsliteDeps {
 	writeHomePreference(home: string, mode: GslitePersistedHome): void | Promise<void>;
 	// Filesystem used only by `home import-pi`.
 	importFs: GsliteImportFs;
+	// The text of agentSettingsPath(agentDir), read only for a linked session;
+	// undefined when it is missing or not a regular file.
+	readAgentSettings(agentDir: string): string | undefined | Promise<string | undefined>;
+	// The text of agentNpmPackageManifestPath(agentDir, name), read only to
+	// confirm a declared package is installed; undefined when missing or not a
+	// regular file.
+	readAgentPackageManifest(agentDir: string, name: string): string | undefined | Promise<string | undefined>;
 	prepareLayout(layout: GsliteLayout): void | Promise<void>;
 	ensurePiRust(layout: GsliteLayout): Promise<string>;
 	upgradePiRust(layout: GsliteLayout, version?: string): Promise<{ version: string; previousVersion?: string; binaryPath: string; changed: boolean }>;
@@ -581,6 +649,40 @@ function runImportPi(dryRun: boolean, deps: GsliteDeps): number {
 	if (failed === 0) return 0;
 	deps.stderr.write(`gslite: home import-pi failed for ${failed} item(s); items already copied were kept\n`);
 	return 1;
+}
+
+// A linked Pi home whose settings declare npm gentle-pi loads that package
+// itself; injecting GSLite too would register every shared skill, prompt and
+// theme twice (issue #24), so the launch defers to the home's package. Any
+// doubt keeps the injection, so a session is never left without the package:
+// an explicit --no-extensions, options on the entry, or a declared package
+// that is not installed where pi-rust loads it from.
+async function injectsPackage(layout: GsliteLayout, args: readonly string[], deps: GsliteDeps): Promise<boolean> {
+	if (layout.mode !== "link" || isPiRustSubcommand(args) || disablesExtensionDiscovery(args)) return true;
+	const settingsPath = agentSettingsPath(layout.agentDir);
+	let text: string | undefined;
+	try {
+		text = await deps.readAgentSettings(layout.agentDir);
+	} catch (error) {
+		deps.stderr.write(`gslite: could not read ${settingsPath} (${message(error)}); injecting the GSLite package\n`);
+		return true;
+	}
+	const declaration = gentlePiDeclaration(text);
+	if (declaration === "uncertain") {
+		deps.stderr.write(`gslite: ${settingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`);
+	}
+	if (declaration !== "declared") return true;
+	const manifestPath = agentNpmPackageManifestPath(layout.agentDir, GENTLE_PI_PACKAGE);
+	let manifest: string | undefined;
+	try {
+		manifest = await deps.readAgentPackageManifest(layout.agentDir, GENTLE_PI_PACKAGE);
+	} catch (error) {
+		deps.stderr.write(`gslite: could not read ${manifestPath} (${message(error)}); injecting the GSLite package\n`);
+		return true;
+	}
+	if (isInstalledManifest(manifest, GENTLE_PI_PACKAGE)) return false;
+	deps.stderr.write(`gslite: ${settingsPath} declares npm:gentle-pi, but ${manifestPath} is not an installed gentle-pi package; injecting the GSLite package\n`);
+	return true;
 }
 
 export async function runGslite(argv: readonly string[], deps: GsliteDeps): Promise<number> {
@@ -668,8 +770,9 @@ export async function runGslite(argv: readonly string[], deps: GsliteDeps): Prom
 		deps.stdout.write(`gslite: pi-rust ${deps.piRustVersion} ready at ${piRustBin}\n`);
 		return 0;
 	}
-	const env = buildGsliteEnv(deps.env, layout, { packageRoot: deps.packageRoot, piRustBin, userHomeDir: deps.homeDir });
-	const invocation = gsliteInvocation(deps.packageRoot, piRustBin, command.args);
+	const injectPackage = await injectsPackage(layout, command.args, deps);
+	const env = buildGsliteEnv(deps.env, layout, { packageRoot: deps.packageRoot, piRustBin, userHomeDir: deps.homeDir, injectPackage });
+	const invocation = gsliteInvocation(deps.packageRoot, piRustBin, command.args, injectPackage);
 	let child: ChildLike;
 	try {
 		child = deps.spawn(invocation.command, invocation.args, { env, stdio: "inherit" });

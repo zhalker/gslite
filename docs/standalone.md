@@ -49,7 +49,7 @@ gslite setup
 
 `gslite --help` prints the launcher options and `gslite --version` prints both versions without downloading the runtime. If provisioning fails, rerun `gslite` with network access or point `GSLITE_PI_RUST_BIN` to an existing absolute pi-rust binary for development.
 
-The launcher starts pi-rust with the GSLite package extensions injected and installed extension discovery enabled, so delegated subagents inherit the same package and binary plus the extensions installed in the selected agent home. Extensions run with `PI_EXTENSION_RUNTIME=node` by default because GSLite uses Node APIs; an explicit `PI_EXTENSION_RUNTIME` value is preserved.
+The launcher starts pi-rust with the GSLite package extensions injected and installed extension discovery enabled, so delegated subagents inherit the same package and binary plus the extensions installed in the selected agent home. A linked Pi home that already declares `gentle-pi` is the one exception (see Home modes and Pi sessions). Extensions run with `PI_EXTENSION_RUNTIME=node` by default because GSLite uses Node APIs; an explicit `PI_EXTENSION_RUNTIME` value is preserved.
 
 ## Home modes and Pi sessions
 
@@ -61,6 +61,16 @@ gslite --link --session <id-or-path>
 ```
 
 `--link` resolves the user's Pi agent home from `GENTLE_SHELL_USER_PI_HOME`, then `PI_CODING_AGENT_DIR`, then `~/.pi/agent`. The GSLite launcher never auto-provisions that home or modifies its settings/theme on its own; pi-rust sessions (including session files and MCP caches) and explicit package/extension commands you run against the linked home write there as Pi normally does. The GSLite runtime and configuration stay under `<GSLITE_HOME>` (`~/.gslite` by default). `--isolated` explicitly selects the isolated home, and `--home <absolute-dir>` uses a custom agent home. These leading flags are mutually exclusive; a flag overrides a saved preference for that run only.
+
+A linked Pi home that already installs `gentle-pi` loads it from its own settings, so injecting GSLite as well would register the same skills, prompts and themes twice and Pi would warn about name collisions. Like gentle-shell, a linked session therefore defers to the home's package: when the linked home's `settings.json` lists `npm:gentle-pi` in `packages`, with or without a version (`npm:gentle-pi@5.3.0`), as a plain string or as an object holding only `source`, and the package is installed where pi-rust loads it from (`<linked home>/npm/node_modules/gentle-pi/package.json` naming `gentle-pi`), `gslite --link` (and a persisted `link` preference) starts pi-rust without `--extension <GSLite>` and without the `GENTLE_SHELL_CHILD_PACKAGE_INJECTION` signal, dropping one inherited from an outer launch. The session then runs the home's gentle-pi, not GSLite; every other package in the home loads as before, and the launcher only reads `settings.json` and that `package.json`, never writes them. In every other case GSLite is still injected:
+
+- no `settings.json`, a file that is not a JSON object, no `packages` array, or no `npm:gentle-pi` entry (other sources such as `git:` or a local path naming gentle-pi are not recognized);
+- a `gentle-pi` entry with package options (`extensions`, `skills`, `prompts`, `themes` or any other key), which may leave part of the package unloaded (`gslite extensions disable` records a disabled package extension this way, as an `extensions` filter on the entry); the launcher then warns `gslite: <settings> declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions`;
+- a declared `gentle-pi` that is not installed in the linked home (pi-rust loads nothing for it), reported as `gslite: <settings> declares npm:gentle-pi, but <linked home>/npm/node_modules/gentle-pi/package.json is not an installed gentle-pi package; injecting the GSLite package`;
+- an explicit `--no-extensions` or `-ne` before any `--`: pi-rust then skips every settings package but still loads `--extension`, so GSLite stays injected and the flag is passed through unchanged;
+- a `settings.json` or installed `package.json` that cannot be read, reported as `gslite: could not read <file> (<reason>); injecting the GSLite package`.
+
+The launcher does not inspect the package's contents or a project-local `.pi/settings.json`; Pi loads the home's package as it normally would. Isolated and `--home` sessions always inject GSLite, and pass-through subcommands (`gslite --link extensions ...`, `install`, `remove`, `list`, extension updates) are unchanged.
 
 Persist the default home mode and inspect the effective selection:
 

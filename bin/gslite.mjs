@@ -9,7 +9,7 @@ import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, l
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, resolveUserPiHome, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
+import { agentNpmPackageManifestPath, agentSettingsPath, gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, resolveUserPiHome, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
 import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -81,6 +81,32 @@ function writeFileAtomic(target, text, mode) {
 function writeHomePreference(home, mode) {
 	mkdirSync(home, { recursive: true, mode: 0o700 });
 	writeFileAtomic(gsliteConfigPath(home), gsliteConfigText(mode), 0o600);
+}
+
+// Linked Pi home files, only read: a symlink is followed as Pi follows it, and
+// a missing or non-regular file reads as undefined.
+function readAgentSettings(agentDir) {
+	return readOptionalAgentFile(agentSettingsPath(agentDir));
+}
+
+function readAgentPackageManifest(agentDir, name) {
+	return readOptionalAgentFile(agentNpmPackageManifestPath(agentDir, name));
+}
+
+function readOptionalAgentFile(path) {
+	let fd;
+	try {
+		fd = openSync(path, fsConstants.O_RDONLY | O_NONBLOCK);
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ENOTDIR" || error?.code === "EISDIR") return undefined;
+		throw error;
+	}
+	try {
+		if (!fstatSync(fd).isFile()) return undefined;
+		return readFileSync(fd, "utf8");
+	} finally {
+		closeSync(fd);
+	}
 }
 
 // ---- home import-pi: source reads never follow a symlink, copies never overwrite ----
@@ -300,6 +326,8 @@ try {
 		readHomePreference,
 		writeHomePreference,
 		importFs,
+		readAgentSettings,
+		readAgentPackageManifest,
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),
