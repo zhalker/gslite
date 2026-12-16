@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
 import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
@@ -85,6 +85,26 @@ function writeHomePreference(home, mode) {
 
 // ---- home import-pi: source reads never follow a symlink, copies never overwrite ----
 
+// O_NOFOLLOW guards only the final component; reject symlinks in any existing
+// component so reads and writes stay inside the resolved source and target.
+function rejectSymlinkComponents(path) {
+	const absolute = resolve(path);
+	const { root } = parse(absolute);
+	let current = root;
+	for (const part of absolute.slice(root.length).split(sep)) {
+		if (!part) continue;
+		current = join(current, part);
+		let stats;
+		try {
+			stats = lstatSync(current);
+		} catch (error) {
+			if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return;
+			throw error;
+		}
+		if (stats.isSymbolicLink()) throw new Error(`${path}: symlink components are not allowed`);
+	}
+}
+
 function entryKind(path) {
 	try {
 		return lstatSync(path).isFile() ? "file" : "other";
@@ -95,6 +115,7 @@ function entryKind(path) {
 }
 
 function readRegularFile(path) {
+	rejectSymlinkComponents(path);
 	const fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	try {
 		const stats = fstatSync(fd);
@@ -106,6 +127,7 @@ function readRegularFile(path) {
 }
 
 function checkRegularFile(path) {
+	rejectSymlinkComponents(path);
 	const fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	try {
 		if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`);
@@ -117,6 +139,7 @@ function checkRegularFile(path) {
 function copyImportFile(source, target, mode) {
 	const { data, mode: sourceMode } = readRegularFile(source);
 	const fileMode = mode === "private" ? 0o600 : sourceMode;
+	rejectSymlinkComponents(target);
 	mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
 	const temp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	let fd;
@@ -142,6 +165,7 @@ function copyImportFile(source, target, mode) {
 
 // Keeps the mode of an existing settings file; a new one is private.
 function writeImportFileAtomic(target, text) {
+	rejectSymlinkComponents(target);
 	mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
 	let mode = 0o600;
 	try {

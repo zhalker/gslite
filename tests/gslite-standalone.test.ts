@@ -1234,6 +1234,33 @@ test("bin/gslite.mjs home import-pi skips symlinked source files and creates not
 	await assert.rejects(stat(home), "no target directory is created when nothing is written");
 });
 
+test("bin/gslite.mjs home import-pi rejects a symlinked target component", async (t) => {
+	const { dir, home, piHome, target, run } = await importFixture(t);
+	const outside = join(dir, "outside");
+	await mkdir(outside, { recursive: true });
+	await mkdir(home, { recursive: true });
+	await symlink(outside, target, process.platform === "win32" ? "junction" : "dir");
+	await mkdir(piHome, { recursive: true });
+	await writeFile(join(piHome, "auth.json"), "source");
+	const result = run("home", "import-pi");
+	assert.equal(result.status, 1);
+	assert.match(result.stdout, /auth\.json: failed: .*symlink components are not allowed/);
+	await assert.rejects(stat(join(outside, "auth.json")), "nothing is written through the symlinked target");
+});
+
+test("bin/gslite.mjs home import-pi rejects a symlinked source component", async (t) => {
+	const { dir, piHome, target, run } = await importFixture(t);
+	const realPiHome = join(dir, "real-pi");
+	await mkdir(realPiHome, { recursive: true });
+	await writeFile(join(realPiHome, "auth.json"), "source");
+	await mkdir(path.dirname(piHome), { recursive: true });
+	await symlink(realPiHome, piHome, process.platform === "win32" ? "junction" : "dir");
+	const result = run("home", "import-pi");
+	assert.equal(result.status, 1);
+	assert.match(result.stdout, /auth\.json: failed: .*symlink components are not allowed/);
+	await assert.rejects(stat(target), "nothing is copied through the symlinked source");
+});
+
 test("bin/gslite.mjs home link cleans its temp file when config replacement fails", async (t) => {
 	const dir = await tempDir(t);
 	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
@@ -1253,6 +1280,17 @@ test("bin/gslite.mjs warns and falls back when config.json is unreadable", { ski
 	const config = join(home, "config.json");
 	await writeFile(config, "{\"home\":\"link\"}\n");
 	await chmod(config, 0o000);
+	let readable = true;
+	try {
+		await readFile(config);
+	} catch {
+		readable = false;
+	}
+	if (readable) {
+		await chmod(config, 0o600);
+		t.skip("this process can read files with mode 000 (for example root with CAP_DAC_OVERRIDE)");
+		return;
+	}
 	try {
 		const result = spawnSync(process.execPath, [bin, "home"], { env: { ...process.env, GSLITE_HOME: home }, encoding: "utf8" });
 		assert.equal(result.status, 0, result.stderr);
