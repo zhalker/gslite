@@ -562,7 +562,16 @@ export async function runGslite(argv: readonly string[], deps: GsliteDeps): Prom
 	}
 	let layout: GsliteLayout;
 	try {
-		const persisted = command.home ? undefined : await deps.readHomePreference(resolveGsliteHome(deps.env, deps.homeDir));
+		const stateRoot = resolveGsliteHome(deps.env, deps.homeDir);
+		let persisted: GslitePersistedHome | undefined;
+		if (!command.home) {
+			try {
+				persisted = await deps.readHomePreference(stateRoot);
+			} catch {
+				// A missing or unreadable config is no preference; never block a launch.
+				persisted = undefined;
+			}
+		}
 		layout = resolveGsliteLayout(resolveHomeChoice(command.home, persisted), deps.env, deps.homeDir);
 		if (command.kind === "home-show") {
 			deps.stdout.write(`${layout.mode} ${layout.agentDir}\n`);

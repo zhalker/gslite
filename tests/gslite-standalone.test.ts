@@ -450,6 +450,15 @@ test("run provisions, spawns pi-rust with isolated env and returns its exit code
 	assert.equal("GENTLE_PI_CONFIG_HOME" in d.spawned[0].env, false);
 });
 
+test("a persisted preference read failure falls back to isolated without blocking the launch", async () => {
+	const d = deps({
+		readHomePreference: async () => { throw new Error("unreadable config"); },
+	});
+	assert.equal(await runGslite([], d.value), 7);
+	assert.equal(d.spawned.length, 1);
+	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, join(userHome, ".gslite", "agent"));
+});
+
 test("default run prepares the isolated layout", async () => {
 	const prepared: GsliteLayout[] = [];
 	const d = deps({ prepareLayout: async (l) => { prepared.push(l); } });
@@ -1181,6 +1190,17 @@ test("bin/gslite.mjs home import-pi skips symlinked source files and creates not
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.stdout, report(["auth.json: skipped: source is not a regular file", "mcp.json: not found", "settings.json: skipped: source is not a regular file"], "0 copied, 0 kept, 1 not found, 2 skipped, 0 failed", false, piHome, target));
 	await assert.rejects(stat(home), "no target directory is created when nothing is written");
+});
+
+test("bin/gslite.mjs home link cleans its temp file when config replacement fails", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const home = join(dir, "home");
+	await mkdir(join(home, "config.json"), { recursive: true });
+	const result = spawnSync(process.execPath, [bin, "home", "link"], { env: { ...process.env, GSLITE_HOME: home }, encoding: "utf8" });
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, /^gslite: /);
+	assert.deepEqual((await readdir(home)).filter((name) => name.includes(".tmp")), []);
 });
 
 test("bin/gslite.mjs version reports the managed runtime launch would use", async (t) => {
