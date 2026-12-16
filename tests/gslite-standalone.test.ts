@@ -52,6 +52,30 @@ import {
 	writeActivePiRustVersion,
 	type PiRustAsset,
 } from "../lib/gslite-pi-rust.ts";
+import {
+	buildGentleAiMain,
+	findExecutableOnPath,
+	GENTLE_AI_MAIN_MINIMUM_GO_VERSION,
+	GENTLE_AI_MAIN_MODULE,
+	GENTLE_AI_MAIN_PACKAGE,
+	githubMainCommitUrl,
+	GSLITE_GITHUB_RELEASE_URL,
+	GSLITE_NPM_LATEST_URL,
+	gsliteChannelText,
+	gsliteInstallCommand,
+	installOwner,
+	parseGoVersionOutput,
+	parseGsliteChannelState,
+	pnpmHomeDir,
+	readGsliteChannelState,
+	removeOwnedMainOverride,
+	resolveLatestGsliteRelease,
+	sealedGoEnvironment,
+	upgradeGslite,
+	type UpgradeCommandOptions,
+	type UpgradeCommandResult,
+	type UpgradeFetchText,
+} from "../lib/gslite-upgrade.ts";
 
 const userHome = resolve("/users/jane");
 const packageRoot = resolve("/opt/gslite");
@@ -308,21 +332,36 @@ test("invocation injects the package for sessions and leaves subcommands bare", 
 	}
 });
 
-test("only leading launcher flags, setup, upgrade and deferred package update are intercepted", () => {
+test("only leading launcher flags, setup, update, upgrade and deferred self-update are intercepted", () => {
 	assert.deepEqual(parseGsliteArgs(["--help"]), { kind: "help" });
 	assert.deepEqual(parseGsliteArgs(["-h"]), { kind: "help" });
 	assert.deepEqual(parseGsliteArgs(["--version"]), { kind: "version" });
 	assert.deepEqual(parseGsliteArgs(["-v"]), { kind: "version" });
 	assert.deepEqual(parseGsliteArgs(["setup"]), { kind: "setup" });
-	assert.deepEqual(parseGsliteArgs(["upgrade"]), { kind: "upgrade" });
-	assert.deepEqual(parseGsliteArgs(["upgrade", "0.12.57"]), { kind: "upgrade", version: "0.12.57" });
-	assert.deepEqual(parseGsliteArgs(["upgrade", "--help"]), { kind: "help" });
-	assert.deepEqual(parseGsliteArgs(["upgrade", "a", "b"]), { kind: "usage-error", message: "Usage: gslite upgrade [version]" });
-	assert.deepEqual(parseGsliteArgs(["update"]), { kind: "update-deferred" });
-	assert.deepEqual(parseGsliteArgs(["update", "--help"]), { kind: "run", args: ["update", "--help"] });
+	// S1: `update [version]` is the pi-rust updater.
+	assert.deepEqual(parseGsliteArgs(["update"]), { kind: "update-pi-rust" });
+	assert.deepEqual(parseGsliteArgs(["update", "0.12.57"]), { kind: "update-pi-rust", version: "0.12.57" });
+	assert.deepEqual(parseGsliteArgs(["update", "v0.12.57-rc.1"]), { kind: "update-pi-rust", version: "v0.12.57-rc.1" });
+	assert.deepEqual(parseGsliteArgs(["update", "--help"]), { kind: "help" });
+	assert.deepEqual(parseGsliteArgs(["update", "-h"]), { kind: "help" });
+	assert.deepEqual(parseGsliteArgs(["update", "0.12.57", "extra"]), { kind: "usage-error", message: "Usage: gslite update [version]" });
+	assert.deepEqual(parseGsliteArgs(["update", "--models"]), { kind: "usage-error", message: "Usage: gslite update [version]" });
 	assert.deepEqual(parseGsliteArgs(["update", "--self"]), { kind: "update-deferred" });
 	assert.deepEqual(parseGsliteArgs(["update", "--all"]), { kind: "update-deferred" });
 	assert.deepEqual(parseGsliteArgs(["update", "pi"]), { kind: "update-deferred" });
+	assert.deepEqual(parseGsliteArgs(["update", "self"]), { kind: "update-deferred" });
+	// S2: `upgrade [--channel release|main]` updates GSLite itself.
+	assert.deepEqual(parseGsliteArgs(["upgrade"]), { kind: "upgrade-gslite", channel: "release" });
+	assert.deepEqual(parseGsliteArgs(["upgrade", "--channel", "release"]), { kind: "upgrade-gslite", channel: "release" });
+	assert.deepEqual(parseGsliteArgs(["upgrade", "--channel", "main"]), { kind: "upgrade-gslite", channel: "main" });
+	assert.deepEqual(parseGsliteArgs(["upgrade", "--channel=main"]), { kind: "upgrade-gslite", channel: "main" });
+	assert.deepEqual(parseGsliteArgs(["upgrade", "--channel=release"]), { kind: "upgrade-gslite", channel: "release" });
+	assert.deepEqual(parseGsliteArgs(["--link", "upgrade"]), { kind: "upgrade-gslite", channel: "release", home: { mode: "link" } });
+	assert.deepEqual(parseGsliteArgs(["upgrade", "--help"]), { kind: "help" });
+	assert.deepEqual(parseGsliteArgs(["upgrade", "-h"]), { kind: "help" });
+	for (const argv of [["upgrade", "0.12.57"], ["upgrade", "--channel"], ["upgrade", "--channel", "beta"], ["upgrade", "--channel=beta"], ["upgrade", "--channel="], ["upgrade", "--channel", "main", "extra"], ["upgrade", "main"]]) {
+		assert.deepEqual(parseGsliteArgs(argv), { kind: "usage-error", message: "Usage: gslite upgrade [--channel release|main]" }, argv.join(" "));
+	}
 	assert.deepEqual(parseGsliteArgs(["update", "--extensions"]), { kind: "run", args: ["update", "--extensions"] });
 	assert.deepEqual(parseGsliteArgs(["update", "--extension", "npm:foo"]), { kind: "run", args: ["update", "--extension", "npm:foo"] });
 	assert.deepEqual(parseGsliteArgs(["update", "npm:foo"]), { kind: "run", args: ["update", "npm:foo"] });
@@ -334,9 +373,10 @@ test("only leading launcher flags, setup, upgrade and deferred package update ar
 
 test("help and version texts name GSLite, the home and pi-rust", () => {
 	const help = helpText("0.1.0", PI_RUST_VERSION);
-	for (const needle of ["gslite", "setup", "upgrade", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
+	for (const needle of ["gslite", "setup", "gslite update [version]", "pi-rust release", "gslite upgrade [--channel release|main]", "upgrade GSLite itself", "release (default)", "main installs GSLite main", `Go ${GENTLE_AI_MAIN_MINIMUM_GO_VERSION} or newer`, "<home>/channel.json", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
 		assert.ok(help.includes(needle), `help mentions ${needle}`);
 	}
+	assert.equal(help.includes("gslite upgrade [version]"), false, "upgrade no longer names a pi-rust version");
 	assert.equal(versionText("0.1.0", PI_RUST_VERSION), "gslite 0.1.0 (pi-rust 0.12.56)\n");
 });
 
@@ -405,6 +445,7 @@ function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHo
 		prepareLayout: async (l) => { calls.push(`prepare:${l.home}`); },
 		ensurePiRust: async (l) => { calls.push(`ensure:${l.runtimeDir}`); return piRustBin; },
 		upgradePiRust: async (l, version) => { calls.push(`upgrade:${l.runtimeDir}:${version ?? "latest"}`); return { version: (version ?? "0.12.57").replace(/^v/, ""), previousVersion: PI_RUST_VERSION, binaryPath: piRustBin, changed: true }; },
+		upgradeGslite: async (l, channel) => { calls.push(`upgrade-gslite:${l.home}:${channel}`); return { channel, lines: [`GSLite upgraded (${channel})`, "second line"] }; },
 		spawn: (command, args, options) => {
 			spawned.push({ command, args, env: options.env });
 			child = fakeChild();
@@ -425,6 +466,7 @@ const forbidden = {
 	prepareLayout: async () => { assert.fail("must not prepare the home"); },
 	ensurePiRust: async (): Promise<string> => { assert.fail("must not provision pi-rust"); },
 	upgradePiRust: async (): Promise<never> => { assert.fail("must not upgrade pi-rust"); },
+	upgradeGslite: async (): Promise<never> => { assert.fail("must not upgrade GSLite"); },
 	spawn: () => { assert.fail("must not start a session"); },
 };
 
@@ -524,31 +566,74 @@ test("--link --help and --link --version print without provisioning or spawning"
 	}
 });
 
-test("upgrade provisions the chosen release and reports the result", async () => {
-	const d = deps({ spawn: forbidden.spawn });
-	assert.equal(await runGslite(["upgrade", "v0.12.57"], d.value), 0);
+test("update provisions the chosen pi-rust release and reports the result", async () => {
+	const d = deps({ spawn: forbidden.spawn, ensurePiRust: forbidden.ensurePiRust, upgradeGslite: forbidden.upgradeGslite });
+	assert.equal(await runGslite(["update", "v0.12.57"], d.value), 0);
 	assert.deepEqual(d.calls, [`prepare:${layout.home}`, `upgrade:${layout.runtimeDir}:v0.12.57`]);
 	assert.equal(d.out.join(""), `gslite: pi-rust 0.12.57 is now active at ${piRustBin}\n`);
+	assert.deepEqual(d.err, []);
+	const latest = deps({ spawn: forbidden.spawn, upgradeGslite: forbidden.upgradeGslite });
+	assert.equal(await runGslite(["update"], latest.value), 0);
+	assert.deepEqual(latest.calls, [`prepare:${layout.home}`, `upgrade:${layout.runtimeDir}:latest`]);
 });
 
-test("upgrade reports failures and exits 1", async () => {
-	const d = deps({ upgradePiRust: async () => { throw new Error("release unavailable"); }, spawn: forbidden.spawn });
-	assert.equal(await runGslite(["upgrade"], d.value), 1);
-	assert.equal(d.err.join(""), "gslite: release unavailable\n");
-});
-
-test("deferred package update fails before preparing the home", async () => {
-	const d = deps(forbidden);
+test("update reports pi-rust failures and exits 1", async () => {
+	const d = deps({ upgradePiRust: async () => { throw new Error("release unavailable"); }, spawn: forbidden.spawn, upgradeGslite: forbidden.upgradeGslite });
 	assert.equal(await runGslite(["update"], d.value), 1);
-	assert.match(d.err.join(""), /updating the GSLite package is not available yet/);
-	assert.deepEqual(d.calls, []);
+	assert.equal(d.err.join(""), "gslite: release unavailable\n");
+	assert.deepEqual(d.out, []);
 });
 
-test("invalid upgrade arguments fail without preparing or spawning", async () => {
-	const d = deps(forbidden);
-	assert.equal(await runGslite(["upgrade", "a", "b"], d.value), 1);
-	assert.equal(d.err.join(""), "gslite: Usage: gslite upgrade [version]\n");
-	assert.deepEqual(d.calls, []);
+test("update --extensions and update <package> still pass through to pi-rust", async () => {
+	for (const argv of [["update", "--extensions"], ["update", "--extension", "npm:foo"], ["update", "npm:foo"]]) {
+		const d = deps({ upgradePiRust: forbidden.upgradePiRust, upgradeGslite: forbidden.upgradeGslite });
+		assert.equal(await runGslite(argv, d.value), 7, argv.join(" "));
+		assert.deepEqual(d.spawned.map((s) => [s.command, s.args]), [[piRustBin, argv]]);
+	}
+});
+
+test("deferred self-update requests fail before preparing the home", async () => {
+	for (const argv of [["update", "--self"], ["update", "--all"], ["update", "pi"], ["update", "self"]]) {
+		const d = deps(forbidden);
+		assert.equal(await runGslite(argv, d.value), 1, argv.join(" "));
+		assert.equal(d.err.join(""), "gslite: unsupported update request. Use 'gslite update [version]' for pi-rust, 'gslite update --extensions' for extensions, or 'gslite upgrade' for GSLite.\n");
+		assert.deepEqual(d.calls, []);
+	}
+});
+
+test("invalid update and upgrade arguments fail without preparing or spawning", async () => {
+	for (const [argv, usage] of [[["update", "0.12.57", "extra"], "Usage: gslite update [version]"], [["upgrade", "--channel", "beta"], "Usage: gslite upgrade [--channel release|main]"], [["upgrade", "0.12.57"], "Usage: gslite upgrade [--channel release|main]"]] as const) {
+		const d = deps(forbidden);
+		assert.equal(await runGslite([...argv], d.value), 1, argv.join(" "));
+		assert.equal(d.err.join(""), `gslite: ${usage}\n`);
+		assert.deepEqual(d.calls, []);
+		assert.deepEqual(d.out, []);
+	}
+});
+
+test("upgrade and update --help print the help without preparing or upgrading", async () => {
+	for (const argv of [["upgrade", "--help"], ["update", "--help"], ["update", "-h"]]) {
+		const d = deps(forbidden);
+		assert.equal(await runGslite(argv, d.value), 0, argv.join(" "));
+		assert.equal(d.out.join(""), helpText("0.1.0", PI_RUST_VERSION));
+	}
+});
+
+test("upgrade runs the GSLite upgrade on the chosen channel without provisioning pi-rust", async () => {
+	for (const [argv, channel] of [[["upgrade"], "release"], [["upgrade", "--channel", "main"], "main"], [["upgrade", "--channel=release"], "release"]] as const) {
+		const d = deps({ ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, spawn: forbidden.spawn });
+		assert.equal(await runGslite([...argv], d.value), 0, argv.join(" "));
+		assert.deepEqual(d.calls, [`prepare:${layout.home}`, `upgrade-gslite:${layout.home}:${channel}`]);
+		assert.equal(d.out.join(""), `gslite: GSLite upgraded (${channel})\ngslite: second line\n`);
+		assert.deepEqual(d.err, []);
+	}
+});
+
+test("upgrade reports GSLite upgrade failures on stderr and exits 1", async () => {
+	const d = deps({ ensurePiRust: forbidden.ensurePiRust, spawn: forbidden.spawn, upgradeGslite: async () => { throw new Error("pnpm add -g failed"); } });
+	assert.equal(await runGslite(["upgrade"], d.value), 1);
+	assert.equal(d.err.join(""), "gslite: pnpm add -g failed\n");
+	assert.deepEqual(d.out, []);
 });
 
 test("run reports a spawn error and exits 1", async () => {
@@ -571,7 +656,7 @@ test("run reports a synchronous spawn throw and a provisioning failure", async (
 // ---- home subcommand and persisted precedence (T2, S2) ----
 
 const isolatedAgentDir = join(userHome, ".gslite", "agent");
-const noLaunch = { prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, spawn: forbidden.spawn };
+const noLaunch = { prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, upgradeGslite: forbidden.upgradeGslite, spawn: forbidden.spawn };
 
 test("home reports the effective mode and agent dir without persisting, preparing or provisioning", async () => {
 	const chosen = resolve("/work/agent-home");
@@ -648,7 +733,7 @@ test("home link fails without persisting on a relative GSLITE_HOME and reports a
 	assert.deepEqual(failed.out, []);
 });
 
-test("a persisted link applies to sessions, setup, upgrade and extension subcommands", async () => {
+test("a persisted link applies to sessions, setup, update, upgrade and extension subcommands", async () => {
 	const root = join(userHome, ".gslite");
 	const prepared: GsliteLayout[] = [];
 	const run = deps({ writeHomePreference: forbidden.writeHomePreference, prepareLayout: async (l) => { prepared.push(l); } }, "link");
@@ -661,7 +746,7 @@ test("a persisted link applies to sessions, setup, upgrade and extension subcomm
 	assert.equal(await runGslite(["extensions", "list"], ext.value), 7);
 	assert.deepEqual(ext.spawned[0].args, ["extensions", "list"]);
 	assert.equal(ext.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome);
-	for (const argv of [["setup"], ["upgrade"]]) {
+	for (const argv of [["setup"], ["update"], ["upgrade"]]) {
 		const layouts: GsliteLayout[] = [];
 		const d = deps({ writeHomePreference: forbidden.writeHomePreference, spawn: forbidden.spawn, prepareLayout: async (l) => { layouts.push(l); } }, "link");
 		assert.equal(await runGslite(argv, d.value), 0, argv.join(" "));
@@ -1679,4 +1764,422 @@ test("writeActivePiRustVersion validates versions and installedPiRustPath requir
 	assert.equal(await readActivePiRustVersion(root), "0.12.57");
 	assert.equal(await installedPiRustPath(root, "0.12.57", "linux", "x64"), undefined);
 	assert.equal(piRustInstallDir(root, "0.12.57"), join(root, "v0.12.57"));
+});
+
+// ---- gslite upgrade: GSLite release and main channels (S2, S3) ----
+
+const GSLITE_SHA = "a".repeat(40);
+const GENTLE_AI_SHA = "b".repeat(40);
+const OTHER_SHA = "c".repeat(40);
+const EXE = process.platform === "win32" ? "gentle-ai.exe" : "gentle-ai";
+
+type FetchAnswer = string | Error;
+function fakeFetch(answers: Record<string, FetchAnswer>) {
+	const calls: { url: string; accept: string | undefined }[] = [];
+	const fetchText: UpgradeFetchText = async (url, headers) => {
+		calls.push({ url, accept: headers.Accept });
+		const answer = answers[url];
+		if (answer === undefined) throw new Error(`HTTP 404 from ${url}`);
+		if (answer instanceof Error) throw answer;
+		return answer;
+	};
+	return { fetchText, calls };
+}
+
+const forbiddenFetch: UpgradeFetchText = async (url) => assert.fail(`must not fetch ${url}`);
+
+type CommandHandler = (command: string, args: readonly string[], options: UpgradeCommandOptions) => Partial<UpgradeCommandResult> | Error | Promise<Partial<UpgradeCommandResult> | Error>;
+function fakeCommands(handler: CommandHandler) {
+	const calls: { line: string; options: UpgradeCommandOptions }[] = [];
+	const runCommand = async (command: string, args: readonly string[], options: UpgradeCommandOptions): Promise<UpgradeCommandResult> => {
+		calls.push({ line: [path.basename(command), ...args].join(" "), options });
+		const answer = await handler(command, args, options);
+		if (answer instanceof Error) throw answer;
+		return { code: 0, stdout: "", stderr: "", ...answer };
+	};
+	return { runCommand, calls, lines: () => calls.map((call) => call.line) };
+}
+
+test("release resolution prefers a stable npm version", async () => {
+	const fetch = fakeFetch({ [GSLITE_NPM_LATEST_URL]: JSON.stringify({ name: "@zhalker/gslite", version: "1.2.3" }) });
+	assert.deepEqual(await resolveLatestGsliteRelease(fetch.fetchText), { source: "npm", ref: "1.2.3", spec: "@zhalker/gslite@1.2.3" });
+	assert.deepEqual(fetch.calls, [{ url: "https://registry.npmjs.org/@zhalker%2Fgslite/latest", accept: "application/json" }]);
+});
+
+test("release resolution falls back to the GitHub release tag when npm is unavailable", async () => {
+	const fetch = fakeFetch({ [GSLITE_GITHUB_RELEASE_URL]: JSON.stringify({ tag_name: "v1.2.4" }) });
+	assert.deepEqual(await resolveLatestGsliteRelease(fetch.fetchText), { source: "github-release", ref: "v1.2.4", spec: "github:zhalker/gslite#v1.2.4" });
+	assert.deepEqual(fetch.calls.map((call) => call.url), [GSLITE_NPM_LATEST_URL, "https://api.github.com/repos/zhalker/gslite/releases/latest"]);
+});
+
+test("release resolution falls back to the main commit when npm is invalid and no release exists", async () => {
+	for (const npm of [JSON.stringify({ version: "1.2.3-beta.1" }), "not json", new Error("getaddrinfo ENOTFOUND registry.npmjs.org")]) {
+		const fetch = fakeFetch({
+			[GSLITE_NPM_LATEST_URL]: npm,
+			[GSLITE_GITHUB_RELEASE_URL]: JSON.stringify({ tag_name: "v1 && calc" }),
+			[githubMainCommitUrl("zhalker/gslite")]: `${GSLITE_SHA.toUpperCase()}\n`,
+		});
+		assert.deepEqual(await resolveLatestGsliteRelease(fetch.fetchText), { source: "github-commit", ref: GSLITE_SHA, spec: `github:zhalker/gslite#${GSLITE_SHA}` });
+		assert.deepEqual(fetch.calls.at(-1), { url: "https://api.github.com/repos/zhalker/gslite/commits/main", accept: "application/vnd.github.sha" });
+	}
+});
+
+test("release resolution fails clearly when every source fails", async () => {
+	const fetch = fakeFetch({ [GSLITE_NPM_LATEST_URL]: JSON.stringify({}), [githubMainCommitUrl("zhalker/gslite")]: "not-a-sha" });
+	await assert.rejects(resolveLatestGsliteRelease(fetch.fetchText), (error: Error) => {
+		assert.match(error.message, /^could not resolve the latest GSLite release; nothing was installed \(/);
+		assert.match(error.message, /npm registry: no stable version \(got null\)/);
+		assert.match(error.message, /GitHub latest release: HTTP 404 from/);
+		assert.match(error.message, /GitHub main commit: .* did not return a 40-hex commit SHA/);
+		return true;
+	});
+});
+
+test("installOwner detects pnpm homes per platform and the npm global root, refusing anything else", () => {
+	const win = "C:\\Users\\Ana";
+	const winRoot = "C:\\Users\\Ana\\AppData\\Local\\pnpm\\global\\v11\\x\\node_modules\\@zhalker\\gslite";
+	assert.equal(pnpmHomeDir({ LOCALAPPDATA: "C:\\Users\\Ana\\AppData\\Local" }, win, "win32"), "C:\\Users\\Ana\\AppData\\Local\\pnpm");
+	assert.equal(pnpmHomeDir({}, win, "win32"), "C:\\Users\\Ana\\AppData\\Local\\pnpm");
+	assert.equal(installOwner({ packageRoot: winRoot, platform: "win32", env: { LOCALAPPDATA: "C:\\Users\\Ana\\AppData\\Local" }, homeDir: win }), "pnpm");
+	assert.equal(installOwner({ packageRoot: winRoot.toUpperCase(), platform: "win32", env: {}, homeDir: win }), "pnpm");
+	assert.equal(installOwner({ packageRoot: "D:\\pnpm\\global\\5\\node_modules\\@zhalker\\gslite", platform: "win32", env: { PNPM_HOME: "D:\\pnpm" }, homeDir: win }), "pnpm");
+	assert.equal(pnpmHomeDir({ PNPM_HOME: "relative" }, "/home/ana", "linux"), "/home/ana/.local/share/pnpm");
+	assert.equal(pnpmHomeDir({ XDG_DATA_HOME: "/data" }, "/home/ana", "linux"), "/data/pnpm");
+	assert.equal(pnpmHomeDir({}, "/Users/ana", "darwin"), "/Users/ana/Library/pnpm");
+	assert.equal(installOwner({ packageRoot: "/home/ana/.local/share/pnpm/global/5/node_modules/@zhalker/gslite", platform: "linux", env: {}, homeDir: "/home/ana" }), "pnpm");
+	assert.equal(installOwner({ packageRoot: "/Users/ana/Library/pnpm/global/5/node_modules/@zhalker/gslite", platform: "darwin", env: {}, homeDir: "/Users/ana" }), "pnpm");
+	assert.equal(installOwner({ packageRoot: "/usr/lib/node_modules/@zhalker/gslite", platform: "linux", env: {}, homeDir: "/home/ana", npmGlobalRoot: "/usr/lib/node_modules" }), "npm");
+	assert.equal(installOwner({ packageRoot: "/usr/lib/node_modules/other", platform: "linux", env: {}, homeDir: "/home/ana", npmGlobalRoot: "/usr/lib/node_modules" }), undefined);
+	assert.equal(installOwner({ packageRoot: "/home/ana/src/gslite", platform: "linux", env: {}, homeDir: "/home/ana", npmGlobalRoot: "/usr/lib/node_modules" }), undefined, "a linked checkout has no owner");
+	assert.equal(installOwner({ packageRoot: "/home/ana/.local/share/pnpm", platform: "linux", env: {}, homeDir: "/home/ana" }), undefined, "the pnpm home itself is not an install");
+	assert.deepEqual(gsliteInstallCommand("pnpm", "@zhalker/gslite@1.2.3"), { command: "pnpm", args: ["add", "-g", "@zhalker/gslite@1.2.3", "--allow-build=@zhalker/gslite"] });
+	assert.deepEqual(gsliteInstallCommand("npm", `github:zhalker/gslite#${GSLITE_SHA}`), { command: "npm", args: ["install", "-g", `github:zhalker/gslite#${GSLITE_SHA}`] });
+});
+
+test("channel state: missing is release, valid states round-trip, malformed fails closed", () => {
+	const origin = "/g/channel.json";
+	assert.deepEqual(parseGsliteChannelState(undefined, origin), { channel: "release" });
+	assert.equal(gsliteChannelText({ channel: "release" }), '{"schema":"gslite.channel/v1","channel":"release"}\n');
+	const main = { channel: "main" as const, gsliteCommit: GSLITE_SHA, gentleAiCommit: GENTLE_AI_SHA };
+	assert.equal(gsliteChannelText(main), `{"schema":"gslite.channel/v1","channel":"main","gsliteCommit":"${GSLITE_SHA}","gentleAiCommit":"${GENTLE_AI_SHA}"}\n`);
+	assert.deepEqual(parseGsliteChannelState(gsliteChannelText(main), origin), main);
+	assert.deepEqual(parseGsliteChannelState(gsliteChannelText({ channel: "release" }), origin), { channel: "release" });
+	for (const text of ["{", "[]", '{"channel":"release"}', '{"schema":"gslite.channel/v1","channel":"beta"}', '{"schema":"gslite.channel/v1","channel":"release","extra":1}', `{"schema":"gslite.channel/v1","channel":"main","gsliteCommit":"abc","gentleAiCommit":"${GENTLE_AI_SHA}"}`]) {
+		assert.throws(() => parseGsliteChannelState(text, origin), /^Error: \/g\/channel\.json .*; fix or delete it \(a missing file means the release channel\), then rerun 'gslite upgrade'$/, text);
+	}
+});
+
+interface UpgradeFixture {
+	root: string;
+	home: string;
+	layout: GsliteLayout;
+	userHome: string;
+	tempDir: string;
+	registration: string;
+	channelFile: string;
+}
+
+async function upgradeFixture(t: { after(fn: () => Promise<void>): void }): Promise<UpgradeFixture> {
+	const root = await tempDir(t);
+	const home = join(root, "gslite-home");
+	const userHome = join(root, "user");
+	const temp = join(root, "tmp");
+	await mkdir(temp, { recursive: true });
+	await mkdir(join(home, "gentle-ai"), { recursive: true });
+	return { root, home, layout: gsliteLayout(home), userHome, tempDir: temp, registration: join(home, "gentle-ai", "dev-binary.json"), channelFile: join(home, "channel.json") };
+}
+
+async function pnpmPackageRoot(f: UpgradeFixture): Promise<{ packageRoot: string; env: Record<string, string> }> {
+	const pnpmHome = join(f.root, "pnpm");
+	const packageRoot = join(pnpmHome, "global", "5", "node_modules", "@zhalker", "gslite");
+	await mkdir(packageRoot, { recursive: true });
+	return { packageRoot, env: { PNPM_HOME: pnpmHome, PATH: "" } };
+}
+
+async function exists(p: string): Promise<boolean> {
+	return lstat(p).then(() => true, () => false);
+}
+
+const registrationText = (p: string) => `${JSON.stringify({ schema: "gentle-pi.dev-binary/v1", path: p })}\n`;
+
+test("release upgrade reinstalls with pnpm from a temp dir, removes only the GSLite main override and records the channel", async (t) => {
+	const f = await upgradeFixture(t);
+	const { packageRoot, env } = await pnpmPackageRoot(f);
+	const ownedBinary = join(f.home, "main", "gentle-ai", OTHER_SHA, EXE);
+	await writeFile(f.registration, registrationText(ownedBinary));
+	const userRegistration = join(f.userHome, ".pi", "gentle-ai", "dev-binary.json");
+	await mkdir(path.dirname(userRegistration), { recursive: true });
+	await writeFile(userRegistration, registrationText(ownedBinary));
+	const fetch = fakeFetch({ [GSLITE_NPM_LATEST_URL]: JSON.stringify({ version: "1.2.3" }) });
+	const commands = fakeCommands((command, args) => (args[0] === "root" ? { stdout: `${join(f.root, "pnpm", "global")}\n` } : {}));
+	const result = await upgradeGslite({ layout: f.layout, channel: "release", packageRoot, env, homeDir: f.userHome, fetchText: fetch.fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
+	assert.deepEqual(commands.lines(), ["pnpm --version", "pnpm add -g @zhalker/gslite@1.2.3 --allow-build=@zhalker/gslite", "pnpm root -g"]);
+	for (const call of commands.calls) {
+		assert.ok(call.options.cwd.startsWith(join(f.tempDir, "gslite-upgrade-")), call.options.cwd);
+		assert.equal(call.options.shell, process.platform === "win32");
+	}
+	assert.deepEqual(result, {
+		channel: "release",
+		lines: [
+			"GSLite upgraded to @zhalker/gslite@1.2.3 with pnpm (release channel, from the npm registry)",
+			`the package postinstall provisions its pinned Gentle AI (not verified: the installed package was not found under ${join(f.root, "pnpm", "global")})`,
+			"removed the main-channel Gentle AI override; the pinned Gentle AI is active again",
+		],
+	});
+	assert.equal(await exists(f.registration), false);
+	assert.equal(await readFile(userRegistration, "utf8"), registrationText(ownedBinary), "the user's Pi registration is untouched");
+	assert.equal(await readFile(f.channelFile, "utf8"), '{"schema":"gslite.channel/v1","channel":"release"}\n');
+	assert.deepEqual(await readdir(f.tempDir), [], "the scratch directory is removed");
+});
+
+test("release upgrade with npm verifies the postinstall Gentle AI and keeps a foreign registration", async (t) => {
+	const f = await upgradeFixture(t);
+	const npmRoot = join(f.root, "npm-global");
+	const packageRoot = join(npmRoot, "@zhalker", "gslite");
+	await mkdir(join(packageRoot, "scripts"), { recursive: true });
+	await writeFile(join(packageRoot, "scripts", "gentle-ai-installer.mjs"), 'export const INSTALLER_VERSION = "5.3.0";\n');
+	const pinned = join(packageRoot, ".gentle-ai", "v5.3.0", EXE);
+	const foreign = join(f.root, "my-gentle-ai", EXE);
+	await writeFile(f.registration, registrationText(foreign));
+	const fetch = fakeFetch({ [GSLITE_GITHUB_RELEASE_URL]: JSON.stringify({ tag_name: "v1.2.4" }) });
+	const commands = fakeCommands((command, args) => (args[0] === "root" ? { stdout: `${npmRoot}\n` } : {}));
+	const run = () => upgradeGslite({ layout: f.layout, channel: "release", packageRoot, env: { PATH: "" }, homeDir: f.userHome, fetchText: fetch.fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
+	await assert.rejects(run(), /^Error: GSLite was installed, but its postinstall did not provision Gentle AI v5\.3\.0 at .*Unset GENTLE_PI_SKIP_GENTLE_AI_INSTALL if it is set, then run 'node scripts\/install-gentle-ai\.mjs' from /);
+	assert.equal(await exists(f.channelFile), false, "a failed postinstall records no channel");
+	await mkdir(path.dirname(pinned), { recursive: true });
+	await writeFile(pinned, "pinned");
+	const result = await run();
+	assert.ok(commands.lines().includes("npm install -g github:zhalker/gslite#v1.2.4"));
+	assert.deepEqual(result.lines, [
+		"GSLite upgraded to github:zhalker/gslite#v1.2.4 with npm (release channel, from the GitHub latest release)",
+		`Gentle AI v5.3.0 provisioned by the package postinstall at ${pinned}`,
+		`kept the dev-binary registration at ${f.registration}: it was not created by the main channel`,
+	]);
+	assert.equal(await readFile(f.registration, "utf8"), registrationText(foreign));
+	assert.equal(await readFile(f.channelFile, "utf8"), '{"schema":"gslite.channel/v1","channel":"release"}\n');
+});
+
+test("release upgrade refuses a linked checkout or a missing package manager before resolving or installing", async (t) => {
+	const f = await upgradeFixture(t);
+	const checkout = join(f.root, "src", "gslite");
+	await mkdir(checkout, { recursive: true });
+	const linked = fakeCommands((command, args) => (args[0] === "root" ? { stdout: join(f.root, "npm-global") } : assert.fail(`must not run ${command} ${args.join(" ")}`)));
+	await assert.rejects(upgradeGslite({ layout: f.layout, channel: "release", packageRoot: checkout, env: { PATH: "" }, homeDir: f.userHome, fetchText: forbiddenFetch, runCommand: linked.runCommand, tempDir: f.tempDir }),
+		/^Error: cannot upgrade GSLite: .* is not a global pnpm or npm installation of @zhalker\/gslite \(for example a linked source checkout\)\..*Nothing was changed\.$/);
+	assert.deepEqual(linked.lines(), ["npm root -g"]);
+	const { packageRoot, env } = await pnpmPackageRoot(f);
+	const missing = fakeCommands(() => Object.assign(new Error("spawn pnpm ENOENT"), { code: "ENOENT" }));
+	await assert.rejects(upgradeGslite({ layout: f.layout, channel: "release", packageRoot, env, homeDir: f.userHome, fetchText: forbiddenFetch, runCommand: missing.runCommand, tempDir: f.tempDir }),
+		/^Error: cannot upgrade GSLite: it is installed with pnpm, but pnpm is not available on PATH \(pnpm --version could not run: spawn pnpm ENOENT\)\. Nothing was changed\.$/);
+	assert.equal(await exists(f.channelFile), false);
+});
+
+test("release upgrade reports a failed install with its output tail and records nothing", async (t) => {
+	const f = await upgradeFixture(t);
+	const { packageRoot, env } = await pnpmPackageRoot(f);
+	const owned = registrationText(join(f.home, "main", "gentle-ai", OTHER_SHA, EXE));
+	await writeFile(f.registration, owned);
+	const fetch = fakeFetch({ [GSLITE_NPM_LATEST_URL]: JSON.stringify({ version: "1.2.3" }) });
+	const commands = fakeCommands((command, args) => (args[0] === "add" ? { code: 1, stdout: "progress", stderr: "ERR_PNPM_FETCH_404 not found\n" } : {}));
+	await assert.rejects(upgradeGslite({ layout: f.layout, channel: "release", packageRoot, env, homeDir: f.userHome, fetchText: fetch.fetchText, runCommand: commands.runCommand, tempDir: f.tempDir }),
+		/^Error: pnpm add -g @zhalker\/gslite@1\.2\.3 --allow-build=@zhalker\/gslite failed \(exit 1\):\nERR_PNPM_FETCH_404 not found$/);
+	assert.equal(await readFile(f.registration, "utf8"), owned, "the override stays until an install succeeds");
+	assert.equal(await exists(f.channelFile), false);
+});
+
+test("removeOwnedMainOverride leaves a missing or malformed registration alone", async (t) => {
+	const f = await upgradeFixture(t);
+	assert.equal(removeOwnedMainOverride(f.layout, {}, f.userHome), "none");
+	await writeFile(f.registration, "{not json");
+	assert.equal(removeOwnedMainOverride(f.layout, {}, f.userHome), "kept");
+	await writeFile(f.registration, registrationText(join(f.home, "main", "gentle-ai-other", EXE)));
+	assert.equal(removeOwnedMainOverride(f.layout, {}, f.userHome), "kept");
+	await writeFile(f.registration, registrationText(join(f.home, "main", "gentle-ai", GENTLE_AI_SHA, EXE)));
+	assert.equal(removeOwnedMainOverride(f.layout, { GENTLE_PI_CONFIG_HOME: join(f.root, "elsewhere") }, f.userHome), "removed");
+	assert.equal(await exists(f.registration), false);
+});
+
+test("Go helpers find go on PATH, parse only stable versions and seal the build environment", () => {
+	const dir = path.resolve("/tools/go/bin");
+	const goFile = path.join(dir, process.platform === "win32" ? "go.exe" : "go");
+	assert.equal(findExecutableOnPath("go", { Path: ["relative", dir].join(path.delimiter) }, process.platform, (p) => p === goFile), goFile);
+	assert.equal(findExecutableOnPath("go", { PATH: "" }, process.platform, () => true), undefined);
+	assert.equal(parseGoVersionOutput("go version go1.25.10 windows/amd64\n"), "go1.25.10");
+	assert.equal(parseGoVersionOutput("go version go1.26rc1 linux/amd64"), undefined);
+	const linux = sealedGoEnvironment("/usr/local/go/bin/go", "/g/main/.build/b-1", "linux", { GOFLAGS: "-mod=mod", GOPROXY: "direct", HTTPS_PROXY: "http://proxy:8080", SECRET: "x" });
+	assert.deepEqual(linux, {
+		HTTPS_PROXY: "http://proxy:8080",
+		GOENV: "off", GOFLAGS: "", GOWORK: "off", GOTOOLCHAIN: "local", GOSUMDB: "sum.golang.org",
+		GONOSUMDB: "", GOPRIVATE: "", GONOPROXY: "", GOINSECURE: "", GOPROXY: "https://proxy.golang.org", CGO_ENABLED: "0",
+		GOBIN: "/g/main/.build/b-1/gobin", GOPATH: "/g/main/.build/b-1/gopath", GOMODCACHE: "/g/main/.build/b-1/gomodcache", GOCACHE: "/g/main/.build/b-1/gocache",
+		TEMP: "/g/main/.build/b-1/tmp", TMP: "/g/main/.build/b-1/tmp", TMPDIR: "/g/main/.build/b-1/tmp", HOME: "/g/main/.build/b-1",
+		PATH: "/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin",
+	});
+	const windows = sealedGoEnvironment("C:\\Go\\bin\\go.exe", "C:\\g\\main\\.build\\b-1", "win32", { SystemRoot: "D:\\Win" });
+	assert.equal(windows.PATH, "C:\\Go\\bin;D:\\Win\\System32;D:\\Win");
+	assert.equal(windows.SystemRoot, "D:\\Win");
+	assert.equal(windows.TEMP, "C:\\g\\main\\.build\\b-1\\tmp");
+	assert.equal(windows.CGO_ENABLED, "0");
+});
+
+// A fake Go toolchain: `go install` writes GOBIN/gentle-ai, `go list` reports
+// the module origin, `go version -m` the embedded module and the binary its version.
+async function fakeGo(f: UpgradeFixture, overrides: { goVersion?: string; origin?: string; install?: Partial<UpgradeCommandResult> } = {}) {
+	const goDir = join(f.root, "go", "bin");
+	await mkdir(goDir, { recursive: true });
+	const goPath = join(goDir, process.platform === "win32" ? "go.exe" : "go");
+	await writeFile(goPath, "go");
+	const version = `v5.4.0-0.20261215000000-${GENTLE_AI_SHA.slice(0, 12)}`;
+	const envs: Record<string, string | undefined>[] = [];
+	const handler: CommandHandler = async (command, args, options) => {
+		if (command === goPath) {
+			envs.push(options.env);
+			if (args[0] === "version" && args.length === 1) return { stdout: `go version ${overrides.goVersion ?? "go1.25.10"} linux/amd64\n` };
+			if (args[0] === "install") {
+				if (overrides.install) return overrides.install;
+				await writeFile(join(options.env.GOBIN!, EXE), "built gentle-ai");
+				return {};
+			}
+			if (args[0] === "list") return { stdout: JSON.stringify({ Path: GENTLE_AI_MAIN_MODULE, Version: version, Origin: { VCS: "git", Hash: overrides.origin ?? GENTLE_AI_SHA } }) };
+			if (args[0] === "version" && args[1] === "-m") return { stdout: `${args[2]}: go1.25.10\n\tpath\t${GENTLE_AI_MAIN_PACKAGE}\n\tmod\t${GENTLE_AI_MAIN_MODULE}\t${version}\th1:abc=\n\tbuild\tCGO_ENABLED=0\n` };
+		}
+		if (path.basename(command) === EXE && args[0] === "version") return { stdout: `gentle-ai ${version.slice(1)}\n` };
+		if (command === "pnpm") return args[0] === "root" ? { stdout: join(f.root, "pnpm", "global") } : {};
+		return new Error(`unexpected command ${command} ${args.join(" ")}`);
+	};
+	return { goDir, goPath, version, envs, handler };
+}
+
+function mainFetch() {
+	return fakeFetch({
+		[githubMainCommitUrl("zhalker/gslite")]: GSLITE_SHA,
+		[githubMainCommitUrl("Gentleman-Programming/gentle-ai")]: `${GENTLE_AI_SHA}\n`,
+	});
+}
+
+test("main upgrade installs GSLite main, builds Gentle AI main through the SumDB, registers it in GSLITE_HOME and records the channel", async (t) => {
+	const f = await upgradeFixture(t);
+	const { packageRoot, env } = await pnpmPackageRoot(f);
+	const go = await fakeGo(f);
+	const commands = fakeCommands(go.handler);
+	const fetch = mainFetch();
+	const result = await upgradeGslite({ layout: f.layout, channel: "main", packageRoot, env: { ...env, PATH: go.goDir, GOFLAGS: "-mod=mod" }, homeDir: f.userHome, fetchText: fetch.fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
+	const binary = join(f.home, "main", "gentle-ai", GENTLE_AI_SHA, EXE);
+	assert.deepEqual(fetch.calls, [
+		{ url: "https://api.github.com/repos/zhalker/gslite/commits/main", accept: "application/vnd.github.sha" },
+		{ url: "https://api.github.com/repos/Gentleman-Programming/gentle-ai/commits/main", accept: "application/vnd.github.sha" },
+	]);
+	const goExe = path.basename(go.goPath);
+	assert.deepEqual(commands.lines().filter((line) => !line.startsWith(EXE)).map((line) => line.replace(/ \S*\.staging-\S*/, " <staged>")), [
+		"pnpm --version",
+		`${goExe} version`,
+		`pnpm add -g github:zhalker/gslite#${GSLITE_SHA} --allow-build=@zhalker/gslite`,
+		`${goExe} install ${GENTLE_AI_MAIN_PACKAGE}@${GENTLE_AI_SHA}`,
+		`${goExe} list -m -json ${GENTLE_AI_MAIN_MODULE}@${GENTLE_AI_SHA}`,
+		`${goExe} version -m <staged>`,
+	]);
+	assert.ok(commands.lines().includes(`${EXE} version`));
+	assert.deepEqual(result, {
+		channel: "main",
+		lines: [
+			`GSLite main ${GSLITE_SHA.slice(0, 12)} installed with pnpm`,
+			`Gentle AI main ${GENTLE_AI_SHA.slice(0, 12)} (${go.version}) built and registered at ${binary}`,
+		],
+	});
+	assert.equal(await readFile(binary, "utf8"), "built gentle-ai");
+	assert.equal(await readFile(f.registration, "utf8"), registrationText(binary));
+	assert.equal(await readFile(f.channelFile, "utf8"), `{"schema":"gslite.channel/v1","channel":"main","gsliteCommit":"${GSLITE_SHA}","gentleAiCommit":"${GENTLE_AI_SHA}"}\n`);
+	assert.equal(await exists(join(f.home, "main", ".build")), false, "the build directory is cleaned");
+	assert.deepEqual((await readdir(join(f.home, "main", "gentle-ai"))).sort(), [GENTLE_AI_SHA]);
+	for (const sealed of go.envs) {
+		assert.equal(sealed.GOFLAGS, "");
+		assert.equal(sealed.GOPROXY, "https://proxy.golang.org");
+		assert.equal(sealed.GOSUMDB, "sum.golang.org");
+		assert.equal(sealed.CGO_ENABLED, "0");
+		assert.equal(sealed.PNPM_HOME, undefined);
+		assert.equal(sealed.PATH!.split(path.delimiter)[0], go.goDir);
+	}
+	const build = go.envs.find((sealed) => sealed.GOBIN?.startsWith(join(f.home, "main", ".build")));
+	assert.ok(build, "the build runs in <GSLITE_HOME>/main/.build");
+});
+
+test("main upgrade at the latest commits does nothing", async (t) => {
+	const f = await upgradeFixture(t);
+	await writeFile(f.channelFile, gsliteChannelText({ channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: GENTLE_AI_SHA }));
+	const commands = fakeCommands((command) => assert.fail(`must not run ${command}`));
+	const result = await upgradeGslite({ layout: f.layout, channel: "main", packageRoot: f.root, env: {}, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
+	assert.deepEqual(result, { channel: "main", lines: [`already at the latest main (GSLite ${GSLITE_SHA.slice(0, 12)}, Gentle AI ${GENTLE_AI_SHA.slice(0, 12)}); nothing changed`] });
+	assert.equal(await exists(join(f.home, "main")), false);
+});
+
+test("main upgrade fails closed on a malformed channel state before any network access", async (t) => {
+	const f = await upgradeFixture(t);
+	await writeFile(f.channelFile, '{"schema":"gslite.channel/v1","channel":"nightly"}');
+	await assert.rejects(upgradeGslite({ layout: f.layout, channel: "main", packageRoot: f.root, env: {}, homeDir: f.userHome, fetchText: forbiddenFetch, runCommand: fakeCommands(() => assert.fail("must not run")).runCommand, tempDir: f.tempDir }),
+		/channel\.json must record channel "release", or channel "main" .*; fix or delete it/);
+	assert.equal(await readFile(f.channelFile, "utf8"), '{"schema":"gslite.channel/v1","channel":"nightly"}', "the malformed state is left for the user");
+	assert.equal(await exists(join(f.home, "main")), false);
+});
+
+test("main upgrade rebuilds only Gentle AI when GSLite main is already installed", async (t) => {
+	const f = await upgradeFixture(t);
+	await writeFile(f.channelFile, gsliteChannelText({ channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: OTHER_SHA }));
+	const go = await fakeGo(f);
+	const commands = fakeCommands(go.handler);
+	const result = await upgradeGslite({ layout: f.layout, channel: "main", packageRoot: f.root, env: { PATH: go.goDir }, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
+	assert.equal(commands.lines().some((line) => line.startsWith("pnpm") || line.startsWith("npm")), false);
+	assert.equal(result.lines[0], `GSLite main ${GSLITE_SHA.slice(0, 12)} is already installed`);
+	assert.deepEqual(readGsliteChannelState(f.home), { channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: GENTLE_AI_SHA });
+});
+
+test("main upgrade installs GSLite main without rebuilding an already current Gentle AI main", async (t) => {
+	const f = await upgradeFixture(t);
+	const { packageRoot, env } = await pnpmPackageRoot(f);
+	await writeFile(f.channelFile, gsliteChannelText({ channel: "main", gsliteCommit: OTHER_SHA, gentleAiCommit: GENTLE_AI_SHA }));
+	const commands = fakeCommands((command, args) => {
+		if (command === "pnpm" && args[0] === "--version") return {};
+		if (command === "pnpm" && args[0] === "add") return {};
+		assert.fail(`must not build Gentle AI: ${command} ${args.join(" ")}`);
+	});
+	const result = await upgradeGslite({ layout: f.layout, channel: "main", packageRoot, env, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
+	assert.deepEqual(result.lines, [`GSLite main ${GSLITE_SHA.slice(0, 12)} installed with pnpm`, `Gentle AI main ${GENTLE_AI_SHA.slice(0, 12)} is already current`]);
+	assert.deepEqual(readGsliteChannelState(f.home), { channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: GENTLE_AI_SHA });
+});
+
+test("main upgrade reports GSLite updated but Gentle AI not when the build fails, recording nothing", async (t) => {
+	for (const failure of [{ install: { code: 1, stderr: "verifying module: checksum mismatch\nSECURITY ERROR" } }, { origin: OTHER_SHA }]) {
+		const f = await upgradeFixture(t);
+		const { packageRoot, env } = await pnpmPackageRoot(f);
+		const go = await fakeGo(f, failure);
+		const commands = fakeCommands(go.handler);
+		await assert.rejects(upgradeGslite({ layout: f.layout, channel: "main", packageRoot, env: { ...env, PATH: go.goDir }, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir }),
+			new RegExp(`^Error: GSLite was updated to main ${GSLITE_SHA.slice(0, 12)} but Gentle AI was not: .*\\. Rerun 'gslite upgrade --channel main' to retry the Gentle AI build\\.$`, "s"));
+		assert.ok(commands.lines().includes(`pnpm add -g github:zhalker/gslite#${GSLITE_SHA} --allow-build=@zhalker/gslite`));
+		assert.equal(await exists(f.channelFile), false, "no channel state");
+		assert.equal(await exists(f.registration), false, "no override");
+		assert.equal(await exists(join(f.home, "main", ".build")), false);
+		assert.deepEqual(await readdir(join(f.home, "main", "gentle-ai")), [], "nothing unverified is published");
+	}
+});
+
+test("main upgrade requires Go 1.25.10 or newer on PATH before installing anything", async (t) => {
+	for (const [goVersion, onPath, expected] of [[undefined, false, /needs Go 1\.25\.10 or newer on PATH; install Go and rerun 'gslite upgrade --channel main'\. Nothing was changed\.$/], ["go1.25.9", true, /needs Go 1\.25\.10 or newer on PATH; found "go version go1\.25\.9 linux\/amd64" at .*\. Nothing was changed\.$/]] as const) {
+		const f = await upgradeFixture(t);
+		const { packageRoot, env } = await pnpmPackageRoot(f);
+		const go = await fakeGo(f, { goVersion });
+		const commands = fakeCommands(go.handler);
+		await assert.rejects(upgradeGslite({ layout: f.layout, channel: "main", packageRoot, env: { ...env, PATH: onPath ? go.goDir : "" }, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir }), expected);
+		assert.equal(commands.lines().some((line) => line.startsWith("pnpm add")), false);
+		assert.equal(await exists(f.channelFile), false);
+	}
+});
+
+test("buildGentleAiMain rejects a binary that reports another version and publishes nothing", async (t) => {
+	const f = await upgradeFixture(t);
+	const go = await fakeGo(f);
+	const commands = fakeCommands((command, args, options) => (path.basename(command) === EXE ? { stdout: "gentle-ai dev\n" } : go.handler(command, args, options)));
+	await assert.rejects(buildGentleAiMain({ home: f.home, commit: GENTLE_AI_SHA, goPath: go.goPath, platform: process.platform, env: {}, runCommand: commands.runCommand }),
+		/the built binary reported "gentle-ai dev"; expected "gentle-ai 5\.4\.0-0\.20261215000000-bbbbbbbbbbbb"/);
+	assert.deepEqual(await readdir(join(f.home, "main", "gentle-ai")), []);
+	assert.equal(await exists(join(f.home, "main", ".build")), false);
 });

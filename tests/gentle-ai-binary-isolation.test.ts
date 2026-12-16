@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
-import { bundledGentleAiPaths, gentleAiIsolationEnv } from "../lib/gentle-ai-binary.ts";
+import { bundledGentleAiPaths, gentleAiDevBinaryRegistrationPath, gentleAiIsolationEnv } from "../lib/gentle-ai-binary.ts";
 import { resetRunningBundledPrefixForTesting, runningBundledPrefix } from "../lib/gentle-shell-bundled.ts";
 import { engramPinVersion } from "../scripts/installer-downloads.mjs";
 
@@ -132,4 +132,21 @@ test("a kept, marked version that current no longer names is still bundled for i
 	const env = { GENTLE_SHELL_PREFIX: prefix };
 	assert.equal(runningBundledPrefix(env, { packageRoot }), prefix);
 	assert.equal(gentleAiIsolationEnv(env, { packageRoot }).GENTLE_AI_HOME, join(prefix, "gentle-ai"));
+});
+
+// The standalone `gslite` command (absolute GSLITE_HOME plus its config folder
+// as the marker) keeps its dev-binary registration in that folder, so the main
+// channel never touches the user's Pi registration. Without both, unchanged.
+test("gentleAiDevBinaryRegistrationPath uses the GSLite config folder only with an absolute GSLITE_HOME and marker", () => {
+	const home = join(tmpdir(), "os-home");
+	const gsliteHome = join(tmpdir(), "gslite-home");
+	const marker = join(gsliteHome, "gentle-ai");
+	const at = (env: Record<string, string>) => gentleAiDevBinaryRegistrationPath({ env, home });
+	assert.equal(at({ GSLITE_HOME: gsliteHome, GENTLE_SHELL_CONFIG_HOME: marker }), join(marker, "dev-binary.json"));
+	assert.equal(at({ GSLITE_HOME: gsliteHome, GENTLE_SHELL_CONFIG_HOME: marker, GENTLE_PI_CONFIG_HOME: join(home, "explicit") }), join(marker, "dev-binary.json"), "the user's GENTLE_PI_CONFIG_HOME is not GSLite's");
+	assert.equal(at({ GENTLE_SHELL_CONFIG_HOME: marker }), join(home, ".pi", "gentle-ai", "dev-binary.json"), "a marker alone keeps the Pi default");
+	assert.equal(at({ GSLITE_HOME: gsliteHome }), join(home, ".pi", "gentle-ai", "dev-binary.json"));
+	assert.equal(at({ GSLITE_HOME: "relative", GENTLE_SHELL_CONFIG_HOME: marker }), join(home, ".pi", "gentle-ai", "dev-binary.json"));
+	assert.equal(at({ GSLITE_HOME: gsliteHome, GENTLE_SHELL_CONFIG_HOME: "relative" }), join(home, ".pi", "gentle-ai", "dev-binary.json"));
+	assert.equal(at({ GENTLE_PI_CONFIG_HOME: join(home, "explicit") }), join(home, "explicit", "dev-binary.json"));
 });
