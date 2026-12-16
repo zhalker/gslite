@@ -152,6 +152,8 @@ test("leading home flags select the home and pass the remaining arguments throug
 	assert.deepEqual(parseGsliteArgs(["--home", abs]), { kind: "run", args: [], home: { mode: "path", dir: abs } });
 	assert.deepEqual(parseGsliteArgs([`--home=${abs}`, "--mode", "rpc"]), { kind: "run", args: ["--mode", "rpc"], home: { mode: "path", dir: abs } });
 	assert.deepEqual(parseGsliteArgs(["--home", "D:\\agent"], path.win32), { kind: "run", args: [], home: { mode: "path", dir: "D:\\agent" } });
+	assert.deepEqual(parseGsliteArgs(["--home", "/work/agent "]), { kind: "run", args: [], home: { mode: "path", dir: "/work/agent " } });
+	assert.deepEqual(parseGsliteArgs(["--home=/work/agent "]), { kind: "run", args: [], home: { mode: "path", dir: "/work/agent " } });
 	assert.deepEqual(parseGsliteArgs(["--link", "--version"]), { kind: "version", home: { mode: "link" } });
 	assert.deepEqual(parseGsliteArgs(["--link", "--help"]), { kind: "help", home: { mode: "link" } });
 	assert.deepEqual(parseGsliteArgs(["--link", "setup"]), { kind: "setup", home: { mode: "link" } });
@@ -360,11 +362,15 @@ function memoryFs(initial: Record<string, string | MemoryEntry> = {}, options: {
 	const fs: GsliteImportFs = {
 		canonicalPath: (p) => options.canonical?.(p) ?? p,
 		entryKind: (p): GsliteEntryKind => entries.get(p)?.kind ?? "missing",
-		readFile: (p) => {
+			readFile: (p) => {
 			check("read", p);
 			const entry = entries.get(p);
 			if (entry?.kind !== "file") throw new Error(`ENOENT: ${p}`);
 			return entry.text;
+		},
+		checkReadable: (p) => {
+			check("read", p);
+			if (entries.get(p)?.kind !== "file") throw new Error(`ENOENT: ${p}`);
 		},
 		copyFile: (source, target, mode) => {
 			check("copy", target);
@@ -415,7 +421,7 @@ function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHo
 const forbiddenImport = (): never => assert.fail("must not touch the import filesystem");
 const forbidden = {
 	writeHomePreference: async () => { assert.fail("must not persist the home mode"); },
-	importFs: { canonicalPath: forbiddenImport, entryKind: forbiddenImport, readFile: forbiddenImport, copyFile: forbiddenImport, writeFileAtomic: forbiddenImport } satisfies GsliteImportFs,
+	importFs: { canonicalPath: forbiddenImport, entryKind: forbiddenImport, readFile: forbiddenImport, checkReadable: forbiddenImport, copyFile: forbiddenImport, writeFileAtomic: forbiddenImport } satisfies GsliteImportFs,
 	prepareLayout: async () => { assert.fail("must not prepare the home"); },
 	ensurePiRust: async (): Promise<string> => { assert.fail("must not provision pi-rust"); },
 	upgradePiRust: async (): Promise<never> => { assert.fail("must not upgrade pi-rust"); },
@@ -915,6 +921,12 @@ test("home import-pi reports a failed item, exits 1 and keeps items already copi
 	assert.equal(failRead.code, 1);
 	assert.equal(failRead.out.split("\n")[3], "  settings.json: failed: EACCES: settings");
 	assert.deepEqual(failRead.ops, []);
+
+	// Dry-run validates copy sources too: an unreadable credential file is failed, not reported as copyable.
+	const failDrySource = await runImport(fullSource, { fail: (op, p) => (op === "read" && p === src("auth.json") ? new Error("EACCES: credentials") : undefined) }, ["home", "import-pi", "--dry-run"]);
+	assert.equal(failDrySource.code, 1);
+	assert.match(failDrySource.out, /auth\.json: failed: EACCES: credentials/);
+	assert.deepEqual(failDrySource.ops, []);
 });
 
 // ---- process-level wiring and overrides ----
@@ -1191,12 +1203,14 @@ test("bin/gslite.mjs home import-pi merges missing default keys, keeps existing 
 	await writeFile(join(piHome, "settings.json"), JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-x", defaultThinkingLevel: "high", theme: "dark" }));
 	await writeFile(join(target, "auth.json"), "mine");
 	await writeFile(join(target, "settings.json"), "{\"defaultModel\":\"mine\",\"theme\":\"light\"}\n");
+	if (process.platform !== "win32") await chmod(join(target, "settings.json"), 0o664);
 
 	const merged = run("--isolated", "home", "import-pi");
 	assert.equal(merged.status, 0, merged.stderr);
 	assert.equal(merged.stdout, report(["auth.json: already present, kept", "mcp.json: not found", "settings.json: copied defaultProvider, defaultThinkingLevel"], "1 copied, 1 kept, 1 not found, 0 skipped, 0 failed", false, piHome, target));
 	assert.equal(await readFile(join(target, "auth.json"), "utf8"), "mine");
 	assert.deepEqual(JSON.parse(await readFile(join(target, "settings.json"), "utf8")), { defaultModel: "mine", theme: "light", defaultProvider: "anthropic", defaultThinkingLevel: "high" });
+	if (process.platform !== "win32") assert.equal((await stat(join(target, "settings.json"))).mode & 0o777, 0o664, "the existing settings mode survives replacement");
 	assert.deepEqual((await readdir(target)).sort(), ["auth.json", "settings.json"], "no temp file is left behind");
 	assert.deepEqual(await readdir(home), ["agent"]);
 
@@ -1229,6 +1243,34 @@ test("bin/gslite.mjs home link cleans its temp file when config replacement fail
 	assert.equal(result.status, 1);
 	assert.match(result.stderr, /^gslite: /);
 	assert.deepEqual((await readdir(home)).filter((name) => name.includes(".tmp")), []);
+});
+
+test("bin/gslite.mjs warns and falls back when config.json is unreadable", { skip: process.platform === "win32" }, async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const home = join(dir, "home");
+	await mkdir(home, { recursive: true });
+	const config = join(home, "config.json");
+	await writeFile(config, "{\"home\":\"link\"}\n");
+	await chmod(config, 0o000);
+	try {
+		const result = spawnSync(process.execPath, [bin, "home"], { env: { ...process.env, GSLITE_HOME: home }, encoding: "utf8" });
+		assert.equal(result.status, 0, result.stderr);
+		assert.match(result.stderr, /^gslite: could not read saved home preference \(.+\); using isolated home\n$/);
+		assert.equal(result.stdout, `isolated ${join(home, "agent")}\n`);
+	} finally {
+		await chmod(config, 0o600);
+	}
+});
+
+test("bin/gslite.mjs treats a non-regular config.json as no preference", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const home = join(dir, "home");
+	await mkdir(join(home, "config.json"), { recursive: true });
+	const result = spawnSync(process.execPath, [bin, "home"], { env: { ...process.env, GSLITE_HOME: home }, encoding: "utf8" });
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stdout, `isolated ${join(home, "agent")}\n`);
 });
 
 test("bin/gslite.mjs version reports the managed runtime launch would use", async (t) => {

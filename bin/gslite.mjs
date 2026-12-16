@@ -5,7 +5,7 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,24 +23,53 @@ function prepareLayout(layout) {
 	for (const dir of gsliteOwnedDirs(layout)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
-// A missing or unreadable config.json is no preference.
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
+
+// Missing, non-regular or malformed config.json is no preference; genuine I/O
+// errors propagate so the runner can warn before falling back to isolated.
 function readHomePreference(home) {
-	let text;
+	const path = gsliteConfigPath(home);
+	let stats;
 	try {
-		text = readFileSync(gsliteConfigPath(home), "utf8");
-	} catch {
-		return undefined;
+		stats = lstatSync(path);
+	} catch (error) {
+		if (error?.code === "ENOENT") return undefined;
+		throw error;
 	}
-	return parseGsliteConfig(text);
+	if (!stats.isFile()) return undefined;
+	let fd;
+	try {
+		fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ELOOP") return undefined;
+		throw error;
+	}
+	try {
+		if (!fstatSync(fd).isFile()) return undefined;
+		return parseGsliteConfig(readFileSync(fd, "utf8"));
+	} finally {
+		closeSync(fd);
+	}
 }
 
 // Atomic replace: a temp file beside the target, then rename.
 function writeFileAtomic(target, text, mode) {
 	const temp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+	let fd;
 	try {
-		writeFileSync(temp, text, { mode, flag: "wx" });
+		fd = openSync(temp, "wx", mode);
+		writeFileSync(fd, text);
+		if (process.platform !== "win32") fchmodSync(fd, mode);
+		closeSync(fd);
+		fd = undefined;
 		renameSync(temp, target);
 	} catch (error) {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
 		try {
 			unlinkSync(temp);
 		} catch {}
@@ -56,8 +85,6 @@ function writeHomePreference(home, mode) {
 
 // ---- home import-pi: source reads never follow a symlink, copies never overwrite ----
 
-const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
-
 function entryKind(path) {
 	try {
 		return lstatSync(path).isFile() ? "file" : "other";
@@ -68,7 +95,7 @@ function entryKind(path) {
 }
 
 function readRegularFile(path) {
-	const fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW);
+	const fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	try {
 		const stats = fstatSync(fd);
 		if (!stats.isFile()) throw new Error(`${path} is not a regular file`);
@@ -78,23 +105,38 @@ function readRegularFile(path) {
 	}
 }
 
+function checkRegularFile(path) {
+	const fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	try {
+		if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`);
+	} finally {
+		closeSync(fd);
+	}
+}
+
 function copyImportFile(source, target, mode) {
 	const { data, mode: sourceMode } = readRegularFile(source);
 	const fileMode = mode === "private" ? 0o600 : sourceMode;
 	mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-	const fd = openSync(target, "wx", fileMode);
-	let written = false;
+	const temp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+	let fd;
 	try {
+		fd = openSync(temp, "wx", fileMode);
 		writeFileSync(fd, data);
 		if (process.platform !== "win32") fchmodSync(fd, fileMode);
-		written = true;
-	} finally {
 		closeSync(fd);
-		if (!written) {
+		fd = undefined;
+		// Fails with EEXIST instead of replacing a target that appeared concurrently.
+		linkSync(temp, target);
+	} finally {
+		if (fd !== undefined) {
 			try {
-				unlinkSync(target);
+				closeSync(fd);
 			} catch {}
 		}
+		try {
+			unlinkSync(temp);
+		} catch {}
 	}
 }
 
@@ -135,6 +177,7 @@ const importFs = {
 	canonicalPath,
 	entryKind,
 	readFile: (path) => readRegularFile(path).data.toString("utf8"),
+	checkReadable: checkRegularFile,
 	copyFile: copyImportFile,
 	writeFileAtomic: writeImportFileAtomic,
 };

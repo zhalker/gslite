@@ -131,6 +131,8 @@ export const PI_IMPORT_SETTINGS_KEYS = ["defaultProvider", "defaultModel", "defa
 
 
 
+
+
 function importFile(name        , mode                        , source        , target        , fs                , dryRun         , path            )               {
 	const from = path.join(source, name);
 	const to = path.join(target, name);
@@ -139,7 +141,8 @@ function importFile(name        , mode                        , source        , 
 		const kind = fs.entryKind(from);
 		if (kind === "missing") return { name, status: "not-found" };
 		if (kind !== "file") return { name, status: "skipped", detail: "source is not a regular file" };
-		if (!dryRun) fs.copyFile(from, to, mode);
+		if (dryRun) fs.checkReadable(from);
+		else fs.copyFile(from, to, mode);
 		return { name, status: "copied" };
 	} catch (error) {
 		return { name, status: "failed", detail: message(error) };
@@ -295,10 +298,10 @@ function parseHomeFlags(argv                   , path                           
 		if (arg !== "--link" && arg !== "--isolated" && !isPath) break;
 		if (home) return { error: HOME_FLAG_CONFLICT };
 		if (isPath) {
-			const dir = (arg === "--home" ? argv[++index] : arg.slice("--home=".length))?.trim();
-			if (!dir) return { error: HOME_FLAG_MISSING };
-			if (!path.isAbsolute(dir)) return { error: `--home must be an absolute path (got ${JSON.stringify(dir)})` };
-			home = { mode: "path", dir };
+			const raw = arg === "--home" ? argv[++index] : arg.slice("--home=".length);
+			if (!raw || raw.trim() === "") return { error: HOME_FLAG_MISSING };
+			if (!path.isAbsolute(raw)) return { error: `--home must be an absolute path (got ${JSON.stringify(raw)})` };
+			home = { mode: "path", dir: raw };
 		} else home = arg === "--link" ? { mode: "link" } : { mode: "isolated" };
 		index += 1;
 	}

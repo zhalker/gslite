@@ -116,6 +116,8 @@ export interface GsliteImportFs {
 	canonicalPath(path: string): string;
 	entryKind(path: string): GsliteEntryKind;
 	readFile(path: string): string;
+	// Opens the source without following symlinks and verifies it is a regular file.
+	checkReadable(path: string): void;
 	// `private` creates the copy with mode 0600; `preserve` keeps the source mode.
 	copyFile(source: string, target: string, mode: "private" | "preserve"): void;
 	// Temp file plus rename.
@@ -138,7 +140,8 @@ function importFile(name: string, mode: "private" | "preserve", source: string, 
 		const kind = fs.entryKind(from);
 		if (kind === "missing") return { name, status: "not-found" };
 		if (kind !== "file") return { name, status: "skipped", detail: "source is not a regular file" };
-		if (!dryRun) fs.copyFile(from, to, mode);
+		if (dryRun) fs.checkReadable(from);
+		else fs.copyFile(from, to, mode);
 		return { name, status: "copied" };
 	} catch (error) {
 		return { name, status: "failed", detail: message(error) };
@@ -294,10 +297,10 @@ function parseHomeFlags(argv: readonly string[], path: Pick<PathFlavor, "isAbsol
 		if (arg !== "--link" && arg !== "--isolated" && !isPath) break;
 		if (home) return { error: HOME_FLAG_CONFLICT };
 		if (isPath) {
-			const dir = (arg === "--home" ? argv[++index] : arg.slice("--home=".length))?.trim();
-			if (!dir) return { error: HOME_FLAG_MISSING };
-			if (!path.isAbsolute(dir)) return { error: `--home must be an absolute path (got ${JSON.stringify(dir)})` };
-			home = { mode: "path", dir };
+			const raw = arg === "--home" ? argv[++index] : arg.slice("--home=".length);
+			if (!raw || raw.trim() === "") return { error: HOME_FLAG_MISSING };
+			if (!path.isAbsolute(raw)) return { error: `--home must be an absolute path (got ${JSON.stringify(raw)})` };
+			home = { mode: "path", dir: raw };
 		} else home = arg === "--link" ? { mode: "link" } : { mode: "isolated" };
 		index += 1;
 	}

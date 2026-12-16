@@ -46,7 +46,7 @@ gslite setup
 
 `gslite --help` prints the launcher options and `gslite --version` prints both versions without downloading the runtime. If provisioning fails, rerun `gslite` with network access or point `GSLITE_PI_RUST_BIN` to an existing absolute pi-rust binary for development.
 
-The launcher starts pi-rust with the GSLite package extensions injected and installed extension discovery enabled, so delegated subagents inherit the same package and binary plus the extensions installed in the isolated agent home. Extensions run with `PI_EXTENSION_RUNTIME=node` by default because GSLite uses Node APIs; an explicit `PI_EXTENSION_RUNTIME` value is preserved.
+The launcher starts pi-rust with the GSLite package extensions injected and installed extension discovery enabled, so delegated subagents inherit the same package and binary plus the extensions installed in the selected agent home. Extensions run with `PI_EXTENSION_RUNTIME=node` by default because GSLite uses Node APIs; an explicit `PI_EXTENSION_RUNTIME` value is preserved.
 
 ## Home modes and Pi sessions
 
@@ -57,7 +57,7 @@ gslite --link
 gslite --link --session <id-or-path>
 ```
 
-`--link` resolves the user's Pi agent home from `GENTLE_SHELL_USER_PI_HOME`, then `PI_CODING_AGENT_DIR`, then `~/.pi/agent`. It never auto-provisions that home and never writes its settings or theme. The GSLite runtime and configuration stay under `<GSLITE_HOME>` (`~/.gslite` by default). `--isolated` explicitly selects the isolated home, and `--home <absolute-dir>` uses a custom agent home. These leading flags are mutually exclusive; a flag overrides a saved preference for that run only.
+`--link` resolves the user's Pi agent home from `GENTLE_SHELL_USER_PI_HOME`, then `PI_CODING_AGENT_DIR`, then `~/.pi/agent`. The GSLite launcher never auto-provisions that home or modifies its settings/theme on its own; pi-rust sessions (including session files and MCP caches) and explicit package/extension commands you run against the linked home write there as Pi normally does. The GSLite runtime and configuration stay under `<GSLITE_HOME>` (`~/.gslite` by default). `--isolated` explicitly selects the isolated home, and `--home <absolute-dir>` uses a custom agent home. These leading flags are mutually exclusive; a flag overrides a saved preference for that run only.
 
 Persist the default home mode and inspect the effective selection:
 
@@ -74,6 +74,11 @@ To copy Pi sign-ins into a separate isolated home instead of sharing Pi's home:
 ```sh
 gslite home import-pi --dry-run
 gslite home import-pi
+
+# launch the isolated home that received the import
+gslite --isolated
+# or make the isolated home the permanent default
+gslite home isolated
 ```
 
 `home import-pi` reads the resolved Pi home and targets the isolated `<GSLITE_HOME>/agent` home. It copies only the Pi credential store (created with private permissions), the MCP configuration file (preserving its mode), and the missing `defaultProvider`, `defaultModel`, and `defaultThinkingLevel` keys from Pi settings. Existing target files and keys are never overwritten. It never copies sessions, packages, extensions, caches, or project context files, never follows symlinks, and never writes to the source Pi home. The command refuses when the source and target resolve to the same or overlapping directories, supports `--dry-run` without writing anything, and reports each item and a summary.
