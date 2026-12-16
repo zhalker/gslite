@@ -1790,9 +1790,9 @@ const forbiddenFetch: UpgradeFetchText = async (url) => assert.fail(`must not fe
 
 type CommandHandler = (command: string, args: readonly string[], options: UpgradeCommandOptions) => Partial<UpgradeCommandResult> | Error | Promise<Partial<UpgradeCommandResult> | Error>;
 function fakeCommands(handler: CommandHandler) {
-	const calls: { line: string; options: UpgradeCommandOptions }[] = [];
+	const calls: { command: string; args: readonly string[]; line: string; options: UpgradeCommandOptions }[] = [];
 	const runCommand = async (command: string, args: readonly string[], options: UpgradeCommandOptions): Promise<UpgradeCommandResult> => {
-		calls.push({ line: [path.basename(command), ...args].join(" "), options });
+		calls.push({ command, args, line: [path.basename(command), ...args].join(" "), options });
 		const answer = await handler(command, args, options);
 		if (answer instanceof Error) throw answer;
 		return { code: 0, stdout: "", stderr: "", ...answer };
@@ -1922,8 +1922,8 @@ test("release upgrade reinstalls with pnpm from a temp dir, removes only the GSL
 		channel: "release",
 		lines: [
 			"GSLite upgraded to @zhalker/gslite@1.2.3 with pnpm (release channel, from the npm registry)",
-			`the package postinstall provisions its pinned Gentle AI (not verified: the installed package was not found under ${join(f.root, "pnpm", "global")})`,
 			"removed the main-channel Gentle AI override; the pinned Gentle AI is active again",
+			`the package postinstall provisions its pinned Gentle AI (not verified: the installed package was not found under ${join(f.root, "pnpm", "global")})`,
 		],
 	});
 	assert.equal(await exists(f.registration), false);
@@ -1945,17 +1945,32 @@ test("release upgrade with npm verifies the postinstall Gentle AI and keeps a fo
 	const commands = fakeCommands((command, args) => (args[0] === "root" ? { stdout: `${npmRoot}\n` } : {}));
 	const run = () => upgradeGslite({ layout: f.layout, channel: "release", packageRoot, env: { PATH: "" }, homeDir: f.userHome, fetchText: fetch.fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
 	await assert.rejects(run(), /^Error: GSLite was installed, but its postinstall did not provision Gentle AI v5\.3\.0 at .*Unset GENTLE_PI_SKIP_GENTLE_AI_INSTALL if it is set, then run 'node scripts\/install-gentle-ai\.mjs' from /);
-	assert.equal(await exists(f.channelFile), false, "a failed postinstall records no channel");
+	assert.equal(await readFile(f.channelFile, "utf8"), '{"schema":"gslite.channel/v1","channel":"release"}\n', "the release state is finalized before the postinstall check throws");
 	await mkdir(path.dirname(pinned), { recursive: true });
 	await writeFile(pinned, "pinned");
 	const result = await run();
 	assert.ok(commands.lines().includes("npm install -g github:zhalker/gslite#v1.2.4"));
 	assert.deepEqual(result.lines, [
 		"GSLite upgraded to github:zhalker/gslite#v1.2.4 with npm (release channel, from the GitHub latest release)",
-		`Gentle AI v5.3.0 provisioned by the package postinstall at ${pinned}`,
 		`kept the dev-binary registration at ${f.registration}: it was not created by the main channel`,
+		`Gentle AI v5.3.0 provisioned by the package postinstall at ${pinned}`,
 	]);
 	assert.equal(await readFile(f.registration, "utf8"), registrationText(foreign));
+	assert.equal(await readFile(f.channelFile, "utf8"), '{"schema":"gslite.channel/v1","channel":"release"}\n');
+});
+
+test("release upgrade removes the owned main override and records release before a failing postinstall check", async (t) => {
+	const f = await upgradeFixture(t);
+	const npmRoot = join(f.root, "npm-global");
+	const packageRoot = join(npmRoot, "@zhalker", "gslite");
+	await mkdir(join(packageRoot, "scripts"), { recursive: true });
+	await writeFile(join(packageRoot, "scripts", "gentle-ai-installer.mjs"), 'export const INSTALLER_VERSION = "5.3.0";\n');
+	await writeFile(f.registration, registrationText(join(f.home, "main", "gentle-ai", OTHER_SHA, EXE)));
+	const fetch = fakeFetch({ [GSLITE_NPM_LATEST_URL]: JSON.stringify({ version: "1.2.3" }) });
+	const commands = fakeCommands((command, args) => (args[0] === "root" ? { stdout: `${npmRoot}\n` } : {}));
+	await assert.rejects(upgradeGslite({ layout: f.layout, channel: "release", packageRoot, env: { PATH: "" }, homeDir: f.userHome, fetchText: fetch.fetchText, runCommand: commands.runCommand, tempDir: f.tempDir }),
+		/GSLite was installed, but its postinstall did not provision Gentle AI/);
+	assert.equal(await exists(f.registration), false, "the owned override is removed before the check throws");
 	assert.equal(await readFile(f.channelFile, "utf8"), '{"schema":"gslite.channel/v1","channel":"release"}\n');
 });
 
@@ -1999,10 +2014,22 @@ test("removeOwnedMainOverride leaves a missing or malformed registration alone",
 	assert.equal(await exists(f.registration), false);
 });
 
-test("Go helpers find go on PATH, parse only stable versions and seal the build environment", () => {
+test("Go helpers find go on PATH through symlinks, parse only stable versions and seal the build environment", async (t) => {
 	const dir = path.resolve("/tools/go/bin");
 	const goFile = path.join(dir, process.platform === "win32" ? "go.exe" : "go");
 	assert.equal(findExecutableOnPath("go", { Path: ["relative", dir].join(path.delimiter) }, process.platform, (p) => p === goFile), goFile);
+	const root = await tempDir(t);
+	const realGo = join(root, "real-go");
+	await writeFile(realGo, "go");
+	const binDir = join(root, "bin");
+	await mkdir(binDir);
+	try {
+		await symlink(realGo, join(binDir, process.platform === "win32" ? "go.exe" : "go"));
+		assert.equal(findExecutableOnPath("go", { PATH: binDir }, process.platform), join(binDir, process.platform === "win32" ? "go.exe" : "go"));
+	} catch (error) {
+		if (process.platform !== "win32") throw error;
+		t.skip(`symlink unavailable on this Windows host: ${error instanceof Error ? error.message : String(error)}`);
+	}
 	assert.equal(findExecutableOnPath("go", { PATH: "" }, process.platform, () => true), undefined);
 	assert.equal(parseGoVersionOutput("go version go1.25.10 windows/amd64\n"), "go1.25.10");
 	assert.equal(parseGoVersionOutput("go version go1.26rc1 linux/amd64"), undefined);
@@ -2070,7 +2097,10 @@ test("main upgrade installs GSLite main, builds Gentle AI main through the SumDB
 		{ url: "https://api.github.com/repos/Gentleman-Programming/gentle-ai/commits/main", accept: "application/vnd.github.sha" },
 	]);
 	const goExe = path.basename(go.goPath);
-	assert.deepEqual(commands.lines().filter((line) => !line.startsWith(EXE)).map((line) => line.replace(/ \S*\.staging-\S*/, " <staged>")), [
+	const normalized = commands.calls
+		.map((call) => [path.basename(call.command), ...call.args.map((arg) => arg.includes(".staging-") ? "<staged>" : arg)].join(" "))
+		.filter((line) => !line.startsWith(EXE));
+	assert.deepEqual(normalized, [
 		"pnpm --version",
 		`${goExe} version`,
 		`pnpm add -g github:zhalker/gslite#${GSLITE_SHA} --allow-build=@zhalker/gslite`,
@@ -2103,13 +2133,22 @@ test("main upgrade installs GSLite main, builds Gentle AI main through the SumDB
 	assert.ok(build, "the build runs in <GSLITE_HOME>/main/.build");
 });
 
-test("main upgrade at the latest commits does nothing", async (t) => {
+test("main upgrade at the latest commits still reinstalls GSLite main and keeps Gentle AI current", async (t) => {
 	const f = await upgradeFixture(t);
+	const { packageRoot, env } = await pnpmPackageRoot(f);
 	await writeFile(f.channelFile, gsliteChannelText({ channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: GENTLE_AI_SHA }));
-	const commands = fakeCommands((command) => assert.fail(`must not run ${command}`));
-	const result = await upgradeGslite({ layout: f.layout, channel: "main", packageRoot: f.root, env: {}, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
-	assert.deepEqual(result, { channel: "main", lines: [`already at the latest main (GSLite ${GSLITE_SHA.slice(0, 12)}, Gentle AI ${GENTLE_AI_SHA.slice(0, 12)}); nothing changed`] });
-	assert.equal(await exists(join(f.home, "main")), false);
+	const binary = join(f.home, "main", "gentle-ai", GENTLE_AI_SHA, EXE);
+	await mkdir(path.dirname(binary), { recursive: true });
+	await writeFile(binary, "built gentle-ai");
+	await writeFile(f.registration, registrationText(binary));
+	const commands = fakeCommands((command, args) => {
+		if (command === "pnpm" && (args[0] === "--version" || args[0] === "add")) return {};
+		assert.fail(`must not build Gentle AI: ${command} ${args.join(" ")}`);
+	});
+	const result = await upgradeGslite({ layout: f.layout, channel: "main", packageRoot, env, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
+	assert.deepEqual(result.lines, [`GSLite main ${GSLITE_SHA.slice(0, 12)} installed with pnpm`, `Gentle AI main ${GENTLE_AI_SHA.slice(0, 12)} is already current`]);
+	assert.ok(commands.lines().includes(`pnpm add -g github:zhalker/gslite#${GSLITE_SHA} --allow-build=@zhalker/gslite`));
+	assert.deepEqual(readGsliteChannelState(f.home), { channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: GENTLE_AI_SHA });
 });
 
 test("main upgrade fails closed on a malformed channel state before any network access", async (t) => {
@@ -2121,14 +2160,16 @@ test("main upgrade fails closed on a malformed channel state before any network 
 	assert.equal(await exists(join(f.home, "main")), false);
 });
 
-test("main upgrade rebuilds only Gentle AI when GSLite main is already installed", async (t) => {
+test("main upgrade reinstalls GSLite main and rebuilds Gentle AI when its commit changed", async (t) => {
 	const f = await upgradeFixture(t);
+	const { packageRoot, env } = await pnpmPackageRoot(f);
 	await writeFile(f.channelFile, gsliteChannelText({ channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: OTHER_SHA }));
 	const go = await fakeGo(f);
 	const commands = fakeCommands(go.handler);
-	const result = await upgradeGslite({ layout: f.layout, channel: "main", packageRoot: f.root, env: { PATH: go.goDir }, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
-	assert.equal(commands.lines().some((line) => line.startsWith("pnpm") || line.startsWith("npm")), false);
-	assert.equal(result.lines[0], `GSLite main ${GSLITE_SHA.slice(0, 12)} is already installed`);
+	const result = await upgradeGslite({ layout: f.layout, channel: "main", packageRoot, env: { ...env, PATH: go.goDir }, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
+	assert.ok(commands.lines().includes(`pnpm add -g github:zhalker/gslite#${GSLITE_SHA} --allow-build=@zhalker/gslite`));
+	assert.equal(result.lines[0], `GSLite main ${GSLITE_SHA.slice(0, 12)} installed with pnpm`);
+	assert.match(result.lines[1], /^Gentle AI main /);
 	assert.deepEqual(readGsliteChannelState(f.home), { channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: GENTLE_AI_SHA });
 });
 
@@ -2136,6 +2177,10 @@ test("main upgrade installs GSLite main without rebuilding an already current Ge
 	const f = await upgradeFixture(t);
 	const { packageRoot, env } = await pnpmPackageRoot(f);
 	await writeFile(f.channelFile, gsliteChannelText({ channel: "main", gsliteCommit: OTHER_SHA, gentleAiCommit: GENTLE_AI_SHA }));
+	const binary = join(f.home, "main", "gentle-ai", GENTLE_AI_SHA, EXE);
+	await mkdir(path.dirname(binary), { recursive: true });
+	await writeFile(binary, "built gentle-ai");
+	await writeFile(f.registration, registrationText(binary));
 	const commands = fakeCommands((command, args) => {
 		if (command === "pnpm" && args[0] === "--version") return {};
 		if (command === "pnpm" && args[0] === "add") return {};
@@ -2172,6 +2217,23 @@ test("main upgrade requires Go 1.25.10 or newer on PATH before installing anythi
 		assert.equal(commands.lines().some((line) => line.startsWith("pnpm add")), false);
 		assert.equal(await exists(f.channelFile), false);
 	}
+});
+
+test("buildGentleAiMain removes only its own build directory", async (t) => {
+	const f = await upgradeFixture(t);
+	const go = await fakeGo(f);
+	let sibling: string | undefined;
+	const commands = fakeCommands(async (command, args, options) => {
+		if (command === go.goPath && args[0] === "install") {
+			sibling = join(f.home, "main", ".build", "other-invocation");
+			await mkdir(sibling, { recursive: true });
+			await writeFile(join(sibling, "keep"), "other work");
+		}
+		return go.handler(command, args, options);
+	});
+	await buildGentleAiMain({ home: f.home, commit: GENTLE_AI_SHA, goPath: go.goPath, platform: process.platform, env: {}, runCommand: commands.runCommand });
+	assert.ok(sibling);
+	assert.equal(await readFile(join(sibling, "keep"), "utf8"), "other work", "another invocation's build directory survives");
 });
 
 test("buildGentleAiMain rejects a binary that reports another version and publishes nothing", async (t) => {

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, copyFileSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import {
@@ -364,6 +364,16 @@ function isRegularFile(path: string): boolean {
 	}
 }
 
+// PATH entries commonly hold symlinks (for example /usr/bin/go -> /opt/go).
+// Generated artifacts still use isRegularFile so a symlink is never published.
+function isDiscoverableFile(path: string): boolean {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+}
+
 // Best effort: npm (and a node_modules-style pnpm global root) put the package
 // at <root -g>/@zhalker/gslite. Where it is not found the postinstall result is
 // reported as unverified; where it is found the pinned binary must be there.
@@ -446,17 +456,17 @@ async function upgradeRelease(context: UpgradeContext): Promise<GsliteUpgradeRes
 	const target = await resolveLatestGsliteRelease(options.fetchText);
 	await installGslitePackage(context, owner, target.spec);
 	const lines = [`GSLite upgraded to ${target.spec} with ${owner} (release channel, from ${SOURCE_LABEL[target.source]})`];
-	lines.push(await verifyPostinstall(context, owner));
 	const override = removeOwnedMainOverride(options.layout, options.env, options.homeDir, platform);
 	if (override === "removed") lines.push("removed the main-channel Gentle AI override; the pinned Gentle AI is active again");
 	else if (override === "kept") lines.push(`kept the dev-binary registration at ${gentleAiDevBinaryRegistrationPath(gsliteDevBinaryEnvironment(options.layout, options.env, options.homeDir))}: it was not created by the main channel`);
 	writeGsliteChannelState(options.layout.home, { channel: "release" });
+	lines.push(await verifyPostinstall(context, owner));
 	return { channel: "release", lines };
 }
 
 // ---- main channel: Gentle AI from source through the Go SumDB ----
 
-export function findExecutableOnPath(name: string, env: Env, platform: string, isFile: (path: string) => boolean = isRegularFile): string | undefined {
+export function findExecutableOnPath(name: string, env: Env, platform: string, isFile: (path: string) => boolean = isDiscoverableFile): string | undefined {
 	const path = pathFor(platform);
 	const key = Object.keys(env).find((candidate) => candidate.toUpperCase() === "PATH");
 	const file = platform === "win32" ? `${name}.exe` : name;
@@ -567,8 +577,9 @@ export async function buildGentleAiMain(input: GentleAiMainBuildInput): Promise<
 	mkdirSync(buildRoot, { recursive: true, mode: 0o700 });
 	mkdirSync(binariesRoot, { recursive: true, mode: 0o700 });
 	let staging: string | undefined;
+	let buildDirectory: string | undefined;
 	try {
-		const buildDirectory = mkdtempSync(nodePath.join(buildRoot, "b-"));
+		buildDirectory = mkdtempSync(nodePath.join(buildRoot, "b-"));
 		const environment = sealedGoEnvironment(goPath, buildDirectory, platform, input.env);
 		for (const name of ["GOBIN", "GOPATH", "GOMODCACHE", "GOCACHE", "TEMP"]) mkdirSync(environment[name]!, { recursive: true, mode: 0o700 });
 		const go = (args: string[], timeoutMs: number) => runChecked(input.runCommand, goPath, args, { cwd: buildDirectory, env: environment, timeoutMs, shell: false }, `go ${args.join(" ")}`);
@@ -597,7 +608,29 @@ export async function buildGentleAiMain(input: GentleAiMainBuildInput): Promise<
 		return { binaryPath: nodePath.join(published, executable), version };
 	} finally {
 		if (staging !== undefined) rmSync(staging, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-		rmSync(buildRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+		if (buildDirectory !== undefined) rmSync(buildDirectory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+		try {
+			rmdirSync(buildRoot);
+		} catch {
+			// Another invocation still has its own build directory in buildRoot.
+		}
+	}
+}
+
+// Only a registration pointing at this home's existing main binary for the
+// resolved Gentle AI commit counts as current; stale or foreign paths rebuild.
+function mainOverrideCurrent(layout: GsliteLayout, env: Env, homeDir: string, commit: string, platform: string): boolean {
+	const expected = nodePath.join(gsliteMainBinariesDir(layout.home), commit, platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
+	const environment = gsliteDevBinaryEnvironment(layout, env, homeDir);
+	const registrationPath = gentleAiDevBinaryRegistrationPath(environment);
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(registrationPath, "utf8"));
+		const registered = isRecord(parsed) && typeof parsed.path === "string" ? parsed.path : undefined;
+		return registered !== undefined
+			&& comparable(pathFor(platform), registered, platform) === comparable(pathFor(platform), expected, platform)
+			&& isRegularFile(expected);
+	} catch {
+		return false;
 	}
 }
 
@@ -607,20 +640,17 @@ async function upgradeMain(context: UpgradeContext): Promise<GsliteUpgradeResult
 	options.log?.("resolving the latest GSLite and Gentle AI main commits");
 	const gsliteCommit = await resolveGithubMainCommit(options.fetchText, GSLITE_REPOSITORY);
 	const gentleAiCommit = await resolveGithubMainCommit(options.fetchText, GENTLE_AI_REPOSITORY);
-	if (state.channel === "main" && state.gsliteCommit === gsliteCommit && state.gentleAiCommit === gentleAiCommit) {
-		return { channel: "main", lines: [`already at the latest main (GSLite ${shortCommit(gsliteCommit)}, Gentle AI ${shortCommit(gentleAiCommit)}); nothing changed`] };
-	}
-	const installMain = !(state.channel === "main" && state.gsliteCommit === gsliteCommit);
-	const aiCurrent = state.channel === "main" && state.gentleAiCommit === gentleAiCommit;
-	const owner = installMain ? await detectInstallOwner(context) : undefined;
+	// channel.json is per-home while the GSLite package install is global, so the
+	// saved state is never proof that GSLite main is the installed package: always
+	// reinstall it. Gentle AI is skipped only when this home's registration
+	// already points at the existing binary for the resolved commit.
+	const aiCurrent = state.channel === "main" && state.gentleAiCommit === gentleAiCommit
+		&& mainOverrideCurrent(options.layout, options.env, options.homeDir, gentleAiCommit, platform);
+	const owner = await detectInstallOwner(context);
 	const goPath = aiCurrent ? undefined : await resolveGoToolchain(context);
 	const lines: string[] = [];
-	if (owner) {
-		await installGslitePackage(context, owner, `github:${GSLITE_REPOSITORY}#${gsliteCommit}`);
-		lines.push(`GSLite main ${shortCommit(gsliteCommit)} installed with ${owner}`);
-	} else {
-		lines.push(`GSLite main ${shortCommit(gsliteCommit)} is already installed`);
-	}
+	await installGslitePackage(context, owner, `github:${GSLITE_REPOSITORY}#${gsliteCommit}`);
+	lines.push(`GSLite main ${shortCommit(gsliteCommit)} installed with ${owner}`);
 	if (aiCurrent) {
 		lines.push(`Gentle AI main ${shortCommit(gentleAiCommit)} is already current`);
 	} else {
@@ -629,8 +659,7 @@ async function upgradeMain(context: UpgradeContext): Promise<GsliteUpgradeResult
 			built = await buildGentleAiMain({ home: options.layout.home, commit: gentleAiCommit, goPath: goPath!, platform, env: options.env, runCommand: options.runCommand, log: options.log });
 			registerGentleAiDevBinary(built.binaryPath, gsliteDevBinaryEnvironment(options.layout, options.env, options.homeDir), platform as NodeJS.Platform);
 		} catch (error) {
-			if (owner) throw new Error(`GSLite was updated to main ${shortCommit(gsliteCommit)} but Gentle AI was not: ${message(error)}. Rerun 'gslite upgrade --channel main' to retry the Gentle AI build.`);
-			throw new Error(`Gentle AI main ${shortCommit(gentleAiCommit)} was not installed: ${message(error)}. Rerun 'gslite upgrade --channel main' to retry.`);
+			throw new Error(`GSLite was updated to main ${shortCommit(gsliteCommit)} but Gentle AI was not: ${message(error)}. Rerun 'gslite upgrade --channel main' to retry the Gentle AI build.`);
 		}
 		lines.push(`Gentle AI main ${shortCommit(gentleAiCommit)} (${built.version}) built and registered at ${built.binaryPath}`);
 	}
