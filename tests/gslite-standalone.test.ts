@@ -1242,9 +1242,11 @@ test("bin/gslite.mjs home import-pi rejects a symlinked target component", async
 	await symlink(outside, target, process.platform === "win32" ? "junction" : "dir");
 	await mkdir(piHome, { recursive: true });
 	await writeFile(join(piHome, "auth.json"), "source");
+	await writeFile(join(piHome, "settings.json"), JSON.stringify({ defaultProvider: "anthropic" }));
 	const result = run("home", "import-pi");
 	assert.equal(result.status, 1);
 	assert.match(result.stdout, /auth\.json: failed: .*symlink components are not allowed/);
+	assert.match(result.stdout, /settings\.json: failed: .*symlink components are not allowed/);
 	await assert.rejects(stat(join(outside, "auth.json")), "nothing is written through the symlinked target");
 });
 
@@ -1255,10 +1257,26 @@ test("bin/gslite.mjs home import-pi rejects a symlinked source component", async
 	await writeFile(join(realPiHome, "auth.json"), "source");
 	await mkdir(path.dirname(piHome), { recursive: true });
 	await symlink(realPiHome, piHome, process.platform === "win32" ? "junction" : "dir");
+	const dry = run("home", "import-pi", "--dry-run");
+	assert.equal(dry.status, 1);
+	assert.match(dry.stdout, /auth\.json: failed: .*symlink components are not allowed/);
+	await assert.rejects(stat(target), "a dry run writes nothing");
 	const result = run("home", "import-pi");
 	assert.equal(result.status, 1);
 	assert.match(result.stdout, /auth\.json: failed: .*symlink components are not allowed/);
 	await assert.rejects(stat(target), "nothing is copied through the symlinked source");
+});
+
+test("bin/gslite.mjs home import-pi allows a symlinked ancestor above the configured source root", async (t) => {
+	const { dir, piHome, target, run } = await importFixture(t);
+	const realUserDir = join(dir, "real-user");
+	await mkdir(join(realUserDir, "agent"), { recursive: true });
+	await writeFile(join(realUserDir, "agent", "auth.json"), "source");
+	await symlink(realUserDir, path.dirname(piHome), process.platform === "win32" ? "junction" : "dir");
+	const result = run("home", "import-pi");
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stdout, /auth\.json: copied/);
+	assert.equal(await readFile(join(target, "auth.json"), "utf8"), "source");
 });
 
 test("bin/gslite.mjs home link cleans its temp file when config replacement fails", async (t) => {

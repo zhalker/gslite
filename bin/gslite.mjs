@@ -7,9 +7,9 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
+import { gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, resolveUserPiHome, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
 import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -85,23 +85,36 @@ function writeHomePreference(home, mode) {
 
 // ---- home import-pi: source reads never follow a symlink, copies never overwrite ----
 
-// O_NOFOLLOW guards only the final component; reject symlinks in any existing
-// component so reads and writes stay inside the resolved source and target.
+function importRoots() {
+	const home = resolveGsliteHome(process.env, homedir());
+	return [resolve(join(home, "agent")), resolve(resolveUserPiHome(process.env, homedir()))];
+}
+
+// O_NOFOLLOW guards only the final component; reject symlinks from the
+// configured import root down so reads and writes stay inside the source and
+// target trees, while ancestors above them (for example a symlinked home or
+// /var -> /private/var) stay usable.
 function rejectSymlinkComponents(path) {
 	const absolute = resolve(path);
-	const { root } = parse(absolute);
+	const root = importRoots().find((candidate) => absolute === candidate || absolute.startsWith(candidate + sep));
+	if (!root) throw new Error(`${path} is outside the import source and target`);
 	let current = root;
-	for (const part of absolute.slice(root.length).split(sep)) {
-		if (!part) continue;
-		current = join(current, part);
+	const parts = relative(root, absolute).split(sep).filter(Boolean);
+	const check = (candidate) => {
 		let stats;
 		try {
-			stats = lstatSync(current);
+			stats = lstatSync(candidate);
 		} catch (error) {
-			if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return;
+			if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
 			throw error;
 		}
 		if (stats.isSymbolicLink()) throw new Error(`${path}: symlink components are not allowed`);
+		return true;
+	};
+	if (!check(current)) return;
+	for (const part of parts) {
+		current = join(current, part);
+		if (!check(current)) return;
 	}
 }
 
