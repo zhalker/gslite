@@ -212,7 +212,7 @@ test("the home subcommand parses after leading home flags", () => {
 	assert.deepEqual(parseGsliteArgs(["home", "link"]), { kind: "home-set", mode: "link" });
 	assert.deepEqual(parseGsliteArgs(["home", "isolated"]), { kind: "home-set", mode: "isolated" });
 	assert.deepEqual(parseGsliteArgs(["home", "--help"]), { kind: "help" });
-	const usage = { kind: "usage-error", message: "Usage: gslite home [link|isolated]" };
+	const usage = { kind: "usage-error", message: "Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]" };
 	for (const argv of [["home", "path"], ["home", "Link"], ["home", "link", "extra"], ["home", "--link"], ["home", ""]]) assert.deepEqual(parseGsliteArgs(argv), usage, argv.join(" "));
 	const flagged = { kind: "usage-error", message: "gslite home link|isolated does not take --link, --isolated or --home" };
 	assert.deepEqual(parseGsliteArgs(["--link", "home", "isolated"]), flagged);
@@ -332,7 +332,7 @@ test("only leading launcher flags, setup, upgrade and deferred package update ar
 
 test("help and version texts name GSLite, the home and pi-rust", () => {
 	const help = helpText("0.1.0", PI_RUST_VERSION);
-	for (const needle of ["gslite", "setup", "upgrade", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "<home>/config.json"]) {
+	for (const needle of ["gslite", "setup", "upgrade", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
 		assert.ok(help.includes(needle), `help mentions ${needle}`);
 	}
 	assert.equal(versionText("0.1.0", PI_RUST_VERSION), "gslite 0.1.0 (pi-rust 0.12.56)\n");
@@ -616,9 +616,9 @@ test("a custom GSLITE_HOME is where the home mode is read and written", async ()
 
 test("invalid home arguments are usage errors without persisting or provisioning", async () => {
 	const cases: [string[], string][] = [
-		[["home", "path"], "gslite: Usage: gslite home [link|isolated]\n"],
-		[["home", "link", "extra"], "gslite: Usage: gslite home [link|isolated]\n"],
-		[["home", "--link"], "gslite: Usage: gslite home [link|isolated]\n"],
+		[["home", "path"], "gslite: Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]\n"],
+		[["home", "link", "extra"], "gslite: Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]\n"],
+		[["home", "--link"], "gslite: Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]\n"],
 		[["--link", "home", "isolated"], "gslite: gslite home link|isolated does not take --link, --isolated or --home\n"],
 	];
 	for (const [argv, expected] of cases) {
@@ -739,7 +739,7 @@ test("home import-pi parses --dry-run and help, and rejects extra arguments and 
 		assert.deepEqual(parseGsliteArgs(argv), importFlagged, argv.join(" "));
 	}
 	// Other home words and non-leading uses are unchanged.
-	assert.deepEqual(parseGsliteArgs(["home", "Import-pi"]), { kind: "usage-error", message: "Usage: gslite home [link|isolated]" });
+	assert.deepEqual(parseGsliteArgs(["home", "Import-pi"]), { kind: "usage-error", message: "Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]" });
 	assert.deepEqual(parseGsliteArgs(["-p", "home", "import-pi"]), { kind: "run", args: ["-p", "home", "import-pi"] });
 });
 
@@ -1051,7 +1051,7 @@ test("bin/gslite.mjs home link/isolated persist config.json under GSLITE_HOME wi
 
 	const invalid = run("home", "bogus");
 	assert.equal(invalid.status, 1);
-	assert.equal(invalid.stderr, "gslite: Usage: gslite home [link|isolated]\n");
+	assert.equal(invalid.stderr, "gslite: Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]\n");
 	assert.equal(await readFile(config, "utf8"), "{\"home\":\"link\"}\n");
 
 	const isolated = run("home", "isolated");

@@ -278,7 +278,7 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 
 
 
-const HOME_USAGE = "Usage: gslite home [link|isolated]";
+const HOME_USAGE = "Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]";
 const IMPORT_PI_USAGE = "Usage: gslite home import-pi [--dry-run]";
 const IMPORT_PI_WITH_FLAG = "gslite home import-pi always imports into the isolated GSLite home and does not take --link or --home";
 const HOME_SET_WITH_FLAG = "gslite home link|isolated does not take --link, --isolated or --home";
@@ -372,6 +372,7 @@ export function helpText(version        , piRustVersion        )         {
 		"  gslite --home <dir> [pi arguments...]  use an absolute agent home directory",
 		"  gslite home                show the effective home mode and agent directory",
 		"  gslite home link|isolated  save the default home mode; a leading --link, --isolated or --home overrides it once",
+		"  gslite home import-pi [--dry-run] copy Pi credentials, MCP config and missing default model keys into the isolated home",
 		"  gslite --mode rpc          run pi-rust in RPC mode",
 		"  gslite setup               provision the pinned pi-rust binary and exit",
 		"  gslite upgrade [version]   install the latest (or chosen) pi-rust release",

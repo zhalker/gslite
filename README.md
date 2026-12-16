@@ -51,7 +51,7 @@ pnpm add -g "github:zhalker/gslite#<tag-or-commit>"
 gslite
 ```
 
-GSLite then keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use. `gslite upgrade` installs a published pi-rust release, and `gslite extensions ...` / `gslite update --extensions` manage extensions installed in the isolated home. See [`docs/standalone.md`](docs/standalone.md) for the `.gslite` layout, upgrade and extension commands, RPC mode and isolation rules.
+GSLite then keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use. `gslite upgrade` installs a published pi-rust release, and `gslite extensions ...` / `gslite update --extensions` manage extensions installed in the selected home. `gslite --link` (or `gslite --link --session <id>`) reuses an existing Pi home, `gslite home link|isolated` persists the choice, and `gslite home import-pi` copies Pi credentials/settings into the isolated home. See [`docs/standalone.md`](docs/standalone.md) for the `.gslite` layout, home modes, upgrade and extension commands, RPC mode and isolation rules.
 
 ### As a Pi package
 
