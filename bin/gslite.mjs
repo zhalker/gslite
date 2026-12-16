@@ -4,11 +4,12 @@
 // wires the real filesystem, provisioning and process spawn into it.
 
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gsliteLayout, resolveGsliteHome, resolvePiRustOverride, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
+import { gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, resolveUserPiHome, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
 import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -17,9 +18,206 @@ function packageVersion() {
 	return JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version;
 }
 
+// Only launcher-owned directories: a linked Pi home (--link) is never created.
 function prepareLayout(layout) {
-	for (const dir of [layout.home, layout.agentDir, layout.configDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+	for (const dir of gsliteOwnedDirs(layout)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
+
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
+
+// Missing, non-regular or malformed config.json is no preference; genuine I/O
+// errors propagate so the runner can warn before falling back to isolated.
+function readHomePreference(home) {
+	const path = gsliteConfigPath(home);
+	let stats;
+	try {
+		stats = lstatSync(path);
+	} catch (error) {
+		if (error?.code === "ENOENT") return undefined;
+		throw error;
+	}
+	if (!stats.isFile()) return undefined;
+	let fd;
+	try {
+		fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ELOOP") return undefined;
+		throw error;
+	}
+	try {
+		if (!fstatSync(fd).isFile()) return undefined;
+		return parseGsliteConfig(readFileSync(fd, "utf8"));
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// Atomic replace: a temp file beside the target, then rename.
+function writeFileAtomic(target, text, mode) {
+	const temp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+	let fd;
+	try {
+		fd = openSync(temp, "wx", mode);
+		writeFileSync(fd, text);
+		if (process.platform !== "win32") fchmodSync(fd, mode);
+		closeSync(fd);
+		fd = undefined;
+		renameSync(temp, target);
+	} catch (error) {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
+		try {
+			unlinkSync(temp);
+		} catch {}
+		throw error;
+	}
+}
+
+// A private config.json in the state root.
+function writeHomePreference(home, mode) {
+	mkdirSync(home, { recursive: true, mode: 0o700 });
+	writeFileAtomic(gsliteConfigPath(home), gsliteConfigText(mode), 0o600);
+}
+
+// ---- home import-pi: source reads never follow a symlink, copies never overwrite ----
+
+function importRoots() {
+	const home = resolveGsliteHome(process.env, homedir());
+	return [resolve(join(home, "agent")), resolve(resolveUserPiHome(process.env, homedir()))];
+}
+
+// O_NOFOLLOW guards only the final component; reject symlinks from the
+// configured import root down so reads and writes stay inside the source and
+// target trees, while ancestors above them (for example a symlinked home or
+// /var -> /private/var) stay usable.
+function rejectSymlinkComponents(path) {
+	const absolute = resolve(path);
+	const root = importRoots().find((candidate) => absolute === candidate || absolute.startsWith(candidate + sep));
+	if (!root) throw new Error(`${path} is outside the import source and target`);
+	let current = root;
+	const parts = relative(root, absolute).split(sep).filter(Boolean);
+	const check = (candidate) => {
+		let stats;
+		try {
+			stats = lstatSync(candidate);
+		} catch (error) {
+			if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
+			throw error;
+		}
+		if (stats.isSymbolicLink()) throw new Error(`${path}: symlink components are not allowed`);
+		return true;
+	};
+	if (!check(current)) return;
+	for (const part of parts) {
+		current = join(current, part);
+		if (!check(current)) return;
+	}
+}
+
+function entryKind(path) {
+	try {
+		return lstatSync(path).isFile() ? "file" : "other";
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return "missing";
+		throw error;
+	}
+}
+
+function readRegularFile(path) {
+	rejectSymlinkComponents(path);
+	const fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	try {
+		const stats = fstatSync(fd);
+		if (!stats.isFile()) throw new Error(`${path} is not a regular file`);
+		return { data: readFileSync(fd), mode: stats.mode & 0o777 };
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function checkRegularFile(path) {
+	rejectSymlinkComponents(path);
+	const fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	try {
+		if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function copyImportFile(source, target, mode) {
+	const { data, mode: sourceMode } = readRegularFile(source);
+	const fileMode = mode === "private" ? 0o600 : sourceMode;
+	rejectSymlinkComponents(target);
+	mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+	const temp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+	let fd;
+	try {
+		fd = openSync(temp, "wx", fileMode);
+		writeFileSync(fd, data);
+		if (process.platform !== "win32") fchmodSync(fd, fileMode);
+		closeSync(fd);
+		fd = undefined;
+		// Fails with EEXIST instead of replacing a target that appeared concurrently.
+		linkSync(temp, target);
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
+		try {
+			unlinkSync(temp);
+		} catch {}
+	}
+}
+
+// Keeps the mode of an existing settings file; a new one is private.
+function writeImportFileAtomic(target, text) {
+	rejectSymlinkComponents(target);
+	mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+	let mode = 0o600;
+	try {
+		mode = statSync(target).mode & 0o777;
+	} catch (error) {
+		if (error?.code !== "ENOENT") throw error;
+	}
+	writeFileAtomic(target, text, mode);
+}
+
+// Resolves symlinks in the existing part of the path; case-insensitive on Windows.
+function canonicalPath(path) {
+	let current = resolve(path);
+	const tail = [];
+	for (;;) {
+		let real;
+		try {
+			real = join(realpathSync.native(current), ...tail);
+		} catch {
+			const parent = dirname(current);
+			if (parent === current) real = join(current, ...tail);
+			else {
+				tail.unshift(basename(current));
+				current = parent;
+				continue;
+			}
+		}
+		return process.platform === "win32" ? real.toLowerCase() : real;
+	}
+}
+
+const importFs = {
+	canonicalPath,
+	entryKind,
+	readFile: (path) => readRegularFile(path).data.toString("utf8"),
+	checkReadable: checkRegularFile,
+	copyFile: copyImportFile,
+	writeFileAtomic: writeImportFileAtomic,
+};
 
 function isRegularFile(path) {
 	try {
@@ -56,6 +254,9 @@ try {
 		packageRoot,
 		env: process.env,
 		homeDir: homedir(),
+		readHomePreference,
+		writeHomePreference,
+		importFs,
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),

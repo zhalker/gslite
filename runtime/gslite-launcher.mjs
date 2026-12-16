@@ -13,6 +13,22 @@ export const GSLITE_HOME_ENV = "GSLITE_HOME";
 
 
 
+// isolated: <home>/agent; link: the user's Pi agent home; path: `--home <dir>`.
+
+
+
+
+// The home mode `gslite home link|isolated` persists in <home>/config.json.
+// Only the mode is stored, never a user Pi path.
+
+
+export const GSLITE_CONFIG_FILE = "config.json";
+
+// `home` is the launcher state root (runtime and GSLite config in every mode);
+// `agentDir` is the effective Pi agent home. The launcher never creates or
+// writes an agent dir it does not own (a linked Pi home).
+
+
 
 
 
@@ -27,13 +43,180 @@ export function resolveGsliteHome(env     , homeDir        , path             = 
 	return override;
 }
 
+export function gsliteConfigPath(home        , path                           = nodePath)         {
+	return path.join(home, GSLITE_CONFIG_FILE);
+}
+
+export function gsliteConfigText(mode                     )         {
+	return `${JSON.stringify({ home: mode })}\n`;
+}
+
+// A missing, malformed or unknown config is no preference (isolated default).
+export function parseGsliteConfig(text                    )                                  {
+	if (text === undefined) return undefined;
+	let value         ;
+	try {
+		value = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const home = (value                      ).home;
+	return home === "link" || home === "isolated" ? home : undefined;
+}
+
+// Precedence: a leading home flag (this invocation only), then the persisted
+// mode, then isolated.
+export function resolveHomeChoice(explicit                              , persisted                                 )                   {
+	return explicit ?? { mode: persisted ?? "isolated" };
+}
+
 export function gsliteLayout(home        , path             = nodePath)               {
 	return {
+		mode: "isolated",
 		home,
 		agentDir: path.join(home, "agent"),
 		configDir: path.join(home, "gentle-ai"),
 		runtimeDir: path.join(home, "runtime", "pi-rust"),
+		ownsAgentDir: true,
 	};
+}
+
+// The user's own Pi agent home, read from the base env before GSLite
+// overwrites PI_CODING_AGENT_DIR (nested launches carry it in
+// GENTLE_SHELL_USER_PI_HOME).
+export function resolveUserPiHome(env     , homeDir        , path             = nodePath)         {
+	return env.GENTLE_SHELL_USER_PI_HOME || env.PI_CODING_AGENT_DIR || path.join(homeDir, ".pi", "agent");
+}
+
+export function resolveGsliteLayout(choice                  , env     , homeDir        , path             = nodePath)               {
+	const layout = gsliteLayout(resolveGsliteHome(env, homeDir, path), path);
+	if (choice.mode === "link") return { ...layout, mode: "link", agentDir: resolveUserPiHome(env, homeDir, path), ownsAgentDir: false };
+	if (choice.mode === "path") return { ...layout, mode: "path", agentDir: choice.dir, ownsAgentDir: true };
+	return layout;
+}
+
+// ---- home import-pi ----
+
+// `gslite home import-pi` copies only these from the user's Pi agent home into
+// the isolated agent home, never overwriting what the target already has.
+export const PI_IMPORT_CREDENTIALS_FILE = "auth.json";
+export const PI_IMPORT_MCP_FILE = "mcp.json";
+export const PI_IMPORT_SETTINGS_FILE = "settings.json";
+export const PI_IMPORT_SETTINGS_KEYS = ["defaultProvider", "defaultModel", "defaultThinkingLevel"]         ;
+
+// `missing` is ENOENT; `other` is anything that is not a regular file,
+// including a symlink (entries are inspected with lstat, never followed).
+
+
+// Filesystem callbacks for `home import-pi`, implemented by bin/gslite.mjs.
+// Reads never follow a symlink; copies never overwrite an existing target;
+// writes create the target directory only when they write.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function importFile(name        , mode                        , source        , target        , fs                , dryRun         , path            )               {
+	const from = path.join(source, name);
+	const to = path.join(target, name);
+	try {
+		if (fs.entryKind(to) !== "missing") return { name, status: "kept" };
+		const kind = fs.entryKind(from);
+		if (kind === "missing") return { name, status: "not-found" };
+		if (kind !== "file") return { name, status: "skipped", detail: "source is not a regular file" };
+		if (dryRun) fs.checkReadable(from);
+		else fs.copyFile(from, to, mode);
+		return { name, status: "copied" };
+	} catch (error) {
+		return { name, status: "failed", detail: message(error) };
+	}
+}
+
+function parseSettingsObject(text        )                                      {
+	let value         ;
+	try {
+		value = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	return value && typeof value === "object" && !Array.isArray(value) ? value                            : undefined;
+}
+
+// Only the missing default provider/model/thinking keys are added; every other
+// target key is preserved and the file is rewritten only when a key is added.
+function importSettings(source        , target        , fs                , dryRun         , path            )               {
+	const name = PI_IMPORT_SETTINGS_FILE;
+	const from = path.join(source, name);
+	const to = path.join(target, name);
+	try {
+		const sourceKind = fs.entryKind(from);
+		if (sourceKind === "missing") return { name, status: "not-found" };
+		if (sourceKind !== "file") return { name, status: "skipped", detail: "source is not a regular file" };
+		const sourceSettings = parseSettingsObject(fs.readFile(from));
+		if (!sourceSettings) return { name, status: "skipped", detail: "source is not a JSON object" };
+		const targetKind = fs.entryKind(to);
+		if (targetKind === "other") return { name, status: "skipped", detail: "target is not a regular file, left unchanged" };
+		const targetSettings = targetKind === "file" ? parseSettingsObject(fs.readFile(to)) : {};
+		if (!targetSettings) return { name, status: "skipped", detail: "target is not a JSON object, left unchanged" };
+		const available = PI_IMPORT_SETTINGS_KEYS.filter((key) => typeof sourceSettings[key] === "string" && sourceSettings[key] !== "");
+		if (available.length === 0) return { name, status: "not-found", detail: "no defaultProvider, defaultModel or defaultThinkingLevel" };
+		const added = available.filter((key) => !Object.prototype.hasOwnProperty.call(targetSettings, key));
+		if (added.length === 0) return { name, status: "kept" };
+		const merged                          = { ...targetSettings };
+		for (const key of added) merged[key] = sourceSettings[key];
+		if (!dryRun) fs.writeFileAtomic(to, `${JSON.stringify(merged, null, 2)}\n`);
+		return { name, status: "copied", detail: added.join(", ") };
+	} catch (error) {
+		return { name, status: "failed", detail: message(error) };
+	}
+}
+
+// Each item runs independently: a failure is reported and earlier copies stay.
+export function importPiHome(source        , target        , fs                , dryRun         , path             = nodePath)                 {
+	return [
+		importFile(PI_IMPORT_CREDENTIALS_FILE, "private", source, target, fs, dryRun, path),
+		importFile(PI_IMPORT_MCP_FILE, "preserve", source, target, fs, dryRun, path),
+		importSettings(source, target, fs, dryRun, path),
+	];
+}
+
+export function piImportItemLine(item              , dryRun         )         {
+	let status        ;
+	if (item.status === "copied") status = `${dryRun ? "would copy" : "copied"}${item.detail ? ` ${item.detail}` : ""}`;
+	else if (item.status === "kept") status = "already present, kept";
+	else if (item.status === "not-found") status = `not found${item.detail ? ` (${item.detail})` : ""}`;
+	else status = `${item.status}: ${item.detail}`;
+	return `  ${item.name}: ${status}\n`;
+}
+
+export function piImportReport(source        , target        , items                         , dryRun         )         {
+	const count = (status                ) => items.filter((item) => item.status === status).length;
+	const header = dryRun ? `Dry run: would import from ${source} into ${target}\n` : `Importing from ${source} into ${target}\n`;
+	const copied = dryRun ? `${count("copied")} would copy` : `${count("copied")} copied`;
+	const summary = `Summary: ${copied}, ${count("kept")} kept, ${count("not-found")} not found, ${count("skipped")} skipped, ${count("failed")} failed${dryRun ? "; nothing was written" : ""}\n`;
+	return header + items.map((item) => piImportItemLine(item, dryRun)).join("") + summary;
+}
+
+// Directories the launcher may create before a launch.
+export function gsliteOwnedDirs(layout              )           {
+	return layout.ownsAgentDir ? [layout.home, layout.agentDir, layout.configDir] : [layout.home, layout.configDir];
 }
 
 
@@ -54,7 +237,7 @@ export function buildGsliteEnv(baseEnv     , layout              , options      
 	// A user's Gentle Pi config home or bundled prefix must never become GSLite's.
 	delete env.GENTLE_PI_CONFIG_HOME;
 	delete env.GENTLE_SHELL_PREFIX;
-	const userPiHome = baseEnv.GENTLE_SHELL_USER_PI_HOME || baseEnv.PI_CODING_AGENT_DIR || path.join(options.userHomeDir, ".pi", "agent");
+	const userPiHome = resolveUserPiHome(baseEnv, options.userHomeDir, path);
 	env[GSLITE_HOME_ENV] = layout.home;
 	env.PI_CODING_AGENT_DIR = layout.agentDir;
 	env.GENTLE_PI_AGENT_HOME = layout.agentDir;
@@ -87,6 +270,7 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 	return { command: piRustBin, args: ["--extension", packageRoot, ...args] };
 }
 
+// `home` is present only when a leading home flag was given.
 
 
 
@@ -95,6 +279,34 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 
 
 
+
+
+const HOME_USAGE = "Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]";
+const IMPORT_PI_USAGE = "Usage: gslite home import-pi [--dry-run]";
+const IMPORT_PI_WITH_FLAG = "gslite home import-pi always imports into the isolated GSLite home and does not take --link or --home";
+const HOME_SET_WITH_FLAG = "gslite home link|isolated does not take --link, --isolated or --home";
+const HOME_FLAG_CONFLICT = "use only one of --link, --isolated or --home <dir>";
+const HOME_FLAG_MISSING = "--home requires an absolute directory: gslite --home <dir> [pi arguments...]";
+
+// Consumes leading `--link`, `--isolated`, `--home <dir>` / `--home=<dir>`.
+function parseHomeFlags(argv                   , path                                )                                                                  {
+	let home                              ;
+	let index = 0;
+	while (index < argv.length) {
+		const arg = argv[index] ;
+		const isPath = arg === "--home" || arg.startsWith("--home=");
+		if (arg !== "--link" && arg !== "--isolated" && !isPath) break;
+		if (home) return { error: HOME_FLAG_CONFLICT };
+		if (isPath) {
+			const raw = arg === "--home" ? argv[++index] : arg.slice("--home=".length);
+			if (!raw || raw.trim() === "") return { error: HOME_FLAG_MISSING };
+			if (!path.isAbsolute(raw)) return { error: `--home must be an absolute path (got ${JSON.stringify(raw)})` };
+			home = { mode: "path", dir: raw };
+		} else home = arg === "--link" ? { mode: "link" } : { mode: "isolated" };
+		index += 1;
+	}
+	return { home, rest: argv.slice(index) };
+}
 
 function isExtensionUpdate(argv                   )          {
 	const rest = argv.slice(1);
@@ -105,11 +317,40 @@ function isExtensionUpdate(argv                   )          {
 	return rest.some((arg) => !arg.startsWith("-"));
 }
 
-export function parseGsliteArgs(argv                   )                {
+export function parseGsliteArgs(argv                   , path                                 = nodePath)                {
+	const parsed = parseHomeFlags(argv, path);
+	if ("error" in parsed) return { kind: "usage-error", message: parsed.error };
+	const command = parseLauncherCommand(parsed.rest);
+	if (!parsed.home || command.kind === "usage-error") return command;
+	if (command.kind === "home-set") return { kind: "usage-error", message: HOME_SET_WITH_FLAG };
+	// The import target is always the isolated home, so --isolated is a no-op.
+	if (command.kind === "home-import-pi") return parsed.home.mode === "isolated" ? command : { kind: "usage-error", message: IMPORT_PI_WITH_FLAG };
+	return { ...command, home: parsed.home };
+}
+
+function parseImportPiCommand(rest                   )                {
+	const isHelp = (arg        ) => arg === "--help" || arg === "-h";
+	if (rest.some(isHelp) && rest.every((arg) => isHelp(arg) || arg === "--dry-run")) return { kind: "help" };
+	if (rest.length === 0) return { kind: "home-import-pi", dryRun: false };
+	if (rest.length === 1 && rest[0] === "--dry-run") return { kind: "home-import-pi", dryRun: true };
+	return { kind: "usage-error", message: IMPORT_PI_USAGE };
+}
+
+function parseHomeCommand(argv                   )                {
+	if (argv.length === 1) return { kind: "home-show" };
+	const action = argv[1];
+	if (action === "import-pi") return parseImportPiCommand(argv.slice(2));
+	if (argv.length === 2 && (action === "--help" || action === "-h")) return { kind: "help" };
+	if (argv.length === 2 && (action === "link" || action === "isolated")) return { kind: "home-set", mode: action };
+	return { kind: "usage-error", message: HOME_USAGE };
+}
+
+function parseLauncherCommand(argv                   )                {
 	const first = argv[0];
 	if (first === "--help" || first === "-h") return { kind: "help" };
 	if (first === "--version" || first === "-v") return { kind: "version" };
 	if (argv.length === 1 && first === "setup") return { kind: "setup" };
+	if (first === "home") return parseHomeCommand(argv);
 	if (first === "upgrade" && argv[1] === "--help") return { kind: "help" };
 	if (first === "upgrade") {
 		if (argv.length > 2) return { kind: "usage-error", message: "Usage: gslite upgrade [version]" };
@@ -129,6 +370,13 @@ export function helpText(version        , piRustVersion        )         {
 		"",
 		"Usage:",
 		"  gslite [pi arguments...]   start a session; every argument passes through to pi-rust",
+		"  gslite --link [pi arguments...]        use your Pi agent home (~/.pi/agent), e.g. --link --session <id-or-path>",
+		"  gslite --isolated [pi arguments...]    use the GSLite agent home <home>/agent (default)",
+		"  gslite --home <dir> [pi arguments...]  use an absolute agent home directory",
+		"  gslite home                show the effective home mode and agent directory",
+		"  gslite home link|isolated  save the default home mode; a leading --link, --isolated or --home overrides it once",
+		"  gslite home import-pi [--dry-run]",
+		"      copy Pi credentials, MCP config and missing default model keys into the isolated home",
 		"  gslite --mode rpc          run pi-rust in RPC mode",
 		"  gslite setup               provision the pinned pi-rust binary and exit",
 		"  gslite upgrade [version]   install the latest (or chosen) pi-rust release",
@@ -139,6 +387,7 @@ export function helpText(version        , piRustVersion        )         {
 		"",
 		"Home:",
 		`  ${GSLITE_HOME_ENV}  state directory (absolute path); default ~/.gslite`,
+		"    <home>/config.json       saved home mode (gslite home link|isolated)",
 		"    <home>/agent             agent state (sessions, settings, auth)",
 		"    <home>/gentle-ai         GSLite configuration",
 		"    <home>/runtime/pi-rust   pinned pi-rust binaries, downloaded on first use",
@@ -232,6 +481,12 @@ export function spawnPiRustChild(
 
 
 
+
+
+
+
+
+
 function message(error         )         {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -256,6 +511,43 @@ function waitForChild(child           , command        , stderr        )        
 	});
 }
 
+function pathsOverlap(source        , target        , sep         = nodePath.sep)          {
+	if (source === target) return true;
+	const sourcePrefix = source.endsWith(sep) ? source : `${source}${sep}`;
+	const targetPrefix = target.endsWith(sep) ? target : `${target}${sep}`;
+	return target.startsWith(sourcePrefix) || source.startsWith(targetPrefix);
+}
+
+// Source: the user's Pi agent home; target: the isolated <home>/agent. The
+// persisted home mode does not matter and nothing else is prepared.
+function runImportPi(dryRun         , deps            )         {
+	let source        ;
+	let target        ;
+	try {
+		source = resolveUserPiHome(deps.env, deps.homeDir);
+		target = gsliteLayout(resolveGsliteHome(deps.env, deps.homeDir)).agentDir;
+		const canonicalSource = deps.importFs.canonicalPath(source);
+		const canonicalTarget = deps.importFs.canonicalPath(target);
+		if (canonicalSource === canonicalTarget) {
+			deps.stderr.write(`gslite: home import-pi source and target are the same directory (${target}); nothing was imported\n`);
+			return 1;
+		}
+		if (pathsOverlap(canonicalSource, canonicalTarget)) {
+			deps.stderr.write(`gslite: home import-pi source and target overlap (${source} and ${target}); nothing was imported\n`);
+			return 1;
+		}
+	} catch (error) {
+		deps.stderr.write(`gslite: ${message(error)}\n`);
+		return 1;
+	}
+	const items = importPiHome(source, target, deps.importFs, dryRun);
+	deps.stdout.write(piImportReport(source, target, items, dryRun));
+	const failed = items.filter((item) => item.status === "failed").length;
+	if (failed === 0) return 0;
+	deps.stderr.write(`gslite: home import-pi failed for ${failed} item(s); items already copied were kept\n`);
+	return 1;
+}
+
 export async function runGslite(argv                   , deps            )                  {
 	const command = parseGsliteArgs(argv);
 	if (command.kind === "help") {
@@ -274,9 +566,37 @@ export async function runGslite(argv                   , deps            )      
 		deps.stderr.write(`gslite: ${command.message}\n`);
 		return 1;
 	}
+	if (command.kind === "home-import-pi") return runImportPi(command.dryRun, deps);
+	if (command.kind === "home-set") {
+		try {
+			const home = resolveGsliteHome(deps.env, deps.homeDir);
+			await deps.writeHomePreference(home, command.mode);
+			const selected = resolveGsliteLayout({ mode: command.mode }, deps.env, deps.homeDir);
+			deps.stdout.write(`${selected.mode} ${selected.agentDir}\n`);
+			return 0;
+		} catch (error) {
+			deps.stderr.write(`gslite: ${message(error)}\n`);
+			return 1;
+		}
+	}
 	let layout              ;
 	try {
-		layout = gsliteLayout(resolveGsliteHome(deps.env, deps.homeDir));
+		const stateRoot = resolveGsliteHome(deps.env, deps.homeDir);
+		let persisted                                 ;
+		if (!command.home) {
+			try {
+				persisted = await deps.readHomePreference(stateRoot);
+			} catch (error) {
+				// A missing or unreadable config is no preference; never block a launch.
+				deps.stderr.write(`gslite: could not read saved home preference (${message(error)}); using isolated home\n`);
+				persisted = undefined;
+			}
+		}
+		layout = resolveGsliteLayout(resolveHomeChoice(command.home, persisted), deps.env, deps.homeDir);
+		if (command.kind === "home-show") {
+			deps.stdout.write(`${layout.mode} ${layout.agentDir}\n`);
+			return 0;
+		}
 		await deps.prepareLayout(layout);
 	} catch (error) {
 		deps.stderr.write(`gslite: ${message(error)}\n`);
