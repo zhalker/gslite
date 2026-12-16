@@ -2191,6 +2191,32 @@ test("main upgrade installs GSLite main without rebuilding an already current Ge
 	assert.deepEqual(readGsliteChannelState(f.home), { channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: GENTLE_AI_SHA });
 });
 
+test("main upgrade rebuilds Gentle AI when the main registration is invalid, foreign or its binary is missing", async (t) => {
+	const binary = (home: string) => join(home, "main", "gentle-ai", GENTLE_AI_SHA, EXE);
+	for (const setup of ["wrong-schema", "foreign", "missing-binary"] as const) {
+		const f = await upgradeFixture(t);
+		const { packageRoot, env } = await pnpmPackageRoot(f);
+		await writeFile(f.channelFile, gsliteChannelText({ channel: "main", gsliteCommit: GSLITE_SHA, gentleAiCommit: GENTLE_AI_SHA }));
+		const target = binary(f.home);
+		await mkdir(path.dirname(target), { recursive: true });
+		if (setup === "missing-binary") await writeFile(f.registration, registrationText(target));
+		else {
+			await writeFile(target, "built gentle-ai");
+			const registered = setup === "foreign" ? join(f.root, "other-gentle-ai", EXE) : target;
+			if (setup === "foreign") {
+				await mkdir(path.dirname(registered), { recursive: true });
+				await writeFile(registered, "other");
+				await writeFile(f.registration, registrationText(registered));
+			} else await writeFile(f.registration, `${JSON.stringify({ schema: "wrong-schema", path: target })}\n`);
+		}
+		const go = await fakeGo(f);
+		const commands = fakeCommands(go.handler);
+		const result = await upgradeGslite({ layout: f.layout, channel: "main", packageRoot, env: { ...env, PATH: go.goDir }, homeDir: f.userHome, fetchText: mainFetch().fetchText, runCommand: commands.runCommand, tempDir: f.tempDir });
+		assert.equal(result.lines[1]?.startsWith(`Gentle AI main ${GENTLE_AI_SHA.slice(0, 12)}`), true, `${setup} must rebuild Gentle AI`);
+		assert.equal(await readFile(f.registration, "utf8"), registrationText(target));
+	}
+});
+
 test("main upgrade reports GSLite updated but Gentle AI not when the build fails, recording nothing", async (t) => {
 	for (const failure of [{ install: { code: 1, stderr: "verifying module: checksum mismatch\nSECURITY ERROR" } }, { origin: OTHER_SHA }]) {
 		const f = await upgradeFixture(t);

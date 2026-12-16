@@ -9,7 +9,7 @@ import {
 	GENTLE_AI_WINDOWS_SOURCE_PACKAGE_PATH,
 	isGentleAiWindowsGoVersionSupported,
 } from "../scripts/gentle-ai-installer.mjs";
-import { gentleAiDevBinaryRegistrationPath, registerGentleAiDevBinary, unregisterGentleAiDevBinary,                                   } from "./gentle-ai-binary.mjs";
+import { gentleAiDevBinaryRegistrationPath, registerGentleAiDevBinary, resolveGentleAiDevBinaryOverride, unregisterGentleAiDevBinary,                                   } from "./gentle-ai-binary.mjs";
 
 
 // `gslite upgrade [--channel release|main]` (see docs/standalone.md): updates the
@@ -623,13 +623,12 @@ export async function buildGentleAiMain(input                        )          
 function mainOverrideCurrent(layout              , env     , homeDir        , commit        , platform        )          {
 	const expected = nodePath.join(gsliteMainBinariesDir(layout.home), commit, platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
 	const environment = gsliteDevBinaryEnvironment(layout, env, homeDir);
-	const registrationPath = gentleAiDevBinaryRegistrationPath(environment);
 	try {
-		const parsed          = JSON.parse(readFileSync(registrationPath, "utf8"));
-		const registered = isRecord(parsed) && typeof parsed.path === "string" ? parsed.path : undefined;
-		return registered !== undefined
-			&& comparable(pathFor(platform), registered, platform) === comparable(pathFor(platform), expected, platform)
-			&& isRegularFile(expected);
+		// Same validation the native consumer performs: schema, regular non-symlink
+		// file, readable, and POSIX executable when required.
+		const override = resolveGentleAiDevBinaryOverride(environment, platform                   );
+		return override !== undefined
+			&& comparable(pathFor(platform), override.path, platform) === comparable(pathFor(platform), expected, platform);
 	} catch {
 		return false;
 	}
