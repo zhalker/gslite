@@ -859,7 +859,7 @@ test("home import-pi refuses when the source and target are the same directory",
 	const relative = deps({ ...forbidden, importFs: memoryFs().fs, env: { GSLITE_HOME: "rel" } });
 	assert.equal(await runGslite(["home", "import-pi"], relative.value), 1);
 	assert.match(relative.err.join(""), /^gslite: GSLITE_HOME must be an absolute path/);
-	// Overlapping directories are refused in both directions, even with canonical aliases.
+	// Overlapping directories are refused in both directions.
 	for (const env of [{ GENTLE_SHELL_USER_PI_HOME: join(userHome, ".gslite") }, { PI_CODING_AGENT_DIR: join(isolatedAgentDir, "nested") }]) {
 		const mem = memoryFs(files);
 		const overlap = deps({ ...forbidden, importFs: mem.fs, env });
@@ -868,6 +868,19 @@ test("home import-pi refuses when the source and target are the same directory",
 		assert.deepEqual(overlap.out, []);
 		assert.deepEqual(mem.ops, []);
 	}
+	// An alias that canonicalizes to an ancestor is still overlapping.
+	const aliasOverlap = memoryFs(files, { canonical: (p) => (p === "/alias/pi" ? join(userHome, ".gslite") : p) });
+	const aliased = deps({ ...forbidden, importFs: aliasOverlap.fs, env: { GENTLE_SHELL_USER_PI_HOME: "/alias/pi" } });
+	assert.equal(await runGslite(["home", "import-pi"], aliased.value), 1);
+	assert.match(aliased.err.join(""), /^gslite: home import-pi source and target overlap \(.+ and .+\); nothing was imported\n$/);
+	assert.deepEqual(aliased.out, []);
+	assert.deepEqual(aliasOverlap.ops, []);
+	// A sibling sharing a name prefix with the target is not overlapping.
+	const sibling = memoryFs();
+	const siblingRun = deps({ ...forbidden, importFs: sibling.fs, env: { PI_CODING_AGENT_DIR: `${isolatedAgentDir}-old` } });
+	assert.equal(await runGslite(["home", "import-pi"], siblingRun.value), 0);
+	assert.equal(siblingRun.err.join(""), "");
+	assert.match(siblingRun.out.join(""), /^Importing from /);
 });
 
 test("home import-pi reads the user Pi home recorded by a nested launch and imports into a custom GSLITE_HOME", async () => {
