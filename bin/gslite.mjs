@@ -238,6 +238,49 @@ function logProgress(message) {
 	process.stderr.write(`gslite: ${message}\n`);
 }
 
+// ---- gslite upgrade: real network and processes for runtime/gslite-upgrade.mjs ----
+
+const FETCH_TIMEOUT_MS = 30_000;
+const OUTPUT_LIMIT = 1024 * 1024;
+
+async function fetchText(url, headers) {
+	const response = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+	if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
+	return response.text();
+}
+
+// cmd.exe quoting for the npm/pnpm shims; the specs are validated plain tokens.
+function shellCommandLine(command, args) {
+	return [command, ...args].map((part) => (/^[A-Za-z0-9_@%+=:,./#-]+$/.test(part) ? part : `"${part.replace(/"/g, '\\"')}"`)).join(" ");
+}
+
+function runCommand(command, args, options) {
+	return new Promise((resolvePromise, reject) => {
+		const spawnOptions = { cwd: options.cwd, env: options.env, windowsHide: true, timeout: options.timeoutMs, stdio: ["ignore", "pipe", "pipe"] };
+		let child;
+		try {
+			child = options.shell ? spawn(shellCommandLine(command, args), { ...spawnOptions, shell: true }) : spawn(command, args, { ...spawnOptions, shell: false });
+		} catch (error) {
+			reject(error);
+			return;
+		}
+		const output = { stdout: "", stderr: "" };
+		for (const name of ["stdout", "stderr"]) {
+			child[name].setEncoding("utf8");
+			child[name].on("data", (chunk) => {
+				output[name] = (output[name] + chunk).slice(-OUTPUT_LIMIT);
+			});
+		}
+		child.on("error", reject);
+		child.on("close", (code) => resolvePromise({ code, stdout: output.stdout, stderr: output.stderr }));
+	});
+}
+
+async function upgradeGslite(layout, channel) {
+	const { upgradeGslite: upgrade } = await import("../runtime/gslite-upgrade.mjs");
+	return upgrade({ layout, channel, packageRoot, env: process.env, homeDir: homedir(), platform: process.platform, fetchText, runCommand, log: logProgress });
+}
+
 async function activePiRustVersion() {
 	try {
 		const layout = gsliteLayout(resolveGsliteHome(process.env, homedir()));
@@ -260,6 +303,7 @@ try {
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),
+		upgradeGslite,
 		spawn: (command, args, options) => spawnPiRustChild(spawn, command, args, options),
 		stdout: process.stdout,
 		stderr: process.stderr,

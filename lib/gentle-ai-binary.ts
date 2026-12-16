@@ -157,7 +157,9 @@ function sha256(value: Buffer): string {
 //      <config home>/dev-binary.json (a bundled prefix's gentle-pi, else
 //      GENTLE_PI_CONFIG_HOME, else ~/.pi/gentle-ai, never the standalone
 //      launcher's marker: the main channel writes it outside any session,
-//      #2201) with the strict
+//      #2201; the one exception is the standalone `gslite` command, whose
+//      absolute GSLITE_HOME plus marker select <GSLITE_HOME>/gentle-ai so its
+//      main channel never touches the user's Pi registration) with the strict
 //      shape {"schema":"gentle-pi.dev-binary/v1","path":"<absolute path>"}.
 //
 // The registration deliberately pins no digest: it is the unpinned field-test
@@ -214,7 +216,17 @@ function ambientDevBinaryEnvironment(): GentleAiDevBinaryEnvironment {
 	return devBinaryEnvironmentTestingOverlay ?? { env: process.env, home: homedir() };
 }
 
+// The standalone `gslite` command sets an absolute GSLITE_HOME and its config
+// folder as the marker, both in sessions and in `gslite upgrade --channel main`.
+function gsliteDevBinaryConfigHome(env: Record<string, string | undefined>): string | undefined {
+	const home = env.GSLITE_HOME;
+	const marker = env[GENTLE_SHELL_CONFIG_HOME_ENV];
+	return home && marker && isAbsolute(home) && isAbsolute(marker) ? marker : undefined;
+}
+
 export function gentleAiDevBinaryRegistrationPath(environment: GentleAiDevBinaryEnvironment = ambientDevBinaryEnvironment()): string {
+	const gsliteConfigHome = gsliteDevBinaryConfigHome(environment.env);
+	if (gsliteConfigHome !== undefined) return join(gsliteConfigHome, "dev-binary.json");
 	const configHome = resolveGentlePiConfigHome(environment.env, environment.home, { launcherMarker: false });
 	return join(configHome, "dev-binary.json");
 }

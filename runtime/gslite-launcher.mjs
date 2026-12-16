@@ -281,6 +281,18 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 
 
 
+
+// `gslite upgrade` updates GSLite itself along a channel (lib/gslite-upgrade.ts).
+
+
+
+
+
+
+
+
+const UPDATE_USAGE = "Usage: gslite update [version]";
+const UPGRADE_USAGE = "Usage: gslite upgrade [--channel release|main]";
 const HOME_USAGE = "Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]";
 const IMPORT_PI_USAGE = "Usage: gslite home import-pi [--dry-run]";
 const IMPORT_PI_WITH_FLAG = "gslite home import-pi always imports into the isolated GSLite home and does not take --link or --home";
@@ -345,18 +357,34 @@ function parseHomeCommand(argv                   )                {
 	return { kind: "usage-error", message: HOME_USAGE };
 }
 
+function isPiRustVersionArg(value                    )          {
+	return typeof value === "string" && /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z._+-]+)?$/.test(value);
+}
+
+function parseUpgradeCommand(rest                   )                {
+	if (rest.length === 0) return { kind: "upgrade-gslite", channel: "release" };
+	if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) return { kind: "help" };
+	let channel                    ;
+	if (rest.length === 2 && rest[0] === "--channel") channel = rest[1];
+	else if (rest.length === 1 && rest[0] .startsWith("--channel=")) channel = rest[0] .slice("--channel=".length);
+	if (channel === "release" || channel === "main") return { kind: "upgrade-gslite", channel };
+	return { kind: "usage-error", message: UPGRADE_USAGE };
+}
+
 function parseLauncherCommand(argv                   )                {
 	const first = argv[0];
 	if (first === "--help" || first === "-h") return { kind: "help" };
 	if (first === "--version" || first === "-v") return { kind: "version" };
 	if (argv.length === 1 && first === "setup") return { kind: "setup" };
 	if (first === "home") return parseHomeCommand(argv);
-	if (first === "upgrade" && argv[1] === "--help") return { kind: "help" };
-	if (first === "upgrade") {
-		if (argv.length > 2) return { kind: "usage-error", message: "Usage: gslite upgrade [version]" };
-		return argv[1] === undefined ? { kind: "upgrade" } : { kind: "upgrade", version: argv[1] };
-	}
-	if (first === "update" && !isExtensionUpdate(argv)) return { kind: "update-deferred" };
+	if (first === "update" && argv.length === 2 && (argv[1] === "--help" || argv[1] === "-h")) return { kind: "help" };
+	if (first === "update" && argv.slice(1).some((arg) => arg === "--self" || arg === "--all" || arg === "pi" || arg === "self")) return { kind: "update-deferred" };
+	if (first === "update" && argv.length === 1) return { kind: "update-pi-rust" };
+	if (first === "update" && isPiRustVersionArg(argv[1])) return argv.length > 2
+		? { kind: "usage-error", message: UPDATE_USAGE }
+		: { kind: "update-pi-rust", version: argv[1] };
+	if (first === "update" && !isExtensionUpdate(argv)) return { kind: "usage-error", message: UPDATE_USAGE };
+	if (first === "upgrade") return parseUpgradeCommand(argv.slice(1));
 	return { kind: "run", args: [...argv] };
 }
 
@@ -379,9 +407,13 @@ export function helpText(version        , piRustVersion        )         {
 		"      copy Pi credentials, MCP config and missing default model keys into the isolated home",
 		"  gslite --mode rpc          run pi-rust in RPC mode",
 		"  gslite setup               provision the pinned pi-rust binary and exit",
-		"  gslite upgrade [version]   install the latest (or chosen) pi-rust release",
+		"  gslite update [version]    install the latest (or chosen) pi-rust release",
 		"  gslite extensions ...      list/install/remove/enable/disable extensions",
 		"  gslite update --extensions update installed extensions",
+		"  gslite upgrade [--channel release|main]",
+		"      upgrade GSLite itself; release (default) reinstalls the latest published GSLite",
+		"      (npm, else GitHub) with its pinned Gentle AI; main installs GSLite main and builds",
+		"      Gentle AI main from source (needs Go 1.25.10 or newer on PATH)",
 		"  gslite --help | -h         show this help",
 		"  gslite --version | -v      show the GSLite and pi-rust versions",
 		"",
@@ -391,6 +423,8 @@ export function helpText(version        , piRustVersion        )         {
 		"    <home>/agent             agent state (sessions, settings, auth)",
 		"    <home>/gentle-ai         GSLite configuration",
 		"    <home>/runtime/pi-rust   pinned pi-rust binaries, downloaded on first use",
+		"    <home>/channel.json      GSLite upgrade channel (gslite upgrade)",
+		"    <home>/main/gentle-ai    Gentle AI builds of the main channel",
 		"",
 		"Environment:",
 		"  GSLITE_PI_RUST_BIN  absolute path to an existing pi-rust binary; skips provisioning",
@@ -462,6 +496,8 @@ export function spawnPiRustChild(
 	attachChildSignalForwarding(child, proc);
 	return child;
 }
+
+
 
 
 
@@ -559,7 +595,7 @@ export async function runGslite(argv                   , deps            )      
 		return 0;
 	}
 	if (command.kind === "update-deferred") {
-		deps.stderr.write("gslite: updating the GSLite package is not available yet; reinstall it with pnpm. Use 'gslite upgrade' for pi-rust and 'gslite update --extensions' for extensions.\n");
+		deps.stderr.write("gslite: unsupported update request. Use 'gslite update [version]' for pi-rust, 'gslite update --extensions' for extensions, or 'gslite upgrade' for GSLite.\n");
 		return 1;
 	}
 	if (command.kind === "usage-error") {
@@ -602,10 +638,20 @@ export async function runGslite(argv                   , deps            )      
 		deps.stderr.write(`gslite: ${message(error)}\n`);
 		return 1;
 	}
-	if (command.kind === "upgrade") {
+	if (command.kind === "update-pi-rust") {
 		try {
 			const result = await deps.upgradePiRust(layout, command.version);
 			deps.stdout.write(`gslite: pi-rust ${result.version} is now active at ${result.binaryPath}\n`);
+			return 0;
+		} catch (error) {
+			deps.stderr.write(`gslite: ${message(error)}\n`);
+			return 1;
+		}
+	}
+	if (command.kind === "upgrade-gslite") {
+		try {
+			const result = await deps.upgradeGslite(layout, command.channel);
+			for (const line of result.lines) deps.stdout.write(`gslite: ${line}\n`);
 			return 0;
 		} catch (error) {
 			deps.stderr.write(`gslite: ${message(error)}\n`);
