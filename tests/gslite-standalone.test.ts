@@ -2140,6 +2140,7 @@ test("main upgrade at the latest commits still reinstalls GSLite main and keeps 
 	const binary = join(f.home, "main", "gentle-ai", GENTLE_AI_SHA, EXE);
 	await mkdir(path.dirname(binary), { recursive: true });
 	await writeFile(binary, "built gentle-ai");
+	if (process.platform !== "win32") await chmod(binary, 0o755);
 	await writeFile(f.registration, registrationText(binary));
 	const commands = fakeCommands((command, args) => {
 		if (command === "pnpm" && (args[0] === "--version" || args[0] === "add")) return {};
@@ -2180,6 +2181,7 @@ test("main upgrade installs GSLite main without rebuilding an already current Ge
 	const binary = join(f.home, "main", "gentle-ai", GENTLE_AI_SHA, EXE);
 	await mkdir(path.dirname(binary), { recursive: true });
 	await writeFile(binary, "built gentle-ai");
+	if (process.platform !== "win32") await chmod(binary, 0o755);
 	await writeFile(f.registration, registrationText(binary));
 	const commands = fakeCommands((command, args) => {
 		if (command === "pnpm" && args[0] === "--version") return {};
@@ -2202,10 +2204,12 @@ test("main upgrade rebuilds Gentle AI when the main registration is invalid, for
 		if (setup === "missing-binary") await writeFile(f.registration, registrationText(target));
 		else {
 			await writeFile(target, "built gentle-ai");
+			if (process.platform !== "win32") await chmod(target, 0o755);
 			const registered = setup === "foreign" ? join(f.root, "other-gentle-ai", EXE) : target;
 			if (setup === "foreign") {
 				await mkdir(path.dirname(registered), { recursive: true });
 				await writeFile(registered, "other");
+				if (process.platform !== "win32") await chmod(registered, 0o755);
 				await writeFile(f.registration, registrationText(registered));
 			} else await writeFile(f.registration, `${JSON.stringify({ schema: "wrong-schema", path: target })}\n`);
 		}
