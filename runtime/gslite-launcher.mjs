@@ -239,15 +239,22 @@ function parseLinkedJson(text                    )                              
 	return text === undefined ? undefined : parseSettingsObject(text.replace(/^\uFEFF/, ""));
 }
 
-// pi-rust 0.12.56 options that consume the next argument, even `--` or `-ne`
-// (`--name -- -ne` names the session `--` and disables extensions).
+// pi-rust 0.12.56 options that consume the next argument unconditionally,
+// even `--` or `-ne` (`--name -- -ne` names the session `--` and disables
+// extensions).
 const PI_RUST_VALUE_OPTIONS = new Set([
-	"--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--mode",
+	"--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt",
 	"--session", "--session-id", "--fork", "--session-dir", "--name", "-n", "--models", "--tools", "-t",
 	"--exclude-tools", "-xt", "--thinking", "--extension", "-e", "--skill", "--prompt-template", "--theme",
-	"--use-theme", "--export", "--tui-mode", "--extension-runtime", "--max-turns", "--max-cost",
+	"--export", "--max-turns", "--max-cost",
 	"--output-schema", "--output-retries",
 ]);
+// pi-rust 0.12.56 options that consume the next argument only when it is not a
+// single-dash option or the `--` terminator: a value or a `--`-prefixed token
+// is consumed (pi then validates it), while `-ne`, `-x` or a bare `-` is read
+// as a flag and `--` ends the options. So `--mode -ne` reads `-ne` as the flag
+// and then reports the missing mode, while `--mode --foo` consumes `--foo`.
+const PI_RUST_VALUE_OPTIONS_CONDITIONAL = new Set(["--mode", "--use-theme", "--tui-mode", "--extension-runtime"]);
 
 // `trust`: the last --approve/-a or --no-approve/-na, which decides project
 // trust for the run. Arguments after a bare `--` are messages.
@@ -261,8 +268,12 @@ export function piRunFlags(args                   )             {
 	for (let index = 0; index < args.length; index += 1) {
 		const arg = args[index] ;
 		if (arg === "--") break;
-		if (PI_RUST_VALUE_OPTIONS.has(arg)) index += 1;
-		else if (arg === "--no-extensions" || arg === "-ne") flags.noExtensions = true;
+		if (PI_RUST_VALUE_OPTIONS.has(arg)) {
+			index += 1;
+		} else if (PI_RUST_VALUE_OPTIONS_CONDITIONAL.has(arg)) {
+			const next = args[index + 1];
+			if (next !== undefined && next !== "--" && (next.startsWith("--") || !next.startsWith("-"))) index += 1;
+		} else if (arg === "--no-extensions" || arg === "-ne") flags.noExtensions = true;
 		else if (arg === "--approve" || arg === "-a") flags.trust = "approve";
 		else if (arg === "--no-approve" || arg === "-na") flags.trust = "no-approve";
 	}
@@ -391,6 +402,10 @@ export function checkGentlePiVersion(spec                    , installedVersion 
 	if (spec === undefined) return "accepted";
 	const range = parseNpmRange(spec);
 	if (!range) return NPM_DIST_TAG.test(spec) ? "accepted" : "unknown-spec";
+	// pi-rust 0.12.56's locked nodejs-semver rejects an installed version string
+	// over 256 bytes before comparing it, so the package loads nothing. A no-spec
+	// or dist-tag source never parses the version and accepts any string.
+	if (Buffer.byteLength(installedVersion, "utf8") > 256) return "rejected";
 	const version = parseInstalledVersion(installedVersion);
 	if (!version) return "unknown-version";
 	return satisfiesNpmRange(version, range) ? "accepted" : "rejected";
@@ -399,12 +414,17 @@ export function checkGentlePiVersion(spec                    , installedVersion 
 // ---- the gentle-pi declaration in a settings.json ----
 
 // The version spec of an `npm:gentle-pi[@<spec>]` source; null when the source
-// is not npm gentle-pi (an empty `@` spec loads nothing in pi-rust).
+// is not npm gentle-pi (an empty `@` spec loads nothing in pi-rust). pi-rust
+// 0.12.56 trims the text after `npm:` before matching the package name, so
+// `npm:gentle-pi `, `npm: gentle-pi` and `npm:gentle-pi@5.3.0 ` all load gentle-pi
+// while a leading space before `npm:` does not.
 function gentlePiSpec(source        )                           {
-	if (source === "npm:gentle-pi") return {};
-	if (!source.startsWith("npm:gentle-pi@")) return null;
-	const spec = source.slice("npm:gentle-pi@".length);
-	return spec.trim() === "" ? null : { spec };
+	if (!source.startsWith("npm:")) return null;
+	const rest = source.slice("npm:".length).trim();
+	if (rest === "gentle-pi") return {};
+	if (!rest.startsWith("gentle-pi@")) return null;
+	const spec = rest.slice("gentle-pi@".length).trim();
+	return spec === "" ? null : { spec };
 }
 
 // `declared`: the settings load the whole npm gentle-pi package, from plain
@@ -458,7 +478,9 @@ function manifestResourcePaths(manifest                         )               
 		if (entries === undefined) continue;
 		if (!Array.isArray(entries)) return undefined;
 		for (const entry of entries) {
-			if (typeof entry !== "string" || entry.trim() === "" || /[*?!{}[\]\\]/.test(entry)) return undefined;
+			// pi-rust treats a leading `-` or `+` (like `!`) as an override directive
+			// on the listed paths, never as a literal path to load.
+			if (typeof entry !== "string" || entry.trim() === "" || entry.startsWith("-") || entry.startsWith("+") || /[*?!{}[\]\\]/.test(entry)) return undefined;
 			if (nodePath.posix.isAbsolute(entry) || nodePath.win32.isAbsolute(entry) || entry.split("/").includes("..")) return undefined;
 			paths.push(entry);
 		}
@@ -482,15 +504,121 @@ function isExtensionIndex(name        )          {
 	return /^index\.(?:ts|js)$/.test(name);
 }
 
+// pi-rust 0.12.56 directory discovery ignores files excluded by the ignore
+// files in the listed directory itself (`.gitignore`, `.ignore`, `.fdignore`),
+// applied to the whole subtree; ignore files in ancestors or nested
+// directories are not consulted for this walk. The launcher reads only these,
+// and treats anything it cannot evaluate conservatively (as if ignored).
+const DISCOVERY_IGNORE_FILES = [".gitignore", ".ignore", ".fdignore"]         ;
+
+
+
+function compileIgnoreGlob(pattern        )                     {
+	let out = "";
+	for (let index = 0; index < pattern.length; index += 1) {
+		const c = pattern[index] ;
+		if (c === "*") {
+			if (pattern[index + 1] === "*") return undefined; // `**` is not evaluated
+			out += "[^/]*";
+		} else if (c === "?") {
+			out += "[^/]";
+		} else if (c === "[" || c === "]" || c === "\\") {
+			return undefined; // character classes and escapes are not evaluated
+		} else {
+			out += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		}
+	}
+	return new RegExp(`^${out}$`);
+}
+
+// A gitignore-style rules list; undefined when a line uses syntax the launcher
+// cannot evaluate (then nothing is assumed loadable).
+function parseIgnoreRules(text        )                           {
+	const rules               = [];
+	for (let line of text.split(/\r?\n/)) {
+		line = line.replace(/[ \t]+$/, "");
+		if (line.includes("\\")) return undefined;
+		if (line === "" || line.startsWith("#")) continue;
+		let negate = false;
+		if (line.startsWith("!")) { negate = true; line = line.slice(1); }
+		if (line === "") continue;
+		let dirOnly = false;
+		if (line.endsWith("/")) { dirOnly = true; line = line.slice(0, -1); }
+		let anchored = false;
+		if (line.startsWith("/")) { anchored = true; line = line.slice(1); }
+		if (line === "") continue;
+		const test = compileIgnoreGlob(line);
+		if (!test) return undefined;
+		rules.push({ negate, dirOnly, anchored, pattern: line, test });
+	}
+	return rules;
+}
+
+function ignoreRuleMatches(rule            , relPath        , isDir         )          {
+	if (rule.dirOnly && !isDir) return false;
+	if (rule.anchored || rule.pattern.includes("/")) return rule.test.test(relPath);
+	const segments = relPath.split("/");
+	return segments.some((segment, index) => {
+		const segmentIsDir = isDir || index < segments.length - 1;
+		if (rule.dirOnly && !segmentIsDir) return false;
+		return rule.test.test(segment);
+	});
+}
+
+function ignoredByRules(rules                       , relPath        , isDir         )          {
+	let ignored = false;
+	for (const rule of rules) if (ignoreRuleMatches(rule, relPath, isDir)) ignored = !rule.negate;
+	return ignored;
+}
+
+// A path is ignored when any ancestor directory is ignored (gitignore cannot
+// re-include a file below an ignored directory).
+function isIgnoredPath(rules                       , relPath        , isDir         )          {
+	const segments = relPath.split("/");
+	for (let index = 0; index < segments.length - (isDir ? 0 : 1); index += 1) {
+		if (ignoredByRules(rules, segments.slice(0, index + 1).join("/"), true)) return true;
+	}
+	return ignoredByRules(rules, relPath, isDir);
+}
+
+// `null`: no ignore files; `undefined`: an ignore file the launcher cannot
+// evaluate, so nothing is assumed loadable (keep the injection).
+async function readDiscoveryIgnoreRules(dir        , deps            )                                                    {
+	const rules               = [];
+	let found = false;
+	for (const name of DISCOVERY_IGNORE_FILES) {
+		let text                    ;
+		try {
+			text = await deps.readTextFile(nodePath.join(dir, name));
+		} catch {
+			return undefined;
+		}
+		if (text === undefined) continue;
+		found = true;
+		const parsed = parseIgnoreRules(text);
+		if (!parsed) return undefined;
+		rules.push(...parsed);
+	}
+	return found ? rules : null;
+}
+
 async function listsLoadableExtension(path        , deps            )                   {
 	const resource = await deps.readPackageResource(path);
 	if (resource.kind === "file") return isExtensionScript(nodePath.basename(path));
 	if (resource.kind !== "directory") return false;
-	if (resource.files.some(isExtensionScript)) return true;
+	const ignores = await readDiscoveryIgnoreRules(path, deps);
+	if (ignores === undefined) return false;
+	const rules = ignores ?? [];
+	const loadableFile = (name        ) => isExtensionScript(name) && !isIgnoredPath(rules, name, false);
+	if (resource.files.some(loadableFile)) return true;
 	for (const directory of resource.directories) {
 		if (directory.startsWith(".") || directory === "node_modules") continue;
+		if (isIgnoredPath(rules, directory, true)) continue;
 		const child = await deps.readPackageResource(nodePath.join(path, directory));
-		if (child.kind === "directory" && child.files.some(isExtensionIndex)) return true;
+		if (child.kind !== "directory") continue;
+		for (const file of child.files) {
+			if (isExtensionIndex(file) && !isIgnoredPath(rules, `${directory}/${file}`, false)) return true;
+		}
 	}
 	return false;
 }
@@ -833,6 +961,12 @@ export function spawnPiRustChild(
 
 
 
+
+
+
+
+
+
 function message(error         )         {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -940,6 +1074,64 @@ async function confirmsGentlePi(dir        , sources                   , deps   
 	return usable;
 }
 
+// pi-rust opens `--session <path>` in the session file's stored working
+// directory, so a resumed session may run a different project than the launch
+// cwd; the launcher must check that project, not the launch cwd. A session id
+// (not a file path) stays in the current project, and pi-rust aborts when an
+// id resolves to a different project.
+function sessionArg(args                   )                     {
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index] ;
+		if (arg === "--") break;
+		if (arg === "--session") return args[index + 1];
+		if (arg.startsWith("--session=")) return arg.slice("--session=".length);
+	}
+	return undefined;
+}
+
+function sessionHeaderCwd(header        )                     {
+	const line = header.split(/\r?\n/, 1)[0] ?? "";
+	let value         ;
+	try {
+		value = JSON.parse(line);
+	} catch {
+		return undefined;
+	}
+	const cwd = value && typeof value === "object" && !Array.isArray(value) ? (value                     ).cwd : undefined;
+	return typeof cwd === "string" && cwd.trim() !== "" ? cwd : undefined;
+}
+
+// The project `.pi` directory pi-rust reads for settings: from a resumed
+// session's stored cwd when `--session <path>` names a session file, else from
+// the launch cwd. undefined when it cannot be established, which keeps the
+// GSLite injection.
+async function effectiveProjectDir(args                   , deps            )                              {
+	const session = sessionArg(args);
+	if (session !== undefined) {
+		let header                    ;
+		try {
+			header = await deps.readTextFile(session);
+		} catch (error) {
+			deps.stderr.write(`gslite: could not read the resumed session ${session} (${message(error)}); injecting the GSLite package\n`);
+			return undefined;
+		}
+		if (header !== undefined) {
+			const cwd = sessionHeaderCwd(header);
+			if (cwd) return projectPiDir(cwd);
+			deps.stderr.write(`gslite: could not establish the resumed session's project from ${session}; injecting the GSLite package\n`);
+			return undefined;
+		}
+		// Not a regular file: a session id (or a path pi-rust will reject), so
+		// the project stays the launch cwd.
+	}
+	try {
+		return projectPiDir(deps.cwd());
+	} catch (error) {
+		deps.stderr.write(`gslite: could not resolve the working directory (${message(error)}); injecting the GSLite package\n`);
+		return undefined;
+	}
+}
+
 // A linked Pi home whose settings declare npm gentle-pi loads that package
 // itself; injecting GSLite too would register every shared skill, prompt and
 // theme twice (issue #24), so the launch defers to the home's package. Any
@@ -957,7 +1149,8 @@ async function injectsPackage(layout              , args                   , dep
 	// An untrusted project's settings are ignored; a trusted project's
 	// npm:gentle-pi entry replaces the home's, whatever its spec or filters.
 	if (flags.trust === "no-approve") return false;
-	const projectDir = projectPiDir(deps.cwd);
+	const projectDir = await effectiveProjectDir(args, deps);
+	if (!projectDir) return true;
 	const project = await readGentlePiDeclaration(projectDir, deps);
 	if (!project) return true;
 	if (project.status === "none") return false;

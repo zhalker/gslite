@@ -109,6 +109,12 @@ function readOptionalAgentFile(path) {
 	}
 }
 
+// An arbitrary regular file the launcher reads (a discovery ignore file or a
+// resumed session file); undefined when missing or not a regular file.
+function readTextFile(path) {
+	return readOptionalAgentFile(path);
+}
+
 // A listed package resource, following symlinks as pi-rust does: a regular
 // file, or a directory with its immediate regular files and subdirectories.
 // Anything missing, unreadable or special reads as missing.
@@ -357,7 +363,8 @@ try {
 		readAgentSettings,
 		readAgentPackageManifest,
 		readPackageResource,
-		cwd: process.cwd(),
+		readTextFile,
+		cwd: () => process.cwd(),
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),
