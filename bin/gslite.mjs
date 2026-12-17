@@ -5,7 +5,7 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -83,8 +83,8 @@ function writeHomePreference(home, mode) {
 	writeFileAtomic(gsliteConfigPath(home), gsliteConfigText(mode), 0o600);
 }
 
-// Linked Pi home files, only read: a symlink is followed as Pi follows it, and
-// a missing or non-regular file reads as undefined.
+// Linked Pi home and project <cwd>/.pi files, only read: a symlink is followed
+// as Pi follows it, and a missing or non-regular file reads as undefined.
 function readAgentSettings(agentDir) {
 	return readOptionalAgentFile(agentSettingsPath(agentDir));
 }
@@ -106,6 +106,34 @@ function readOptionalAgentFile(path) {
 		return readFileSync(fd, "utf8");
 	} finally {
 		closeSync(fd);
+	}
+}
+
+// A listed package resource, following symlinks as pi-rust does: a regular
+// file, or a directory with its immediate regular files and subdirectories.
+// Anything missing, unreadable or special reads as missing.
+function readPackageResource(path) {
+	try {
+		const stats = statSync(path);
+		if (stats.isFile()) return { kind: "file" };
+		if (!stats.isDirectory()) return { kind: "missing" };
+		const files = [];
+		const directories = [];
+		for (const entry of readdirSync(path, { withFileTypes: true })) {
+			let kind = entry;
+			if (entry.isSymbolicLink()) {
+				try {
+					kind = statSync(join(path, entry.name));
+				} catch {
+					continue;
+				}
+			}
+			if (kind.isFile()) files.push(entry.name);
+			else if (kind.isDirectory()) directories.push(entry.name);
+		}
+		return { kind: "directory", files, directories };
+	} catch {
+		return { kind: "missing" };
 	}
 }
 
@@ -328,6 +356,8 @@ try {
 		importFs,
 		readAgentSettings,
 		readAgentPackageManifest,
+		readPackageResource,
+		cwd: process.cwd(),
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),

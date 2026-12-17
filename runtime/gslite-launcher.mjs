@@ -228,47 +228,284 @@ export function agentNpmPackageManifestPath(agentDir        , name        , path
 	return path.join(agentDir, "npm", "node_modules", name, "package.json");
 }
 
-function isInstalledManifest(text                    , name        )          {
-	return text !== undefined && parseSettingsObject(text)?.name === name;
+// pi-rust's project settings and project packages live in <cwd>/.pi, laid out
+// like an agent home.
+export function projectPiDir(cwd        , path                           = nodePath)         {
+	return path.join(cwd, ".pi");
 }
 
-// pi-rust skips settings packages under --no-extensions / -ne but still loads
-// an explicit --extension; arguments after `--` are messages.
-export function disablesExtensionDiscovery(args                   )          {
-	for (const arg of args) {
-		if (arg === "--") return false;
-		if (arg === "--no-extensions" || arg === "-ne") return true;
+// pi-rust strips a leading UTF-8 BOM from settings.json and package.json.
+function parseLinkedJson(text                    )                                      {
+	return text === undefined ? undefined : parseSettingsObject(text.replace(/^\uFEFF/, ""));
+}
+
+// pi-rust 0.12.56 options that consume the next argument, even `--` or `-ne`
+// (`--name -- -ne` names the session `--` and disables extensions).
+const PI_RUST_VALUE_OPTIONS = new Set([
+	"--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--mode",
+	"--session", "--session-id", "--fork", "--session-dir", "--name", "-n", "--models", "--tools", "-t",
+	"--exclude-tools", "-xt", "--thinking", "--extension", "-e", "--skill", "--prompt-template", "--theme",
+	"--use-theme", "--export", "--tui-mode", "--extension-runtime", "--max-turns", "--max-cost",
+	"--output-schema", "--output-retries",
+]);
+
+// `trust`: the last --approve/-a or --no-approve/-na, which decides project
+// trust for the run. Arguments after a bare `--` are messages.
+
+
+
+
+
+export function piRunFlags(args                   )             {
+	const flags             = { noExtensions: false };
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index] ;
+		if (arg === "--") break;
+		if (PI_RUST_VALUE_OPTIONS.has(arg)) index += 1;
+		else if (arg === "--no-extensions" || arg === "-ne") flags.noExtensions = true;
+		else if (arg === "--approve" || arg === "-a") flags.trust = "approve";
+		else if (arg === "--no-approve" || arg === "-na") flags.trust = "no-approve";
 	}
-	return false;
+	return flags;
 }
 
-// `npm:gentle-pi` with an optional version or range, exactly as Pi writes it.
-const GENTLE_PI_NPM_SOURCE = /^npm:gentle-pi(?:@\S+)?$/;
+// pi-rust loads no settings package extensions under --no-extensions / -ne but
+// still loads an explicit --extension.
+export function disablesExtensionDiscovery(args                   )          {
+	return piRunFlags(args).noExtensions;
+}
 
-// `declared`: the settings load the whole npm gentle-pi package, from a plain
-// source string or an object holding only `source`. `uncertain`: a gentle-pi
-// entry carries options (resource filters or keys the launcher does not
-// know) that may leave part of it unloaded, so nothing is assumed. `none`: no
-// npm gentle-pi entry, or settings that are missing or not a JSON object.
+// ---- npm version specs, checked as pi-rust 0.12.56 checks an installed package ----
+
+
+
+
+const SEMVER_NUMBER = "0|[1-9]\\d*";
+const SEMVER_PRE_ID = "(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)";
+const SEMVER_PRE = `${SEMVER_PRE_ID}(?:\\.${SEMVER_PRE_ID})*`;
+const SEMVER_BUILD = "(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?";
+const SEMVER_X = `x|X|\\*|${SEMVER_NUMBER}`;
+const INSTALLED_VERSION = new RegExp(`^v?(${SEMVER_NUMBER})\\.(${SEMVER_NUMBER})\\.(${SEMVER_NUMBER})(?:-(${SEMVER_PRE}))?${SEMVER_BUILD}$`);
+const RANGE_TOKEN = new RegExp(`^(<=|>=|<|>|=|~>|~|\\^)?v?(${SEMVER_X})(?:\\.(${SEMVER_X})(?:\\.(${SEMVER_X})(?:-(${SEMVER_PRE}))?${SEMVER_BUILD})?)?$`);
+// An npm dist-tag such as `latest` or `next`; pi-rust accepts any string version for it.
+const NPM_DIST_TAG = /^[A-Za-z][A-Za-z0-9._-]*$/;
+
+function semver(major        , minor        , patch        , pre                      = [])         {
+	return { major, minor, patch, pre };
+}
+
+function parsePre(text                    )                      {
+	return text ? text.split(".").map((id) => (/^\d+$/.test(id) ? Number(id) : id)) : [];
+}
+
+function parseInstalledVersion(text        )                     {
+	const match = INSTALLED_VERSION.exec(text);
+	return match ? semver(Number(match[1]), Number(match[2]), Number(match[3]), parsePre(match[4])) : undefined;
+}
+
+function compareSemVer(a        , b        )         {
+	for (const key of ["major", "minor", "patch"]         ) if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
+	if (a.pre.length === 0 || b.pre.length === 0) return b.pre.length - a.pre.length;
+	for (let index = 0; index < Math.max(a.pre.length, b.pre.length); index += 1) {
+		const x = a.pre[index], y = b.pre[index];
+		if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
+		if (x === y) continue;
+		if (typeof x !== typeof y) return typeof x === "number" ? -1 : 1;
+		return x < y ? -1 : 1;
+	}
+	return 0;
+}
+
+// One range token as npm desugars it into comparators; [] accepts any release.
+function rangeTokenComparators(token        )                           {
+	const match = RANGE_TOKEN.exec(token);
+	if (!match) return undefined;
+	const op = match[1] ?? "";
+	const isX = (part                    ) => part === undefined || part === "x" || part === "X" || part === "*";
+	if (isX(match[2])) return op === "<" || op === ">" ? [{ op: "<", version: semver(0, 0, 0, [0]) }] : [];
+	const major = Number(match[2]);
+	const minor = isX(match[3]) ? undefined : Number(match[3]);
+	const patch = minor === undefined || isX(match[4]) ? undefined : Number(match[4]);
+	const pre = patch === undefined ? [] : parsePre(match[5]);
+	const atLeast = (version        )             => ({ op: ">=", version });
+	const below = (version        )             => ({ op: "<", version });
+	const nextMajor = below(semver(major + 1, 0, 0, [0]));
+	if (op === "" || op === "=") {
+		if (minor === undefined) return [atLeast(semver(major, 0, 0)), nextMajor];
+		if (patch === undefined) return [atLeast(semver(major, minor, 0)), below(semver(major, minor + 1, 0, [0]))];
+		return [{ op: "=", version: semver(major, minor, patch, pre) }];
+	}
+	if (op === "~" || op === "~>") {
+		if (minor === undefined) return [atLeast(semver(major, 0, 0)), nextMajor];
+		return [atLeast(semver(major, minor, patch ?? 0, pre)), below(semver(major, minor + 1, 0, [0]))];
+	}
+	if (op === "^") {
+		if (minor === undefined) return [atLeast(semver(major, 0, 0)), nextMajor];
+		if (major > 0) return [atLeast(semver(major, minor, patch ?? 0, pre)), nextMajor];
+		if (patch === undefined || minor > 0) return [atLeast(semver(0, minor, patch ?? 0, pre)), below(semver(0, minor + 1, 0, [0]))];
+		return [atLeast(semver(0, 0, patch, pre)), below(semver(0, 0, patch + 1, [0]))];
+	}
+	if (patch !== undefined) return [{ op: op                    , version: semver(major, minor , patch, pre) }];
+	if (op === ">") return [atLeast(minor === undefined ? semver(major + 1, 0, 0) : semver(major, minor + 1, 0))];
+	if (op === ">=") return [atLeast(semver(major, minor ?? 0, 0))];
+	if (op === "<=") return [minor === undefined ? nextMajor : below(semver(major, minor + 1, 0, [0]))];
+	return [below(semver(major, minor ?? 0, 0, [0]))];
+}
+
+// An npm range: `||` alternatives of space-separated tokens or `a - b`.
+function parseNpmRange(spec        )                             {
+	const sets                 = [];
+	for (const alternative of spec.split("||")) {
+		const text = alternative.trim().replace(/(<=|>=|<|>|=|~>|~|\^)\s+/g, "$1");
+		// An operator on either end of a hyphen range makes its token invalid.
+		const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(text);
+		const tokens = hyphen ? [`>=${hyphen[1]}`, `<=${hyphen[2]}`] : text.split(/\s+/).filter(Boolean);
+		const set               = [];
+		for (const token of tokens) {
+			const comparators = rangeTokenComparators(token);
+			if (!comparators) return undefined;
+			set.push(...comparators);
+		}
+		sets.push(set);
+	}
+	return sets;
+}
+
+function satisfiesComparator(version        , { op, version: bound }            )          {
+	const order = compareSemVer(version, bound);
+	return op === "=" ? order === 0 : op === "<" ? order < 0 : op === "<=" ? order <= 0 : op === ">" ? order > 0 : order >= 0;
+}
+
+// A prerelease satisfies a set only when one of its bounds is a prerelease of
+// the same major.minor.patch, as in npm.
+function satisfiesNpmRange(version        , sets                         )          {
+	const samePatch = (bound        ) => bound.pre.length > 0 && bound.major === version.major && bound.minor === version.minor && bound.patch === version.patch;
+	return sets.some((set) => set.every((comparator) => satisfiesComparator(version, comparator)) && (version.pre.length === 0 || set.some((comparator) => samePatch(comparator.version))));
+}
+
+// `unknown-spec`: a spec that is neither an npm range nor a dist-tag;
+// `unknown-version`: a range checked against a version that is not semver.
+
+
+export function checkGentlePiVersion(spec                    , installedVersion        )                       {
+	if (spec === undefined) return "accepted";
+	const range = parseNpmRange(spec);
+	if (!range) return NPM_DIST_TAG.test(spec) ? "accepted" : "unknown-spec";
+	const version = parseInstalledVersion(installedVersion);
+	if (!version) return "unknown-version";
+	return satisfiesNpmRange(version, range) ? "accepted" : "rejected";
+}
+
+// ---- the gentle-pi declaration in a settings.json ----
+
+// The version spec of an `npm:gentle-pi[@<spec>]` source; null when the source
+// is not npm gentle-pi (an empty `@` spec loads nothing in pi-rust).
+function gentlePiSpec(source        )                           {
+	if (source === "npm:gentle-pi") return {};
+	if (!source.startsWith("npm:gentle-pi@")) return null;
+	const spec = source.slice("npm:gentle-pi@".length);
+	return spec.trim() === "" ? null : { spec };
+}
+
+// `declared`: the settings load the whole npm gentle-pi package, from plain
+// source strings or objects holding only `source` (listed in `sources`).
+// `uncertain`: a gentle-pi entry carries options (resource filters or keys the
+// launcher does not know) that may leave part of it unloaded, so nothing is
+// assumed. `none`: no npm gentle-pi entry, or settings that are missing or not
+// a JSON object.
+
+
+
 
 
 export function gentlePiDeclaration(settingsText                    )                      {
-	if (settingsText === undefined) return "none";
-	const packages = parseSettingsObject(settingsText)?.packages;
-	if (!Array.isArray(packages)) return "none";
-	let declared = false;
+	const packages = parseLinkedJson(settingsText)?.packages;
+	const sources           = [];
+	if (!Array.isArray(packages)) return { status: "none", sources };
 	for (const entry of packages) {
 		if (typeof entry === "string") {
-			if (GENTLE_PI_NPM_SOURCE.test(entry)) declared = true;
+			if (gentlePiSpec(entry)) sources.push(entry);
 			continue;
 		}
 		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
 		const source = (entry                        ).source;
-		if (typeof source !== "string" || !GENTLE_PI_NPM_SOURCE.test(source)) continue;
-		if (Object.keys(entry).length !== 1) return "uncertain";
-		declared = true;
+		if (typeof source !== "string" || !gentlePiSpec(source)) continue;
+		if (Object.keys(entry).length !== 1) return { status: "uncertain", sources: [source] };
+		sources.push(source);
 	}
-	return declared ? "declared" : "none";
+	return { status: sources.length > 0 ? "declared" : "none", sources };
+}
+
+// What a listed package resource path holds, following symlinks as pi-rust
+// does: a regular file, a directory with the names of its immediate regular
+// files and subdirectories, or anything else (missing, unreadable, special).
+
+
+// The resource paths an installed package's `pi` manifest lists, split into
+// extensions and the rest, when every one is a plain path inside the package;
+// undefined when the manifest is missing or malformed or an entry is a glob,
+// an exclusion or points outside the package.
+const PI_RESOURCE_KEYS = ["extensions", "skills", "prompts", "themes"]         ;
+
+function manifestResourcePaths(manifest                         )                                                         {
+	const pi = manifest.pi;
+	if (!pi || typeof pi !== "object" || Array.isArray(pi)) return undefined;
+	const extensions           = [];
+	const others           = [];
+	for (const key of PI_RESOURCE_KEYS) {
+		const paths = key === "extensions" ? extensions : others;
+		const entries = (pi                           )[key];
+		if (entries === undefined) continue;
+		if (!Array.isArray(entries)) return undefined;
+		for (const entry of entries) {
+			if (typeof entry !== "string" || entry.trim() === "" || /[*?!{}[\]\\]/.test(entry)) return undefined;
+			if (nodePath.posix.isAbsolute(entry) || nodePath.win32.isAbsolute(entry) || entry.split("/").includes("..")) return undefined;
+			paths.push(entry);
+		}
+	}
+	return { extensions, others };
+}
+
+// pi-rust 0.12.56 loads a listed extension file ending in .ts or .js; from a
+// listed directory, its top-level non-hidden .ts/.js files (only index.ts or
+// index.js when present) and the index.ts/index.js of its subdirectories. It
+// skips .mjs, .cjs, .mts, .tsx, upper-case extensions and deeper files, and a
+// .d.ts fails the launch. Presence is the evidence; a script that throws on
+// load still fails the launch either way.
+// Regexes, not string literals: the runtime build rewrites `.ts` before a
+// quote to `.mjs`.
+function isExtensionScript(name        )          {
+	return /^[^.].*\.(?:ts|js)$/.test(name) && !/\.d\.ts$/.test(name);
+}
+
+function isExtensionIndex(name        )          {
+	return /^index\.(?:ts|js)$/.test(name);
+}
+
+async function listsLoadableExtension(path        , deps            )                   {
+	const resource = await deps.readPackageResource(path);
+	if (resource.kind === "file") return isExtensionScript(nodePath.basename(path));
+	if (resource.kind !== "directory") return false;
+	if (resource.files.some(isExtensionScript)) return true;
+	for (const directory of resource.directories) {
+		if (directory.startsWith(".") || directory === "node_modules") continue;
+		const child = await deps.readPackageResource(nodePath.join(path, directory));
+		if (child.kind === "directory" && child.files.some(isExtensionIndex)) return true;
+	}
+	return false;
+}
+
+// GSLite's harness is the package's extensions: at least one listed, each with
+// a script pi-rust loads, and every other listed resource present.
+async function loadsPackageResources(manifest                         , packageDir        , deps            )                   {
+	const resources = manifestResourcePaths(manifest);
+	if (!resources || resources.extensions.length === 0) return false;
+	for (const entry of resources.extensions) if (!(await listsLoadableExtension(nodePath.join(packageDir, entry), deps))) return false;
+	for (const entry of resources.others) {
+		const resource = await deps.readPackageResource(nodePath.join(packageDir, entry));
+		if (resource.kind === "missing" || (resource.kind === "directory" && resource.files.length + resource.directories.length === 0)) return false;
+	}
+	return true;
 }
 
 // Directories the launcher may create before a launch.
@@ -591,6 +828,11 @@ export function spawnPiRustChild(
 
 
 
+
+
+
+
+
 function message(error         )         {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -652,38 +894,82 @@ function runImportPi(dryRun         , deps            )         {
 	return 1;
 }
 
+// The gentle-pi declaration of `dir`/settings.json (an agent home or a
+// project's .pi); undefined after reporting a read failure.
+async function readGentlePiDeclaration(dir        , deps            )                                           {
+	try {
+		return gentlePiDeclaration(await deps.readAgentSettings(dir));
+	} catch (error) {
+		deps.stderr.write(`gslite: could not read ${agentSettingsPath(dir)} (${message(error)}); injecting the GSLite package\n`);
+		return undefined;
+	}
+}
+
+function warnUncertain(dir        , deps            )       {
+	deps.stderr.write(`gslite: ${agentSettingsPath(dir)} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`);
+}
+
+// True when pi-rust loads the whole declared gentle-pi from `dir`: installed
+// under its npm directory with a string version every declared spec accepts,
+// and every resource its manifest lists present. Otherwise reports why.
+async function confirmsGentlePi(dir        , sources                   , deps            )                   {
+	const settingsPath = agentSettingsPath(dir);
+	const manifestPath = agentNpmPackageManifestPath(dir, GENTLE_PI_PACKAGE);
+	let manifest                                     ;
+	try {
+		manifest = parseLinkedJson(await deps.readAgentPackageManifest(dir, GENTLE_PI_PACKAGE));
+	} catch (error) {
+		deps.stderr.write(`gslite: could not read ${manifestPath} (${message(error)}); injecting the GSLite package\n`);
+		return false;
+	}
+	const version = manifest?.version;
+	if (!manifest || manifest.name !== GENTLE_PI_PACKAGE || typeof version !== "string") {
+		deps.stderr.write(`gslite: ${settingsPath} declares npm:gentle-pi, but ${manifestPath} is not an installed gentle-pi package; injecting the GSLite package\n`);
+		return false;
+	}
+	for (const source of sources) {
+		const check = checkGentlePiVersion(gentlePiSpec(source)?.spec, version);
+		if (check === "accepted") continue;
+		if (check === "rejected") deps.stderr.write(`gslite: ${settingsPath} declares ${source}, but the installed gentle-pi ${version} (${manifestPath}) does not satisfy it; injecting the GSLite package\n`);
+		else if (check === "unknown-spec") deps.stderr.write(`gslite: ${settingsPath} declares ${source}, a version spec GSLite cannot check; injecting the GSLite package, so Pi may report resource name collisions\n`);
+		else deps.stderr.write(`gslite: ${settingsPath} declares ${source}, but GSLite cannot check the installed gentle-pi version ${JSON.stringify(version)} (${manifestPath}) against it; injecting the GSLite package, so Pi may report resource name collisions\n`);
+		return false;
+	}
+	const usable = await loadsPackageResources(manifest, nodePath.dirname(manifestPath), deps);
+	if (!usable) deps.stderr.write(`gslite: ${manifestPath} lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n`);
+	return usable;
+}
+
 // A linked Pi home whose settings declare npm gentle-pi loads that package
 // itself; injecting GSLite too would register every shared skill, prompt and
 // theme twice (issue #24), so the launch defers to the home's package. Any
 // doubt keeps the injection, so a session is never left without the package:
-// an explicit --no-extensions, options on the entry, or a declared package
-// that is not installed where pi-rust loads it from.
+// an explicit --no-extensions, options on the entry, a declared package that
+// pi-rust would not load (not installed, a version the spec rejects, listed
+// resources missing), or a project entry that may replace the home's.
 async function injectsPackage(layout              , args                   , deps            )                   {
-	if (layout.mode !== "link" || isPiRustSubcommand(args) || disablesExtensionDiscovery(args)) return true;
-	const settingsPath = agentSettingsPath(layout.agentDir);
-	let text                    ;
-	try {
-		text = await deps.readAgentSettings(layout.agentDir);
-	} catch (error) {
-		deps.stderr.write(`gslite: could not read ${settingsPath} (${message(error)}); injecting the GSLite package\n`);
+	if (layout.mode !== "link" || isPiRustSubcommand(args)) return true;
+	const flags = piRunFlags(args);
+	if (flags.noExtensions) return true;
+	const home = await readGentlePiDeclaration(layout.agentDir, deps);
+	if (home?.status === "uncertain") warnUncertain(layout.agentDir, deps);
+	if (home?.status !== "declared" || !(await confirmsGentlePi(layout.agentDir, home.sources, deps))) return true;
+	// An untrusted project's settings are ignored; a trusted project's
+	// npm:gentle-pi entry replaces the home's, whatever its spec or filters.
+	if (flags.trust === "no-approve") return false;
+	const projectDir = projectPiDir(deps.cwd);
+	const project = await readGentlePiDeclaration(projectDir, deps);
+	if (!project) return true;
+	if (project.status === "none") return false;
+	if (flags.trust !== "approve") {
+		deps.stderr.write(`gslite: ${agentSettingsPath(projectDir)} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`);
 		return true;
 	}
-	const declaration = gentlePiDeclaration(text);
-	if (declaration === "uncertain") {
-		deps.stderr.write(`gslite: ${settingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`);
-	}
-	if (declaration !== "declared") return true;
-	const manifestPath = agentNpmPackageManifestPath(layout.agentDir, GENTLE_PI_PACKAGE);
-	let manifest                    ;
-	try {
-		manifest = await deps.readAgentPackageManifest(layout.agentDir, GENTLE_PI_PACKAGE);
-	} catch (error) {
-		deps.stderr.write(`gslite: could not read ${manifestPath} (${message(error)}); injecting the GSLite package\n`);
+	if (project.status === "uncertain") {
+		warnUncertain(projectDir, deps);
 		return true;
 	}
-	if (isInstalledManifest(manifest, GENTLE_PI_PACKAGE)) return false;
-	deps.stderr.write(`gslite: ${settingsPath} declares npm:gentle-pi, but ${manifestPath} is not an installed gentle-pi package; injecting the GSLite package\n`);
-	return true;
+	return !(await confirmsGentlePi(projectDir, project.sources, deps));
 }
 
 export async function runGslite(argv                   , deps            )                  {
