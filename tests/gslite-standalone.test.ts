@@ -452,6 +452,7 @@ function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHo
 		readAgentPackageManifest: async () => undefined,
 		readPackageResource: async () => ({ kind: "directory", files: ["index.ts"], directories: [] }),
 		readTextFile: async () => undefined,
+		pathExists: async () => true,
 		spawn: (command, args, options) => {
 			spawned.push({ command, args, env: options.env });
 			child = fakeChild();
@@ -477,6 +478,7 @@ const forbidden = {
 	readAgentPackageManifest: async (): Promise<never> => { assert.fail("must not read an agent package manifest"); },
 	readPackageResource: async (): Promise<never> => { assert.fail("must not check package resources"); },
 	readTextFile: async (): Promise<never> => { assert.fail("must not read a text file"); },
+	pathExists: async (): Promise<never> => { assert.fail("must not check a path"); },
 	spawn: () => { assert.fail("must not start a session"); },
 };
 
@@ -1005,18 +1007,18 @@ test("pi-rust options that take a value consume the next argument when the launc
 		assert.equal(await runGslite([option, "-ne"], d.value), 7, option);
 		assertDeferred(d, [option, "-ne"], option);
 	}
-	// Observed on pi-rust 0.12.56 (PR #30 review): --mode, --use-theme,
-	// --tui-mode and --extension-runtime consume a value or a `--`-prefixed
-	// token, but not a single-dash flag or the `--` terminator. `--mode -ne`
-	// reads `-ne` as the flag (pi then reports the missing mode); `--mode --foo`
-	// consumes `--foo` as the value; `--mode -- -ne` ends the options before -ne.
+	// Observed on pi-rust 0.12.56 (PR #30 review, third round): --mode,
+	// --use-theme, --tui-mode and --extension-runtime consume the next argument
+	// only when it does not start with `-`. `--mode --no-extensions` and
+	// `--mode -ne` read the flag (pi then reports the missing mode), `--mode --foo`
+	// leaves `--foo` an unknown flag, and `--mode -- -ne` ends the options before -ne.
 	for (const option of ["--mode", "--use-theme", "--tui-mode", "--extension-runtime"]) {
-		for (const args of [[option, "-ne"], [option, "-x", "-ne"], [option, "-", "-ne"]]) {
+		for (const args of [[option, "-ne"], [option, "--no-extensions"], [option, "-x", "-ne"], [option, "-", "-ne"], [option, "--foo", "-ne"]]) {
 			const d = settingsRun(declared, "link", readers);
 			assert.equal(await runGslite([...args], d.value), 7, args.join(" "));
 			assertInjected(d, args, [], args.join(" "));
 		}
-		for (const args of [[option, "--no-extensions"], [option, "--foo"], [option, "--", "-ne"], [option, "value", "-p", "hi"]]) {
+		for (const args of [[option, "--foo"], [option, "--", "-ne"], [option, "value", "-p", "hi"]]) {
 			const d = settingsRun(declared, "link");
 			assert.equal(await runGslite([...args], d.value), 7, args.join(" "));
 			assertDeferred(d, args, args.join(" "));
@@ -1255,6 +1257,25 @@ test("an installed version over 256 bytes is rejected like pi-rust's parser when
 	}
 });
 
+// Observed on pi-rust 0.12.56 (PR #30 review, third round): its locked
+// nodejs-semver 7.0.0 rejects a version component above 900719925474099, so
+// with a range `1.2.900719925474100` loads nothing, while a no-spec or
+// dist-tag source still loads it.
+test("an installed version component above nodejs-semver's bound is rejected when a range is checked", async () => {
+	const rejected = (spec: string, version: string) => `gslite: ${linkedSettingsPath} declares ${spec}, but the installed gentle-pi ${version} (${linkedManifestPath}) does not satisfy it; injecting the GSLite package\n`;
+	for (const version of ["1.2.900719925474100", "1.900719925474100.0", "900719925474100.0.0", "1.2.99999999999999999999"]) {
+		const d = settingsRun(piSettings(["npm:gentle-pi@>=1.0.0"]), "link", {}, { text: manifestWith({ version }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, version);
+		assertInjected(d, ["-p", "hi"], [rejected("npm:gentle-pi@>=1.0.0", version)], version);
+	}
+	for (const [spec, version] of [["npm:gentle-pi@>=1.0.0", "1.2.900719925474099"], ["npm:gentle-pi", "1.2.900719925474100"], ["npm:gentle-pi@latest", "900719925474100.0.0"]]) {
+		const label = `${spec} with ${version}`;
+		const d = settingsRun(piSettings([spec]), "link", {}, { text: manifestWith({ version }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, label);
+		assertDeferred(d, ["-p", "hi"], label);
+	}
+});
+
 test("manifest entries starting with - or + are override directives, not path evidence", async () => {
 	const warning = `gslite: ${linkedManifestPath} lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n`;
 	for (const pi of [{ extensions: ["-main.ts"] }, { extensions: ["+main.ts"] }, { extensions: ["-extensions"] }, { extensions: ["+extensions"] }, { extensions: ["./extensions", "-extensions/main.ts"] }]) {
@@ -1262,8 +1283,9 @@ test("manifest entries starting with - or + are override directives, not path ev
 		assert.equal(await runGslite(["-p", "hi"], d.value), 7, JSON.stringify(pi));
 		assertInjected(d, ["-p", "hi"], [warning], JSON.stringify(pi));
 	}
-	const plain = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: manifestWith({ pi: { extensions: ["main.ts"] } }) });
+	const plain = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: manifestWith({ pi: { extensions: ["main.ts"] } }) }, { resources: (path) => (path === join(linkedGentlePiDir, "main.ts") ? { kind: "file" } : { kind: "missing" }) });
 	assert.equal(await runGslite(["-p", "hi"], plain.value), 7);
+	assert.deepEqual(plain.resourceChecks, [join(linkedGentlePiDir, "main.ts")]);
 	assertDeferred(plain, ["-p", "hi"], "a regular main.ts entry still qualifies");
 });
 
@@ -1291,6 +1313,29 @@ test("directory discovery honors pi-rust ignore files like .gitignore/.ignore/.f
 	assertDeferred(d, ["-p", "hi"], "a nested .gitignore is not consulted for this walk");
 	d = await runCase((p) => (p === ext ? dirWith(["main.ts"]) : undefined), (p) => (p === join(ext, ".gitignore") ? "**/main.ts\n" : undefined));
 	assertInjected(d, ["-p", "hi"], [warning], "an unevaluable pattern keeps the injection");
+	// Observed on pi-rust 0.12.56 (PR #30 review, third round): its globset
+	// expands braces, so `{main,other}.ts` ignores main.ts; GSLite does not
+	// evaluate braces and keeps the injection.
+	for (const pattern of ["{main,other}.ts", "ma{in}.ts", "{x}.ts"]) {
+		d = await runCase((p) => (p === ext ? dirWith(["main.ts"]) : undefined), (p) => (p === join(ext, ".gitignore") ? `${pattern}\n` : undefined));
+		assertInjected(d, ["-p", "hi"], [warning], `${pattern} is not evaluated`);
+	}
+	// Observed on pi-rust 0.12.56: the listed directory's own index.ts/index.js
+	// resolves before its ignore files are read, and a subdirectory's
+	// index.ts/index.js is not filtered once the subdirectory itself is kept.
+	for (const [files, rules] of [[["index.ts"], "index.ts\n"], [["index.js", "main.ts"], "*\n"], [["index.ts"], "**/x\n"]] as const) {
+		d = await runCase((p) => (p === ext ? dirWith([...files]) : undefined), (p) => (p === join(ext, ".gitignore") ? rules : undefined));
+		assertDeferred(d, ["-p", "hi"], `own ${files[0]} with ${JSON.stringify(rules)}`);
+	}
+	const ownIndex = settingsRun(piSettings(["npm:gentle-pi"]), "link", { readTextFile: forbidden.readTextFile }, { text: installedManifest }, { resources: (p) => (p === ext ? dirWith(["index.ts"]) : undefined) });
+	assert.equal(await runGslite(["-p", "hi"], ownIndex.value), 7);
+	assertDeferred(ownIndex, ["-p", "hi"], "the own index never reads the ignore files");
+	for (const rules of ["sub/index.ts\n", "index.ts\n", "/sub/index.js\n", "*.ts\n*.js\n"]) {
+		d = await runCase((p) => (p === ext ? dirWith(["README.md"], ["sub"]) : p === join(ext, "sub") ? dirWith(["index.ts", "index.js"]) : undefined), (p) => (p === join(ext, ".gitignore") ? rules : undefined));
+		assertDeferred(d, ["-p", "hi"], `subdirectory index with ${JSON.stringify(rules)}`);
+	}
+	d = await runCase((p) => (p === ext ? dirWith(["main.ts", "README.md"]) : undefined), (p) => (p === join(ext, ".gitignore") ? "*.ts\n" : undefined));
+	assertInjected(d, ["-p", "hi"], [warning], "an ignored ordinary top-level script is still filtered");
 	d = settingsRun(piSettings(["npm:gentle-pi"]), "link", { readTextFile: async (p) => (p === join(ext, ".gitignore") ? "main.ts\n" : undefined) }, { text: manifestWith({ pi: { extensions: ["./extensions/main.ts"] } }) }, { resources: () => ({ kind: "file" }) });
 	assert.equal(await runGslite(["-p", "hi"], d.value), 7);
 	assertDeferred(d, ["-p", "hi"], "a listed file is not filtered by directory ignore rules");
@@ -1333,6 +1378,140 @@ test("a resumed session from a different project is checked against that project
 	d = makeDeps(filteredB, async (p) => { if (p === sessionPath) throw new Error("EACCES"); return undefined; });
 	assert.equal(await runGslite(["--link", "-a", "--session", sessionPath, "-p", "hi"], d.value), 7);
 	assert.deepEqual(d.err, [`gslite: could not read the resumed session ${sessionPath} (EACCES); injecting the GSLite package\n`]);
+});
+
+// Observed on pi-rust 0.12.56 (PR #30 review, third round): the last
+// --session wins and --no-session (anywhere before `--`) ignores it; only
+// `--session <value>` is the option (`--session=<value>` is an unknown flag).
+// An operand containing `/` or `\` or ending in `.jsonl` is a path resolved
+// lexically against the launch directory (`missing/../b.jsonl` opens b.jsonl
+// even when `missing` does not exist); anything else is a session id, which
+// stays in the launch project. A stored working directory that no longer
+// exists makes Pi fail or, interactively, continue in the launch directory,
+// and --resume opens a picker that can select another project's session.
+test("the resumed session's project follows pi-rust's --session, --no-session and --resume rules", async () => {
+	const launch = resolve("/work/project");
+	const projectB = resolve("/work/project-b");
+	const other = resolve("/work/other");
+	const sessionB = resolve("/sessions/b.jsonl");
+	const sessionOther = resolve("/sessions/other.jsonl");
+	const header = (cwd: string) => `${JSON.stringify({ type: "session", version: 3, id: "x", cwd })}\n`;
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const filtered = JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] });
+	const uncertainB = `gslite: ${join(projectB, ".pi", "settings.json")} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const run = async (args: string[], options: { files?: Record<string, string>; exists?: (p: string) => boolean; cwd?: () => string } = {}) => {
+		const textReads: string[] = [];
+		const existsChecks: string[] = [];
+		const files = options.files ?? { [sessionB]: header(projectB), [sessionOther]: header(other) };
+		const d = deps({
+			env: { GENTLE_PI_CONFIG_HOME: "/inherited", [CHILD_PACKAGE_INJECTION_ENV]: outerSignal },
+			writeHomePreference: forbidden.writeHomePreference,
+			importFs: forbidden.importFs,
+			readAgentSettings: async (dir) => (dir === linkedPiHome ? declared : dir === join(projectB, ".pi") ? filtered : undefined),
+			readAgentPackageManifest: async (dir) => (dir === linkedPiHome ? installedManifest : undefined),
+			readPackageResource: async () => dirWith(["index.ts"]),
+			readTextFile: async (p) => { textReads.push(p); return files[p]; },
+			pathExists: async (p) => { existsChecks.push(p); return options.exists ? options.exists(p) : true; },
+			...(options.cwd ? { cwd: options.cwd } : {}),
+		});
+		assert.equal(await runGslite(["--link", "-a", ...args, "-p", "hi"], d.value), 7, args.join(" "));
+		return { ...d, textReads, existsChecks };
+	};
+	const injected = (d: Awaited<ReturnType<typeof run>>, args: string[], err: string[], label: string) => {
+		assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, "-a", ...args, "-p", "hi"], label);
+		assert.equal(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal, label);
+		assert.deepEqual(d.err, err, label);
+	};
+	const deferred = (d: Awaited<ReturnType<typeof run>>, args: string[], label: string) => {
+		assert.deepEqual(d.spawned[0].args, ["-a", ...args, "-p", "hi"], label);
+		assert.equal(CHILD_PACKAGE_INJECTION_ENV in d.spawned[0].env, false, label);
+		assert.deepEqual(d.err, [], label);
+	};
+
+	// The last --session wins.
+	let args = ["--session", sessionOther, "--session", sessionB];
+	let d = await run(args);
+	injected(d, args, [uncertainB], "last --session is project B");
+	assert.deepEqual(d.textReads, [sessionB]);
+	assert.deepEqual(d.existsChecks, [projectB]);
+	args = ["--session", sessionB, "--session", sessionOther];
+	d = await run(args);
+	deferred(d, args, "last --session is the other project");
+	assert.deepEqual(d.textReads, [sessionOther]);
+
+	// --no-session ignores every --session; the launch project is checked.
+	for (args of [["--session", sessionB, "--no-session"], ["--no-session", "--session", sessionB], ["--no-session", "-r"]]) {
+		d = await run(args);
+		deferred(d, args, args.join(" "));
+		assert.deepEqual(d.textReads, [], args.join(" "));
+	}
+
+	// Only `--session <value>` outside an option value and before `--` counts.
+	for (args of [[`--session=${sessionB}`], ["--name", "--session", sessionB], ["--", "--session", sessionB]]) {
+		d = await run(args);
+		deferred(d, args, args.join(" "));
+		assert.deepEqual(d.textReads, [], args.join(" "));
+	}
+
+	// A path operand is resolved lexically against the launch directory.
+	const inLaunch = join(launch, "b.jsonl");
+	for (const operand of ["missing/../b.jsonl", "b.jsonl", "./b.jsonl", `missing${path.sep}..${path.sep}b.jsonl`]) {
+		d = await run(["--session", operand], { files: { [inLaunch]: header(projectB) } });
+		injected(d, ["--session", operand], [uncertainB], operand);
+		assert.deepEqual(d.textReads, [inLaunch], operand);
+	}
+	// A missing session file starts a new session in the launch directory.
+	d = await run(["--session", "new.jsonl"], { files: {} });
+	deferred(d, ["--session", "new.jsonl"], "a missing session file");
+	assert.deepEqual(d.textReads, [join(launch, "new.jsonl")]);
+	assert.deepEqual(d.existsChecks, []);
+	// A relative path operand without a working directory keeps the injection.
+	d = await run(["--session", "b.jsonl"], { cwd: () => { throw new Error("ENOENT: cwd"); } });
+	injected(d, ["--session", "b.jsonl"], ["gslite: could not resolve the working directory (ENOENT: cwd); injecting the GSLite package\n"], "relative path without a cwd");
+
+	// A session id is never read as a file, even when one has that name.
+	for (const id of ["bid", "0190abcd", "b.json"]) {
+		d = await run(["--session", id], { files: { [join(launch, id)]: header(projectB), [id]: header(projectB) } });
+		deferred(d, ["--session", id], id);
+		assert.deepEqual(d.textReads, [], id);
+	}
+
+	// A stored working directory that no longer exists keeps the injection.
+	d = await run(["--session", sessionB], { exists: (p) => p !== projectB });
+	injected(d, ["--session", sessionB], [`gslite: the resumed session ${sessionB} records the working directory ${projectB}, which does not exist, so Pi may continue it in the launch directory; injecting the GSLite package, so Pi may report resource name collisions\n`], "missing stored directory");
+	assert.deepEqual(d.existsChecks, [projectB]);
+	// An existing stored directory without project settings defers.
+	d = await run(["--session", sessionOther]);
+	deferred(d, ["--session", sessionOther], "existing stored directory without .pi");
+	assert.deepEqual(d.existsChecks, [other]);
+
+	// --resume lets the picker choose another project's session after the launch.
+	const resumeWarning = "gslite: --resume lets Pi open a session from another project, whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n";
+	for (args of [["--resume"], ["-r"], ["-c", "-r"]]) {
+		d = await run(args);
+		injected(d, args, [resumeWarning], args.join(" "));
+		assert.deepEqual(d.textReads, [], args.join(" "));
+	}
+	// An explicit --session still decides the project, and -r as a value is no flag.
+	for (args of [["-r", "--session", sessionOther], ["--session", sessionOther, "--resume"]]) {
+		d = await run(args);
+		deferred(d, args, args.join(" "));
+		assert.deepEqual(d.textReads, [sessionOther], args.join(" "));
+	}
+	for (args of [["--name", "-r"], ["--", "-r"]]) {
+		d = await run(args);
+		deferred(d, args, args.join(" "));
+	}
+	// An untrusted run ignores every project, so --resume defers.
+	const untrusted = deps({
+		readAgentSettings: async (dir) => (dir === linkedPiHome ? declared : assert.fail(`unexpected read of ${dir}`)),
+		readAgentPackageManifest: async (dir) => (dir === linkedPiHome ? installedManifest : undefined),
+		readPackageResource: async () => dirWith(["index.ts"]),
+		readTextFile: forbidden.readTextFile,
+	});
+	assert.equal(await runGslite(["--link", "-na", "-r"], untrusted.value), 7);
+	assert.deepEqual(untrusted.spawned[0].args, ["-na", "-r"]);
+	assert.deepEqual(untrusted.err, []);
 });
 
 test("--help and --version never resolve the working directory; a link run that cannot keeps the injection", async () => {
@@ -1881,14 +2060,15 @@ test("bin/gslite.mjs --link applies the conditional operand rule through the gen
 	assert.match(ne.stderr, /bad option: --extension/);
 	assert.doesNotMatch(ne.stderr, /bad option: --mode/);
 
-	// `--mode --no-extensions`: --no-extensions is consumed as --mode's value
-	// (not the no-extensions flag), so the home defers.
+	// `--mode --no-extensions`: pi-rust 0.12.56 never consumes a `-`-prefixed
+	// token as --mode's value, so --no-extensions is the flag and GSLite is
+	// injected.
 	const noext = run("--mode", "--no-extensions");
 	assert.notEqual(noext.status, 0);
-	assert.doesNotMatch(noext.stderr, /--extension/);
-	assert.match(noext.stderr, /bad option: --mode/);
+	assert.match(noext.stderr, /bad option: --extension/);
+	assert.doesNotMatch(noext.stderr, /bad option: --mode/);
 
-	// `--mode --foo`: --foo is consumed as --mode's value, so the home's
+	// `--mode --foo`: --foo is an unknown flag, not -ne, so the home's
 	// gentle-pi defers (no --extension; Node rejects --mode instead).
 	const foo = run("--mode", "--foo");
 	assert.notEqual(foo.status, 0);
@@ -1901,6 +2081,64 @@ test("bin/gslite.mjs --link applies the conditional operand rule through the gen
 	assert.notEqual(end.status, 0);
 	assert.doesNotMatch(end.stderr, /--extension/);
 	assert.match(end.stderr, /bad option: --mode/);
+});
+
+// The generated runtime and the real filesystem readers apply pi-rust
+// 0.12.56's ignore and session rules (PR #30 review, third round).
+test("bin/gslite.mjs --link applies the ignore and resumed-session rules through the generated runtime", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const piHome = join(dir, "user-pi", "agent");
+	const gentlePiDir = join(piHome, "npm", "node_modules", "gentle-pi");
+	const ext = join(gentlePiDir, "extensions");
+	const probe = join(dir, "probe.mjs");
+	const launch = join(dir, "launch");
+	const projectB = join(dir, "project-b");
+	await mkdir(launch);
+	await mkdir(join(projectB, ".pi"), { recursive: true });
+	await mkdir(ext, { recursive: true });
+	await writeFile(join(gentlePiDir, "package.json"), installedManifest);
+	await writeFile(join(piHome, "settings.json"), JSON.stringify({ packages: ["npm:gentle-pi"] }));
+	await writeFile(join(projectB, ".pi", "settings.json"), JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] }));
+	await writeFile(probe, `process.stdout.write(JSON.stringify({ args: process.argv.slice(2), injection: process.env.${CHILD_PACKAGE_INJECTION_ENV} ?? null }));\n`);
+	const header = (cwd: string) => `${JSON.stringify({ type: "session", version: 3, id: "x", cwd })}\n`;
+	await writeFile(join(launch, "b.jsonl"), header(projectB));
+	await writeFile(join(launch, "bid"), header(projectB));
+	await writeFile(join(launch, "gone.jsonl"), header(join(dir, "gone")));
+	const env: Record<string, string | undefined> = { ...process.env, GSLITE_HOME: join(dir, "gslite-home"), GENTLE_SHELL_USER_PI_HOME: piHome, PI_CODING_AGENT_DIR: piHome, GSLITE_PI_RUST_BIN: process.execPath, [CHILD_PACKAGE_INJECTION_ENV]: outerSignal };
+	const run = (...args: string[]) => spawnSync(process.execPath, [bin, "--link", probe, ...args], { env, encoding: "utf8", cwd: launch });
+	const injected = (result: ReturnType<typeof run>, stderr: RegExp, label: string) => {
+		assert.notEqual(result.status, 0, label);
+		assert.match(result.stderr, stderr, label);
+		assert.match(result.stderr, /bad option: --extension/, label);
+	};
+	const deferred = (result: ReturnType<typeof run>, args: string[], label: string) => {
+		assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+		assert.equal(result.stderr, "", label);
+		assert.deepEqual(JSON.parse(result.stdout), { args, injection: null }, label);
+	};
+
+	// The listed directory's own index.ts loads even when its .gitignore lists it.
+	await writeFile(join(ext, "index.ts"), "export default function () {}\n");
+	await writeFile(join(ext, ".gitignore"), "index.ts\n");
+	deferred(run("one"), ["one"], "own index.ts is not filtered");
+	// A brace pattern is not evaluated, so an ordinary script keeps the injection.
+	await rm(join(ext, "index.ts"));
+	await writeFile(join(ext, "main.ts"), "export default function () {}\n");
+	await writeFile(join(ext, ".gitignore"), "{main,other}.ts\n");
+	injected(run("one"), /lists no gentle-pi extension pi-rust would load/, "brace pattern");
+	await writeFile(join(ext, ".gitignore"), "");
+
+	// `missing/../b.jsonl` opens b.jsonl from the launch directory: project B.
+	const uncertainB = /declares npm:gentle-pi with package options GSLite cannot confirm load all of it/;
+	injected(run("-a", "--session", "missing/../b.jsonl"), uncertainB, "normalized session path");
+	// --no-session ignores it; a bare id is never read as a file.
+	deferred(run("-a", "--session", "b.jsonl", "--no-session"), ["-a", "--session", "b.jsonl", "--no-session"], "--no-session");
+	deferred(run("-a", "--session", "bid"), ["-a", "--session", "bid"], "session id");
+	// A stored working directory that no longer exists keeps the injection.
+	injected(run("-a", "--session", "gone.jsonl"), /records the working directory .*gone, which does not exist/, "missing stored directory");
+	// --resume can pick another project's session.
+	injected(run("-a", "--resume"), /--resume lets Pi open a session from another project/, "--resume");
 });
 
 test("bin/gslite.mjs home link/isolated persist config.json under GSLITE_HOME without creating the linked Pi home", async (t) => {

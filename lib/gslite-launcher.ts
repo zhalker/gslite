@@ -240,41 +240,51 @@ function parseLinkedJson(text: string | undefined): Record<string, unknown> | un
 
 // pi-rust 0.12.56 options that consume the next argument unconditionally,
 // even `--` or `-ne` (`--name -- -ne` names the session `--` and disables
-// extensions).
+// extensions). `--session` also consumes it and is read separately.
 const PI_RUST_VALUE_OPTIONS = new Set([
 	"--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt",
-	"--session", "--session-id", "--fork", "--session-dir", "--name", "-n", "--models", "--tools", "-t",
+	"--session-id", "--fork", "--session-dir", "--name", "-n", "--models", "--tools", "-t",
 	"--exclude-tools", "-xt", "--thinking", "--extension", "-e", "--skill", "--prompt-template", "--theme",
 	"--export", "--max-turns", "--max-cost",
 	"--output-schema", "--output-retries",
 ]);
-// pi-rust 0.12.56 options that consume the next argument only when it is not a
-// single-dash option or the `--` terminator: a value or a `--`-prefixed token
-// is consumed (pi then validates it), while `-ne`, `-x` or a bare `-` is read
-// as a flag and `--` ends the options. So `--mode -ne` reads `-ne` as the flag
-// and then reports the missing mode, while `--mode --foo` consumes `--foo`.
+// pi-rust 0.12.56 options that consume the next argument only when it does
+// not start with `-`: `--mode -ne`, `--mode --no-extensions` and `--mode --foo`
+// leave the next token an option (pi then reports the missing mode), and
+// `--mode -- -ne` ends the options before `-ne`.
 const PI_RUST_VALUE_OPTIONS_CONDITIONAL = new Set(["--mode", "--use-theme", "--tui-mode", "--extension-runtime"]);
 
 // `trust`: the last --approve/-a or --no-approve/-na, which decides project
-// trust for the run. Arguments after a bare `--` are messages.
+// trust for the run. `session`: the last `--session <value>` (pi-rust reads
+// `--session=<value>` as an unknown flag); `noSession`: --no-session, which
+// makes pi-rust ignore --session and --resume; `resume`: --resume/-r.
+// Arguments after a bare `--` are messages.
 export interface PiRunFlags {
 	noExtensions: boolean;
 	trust?: "approve" | "no-approve";
+	session?: string;
+	noSession: boolean;
+	resume: boolean;
 }
 
 export function piRunFlags(args: readonly string[]): PiRunFlags {
-	const flags: PiRunFlags = { noExtensions: false };
+	const flags: PiRunFlags = { noExtensions: false, noSession: false, resume: false };
 	for (let index = 0; index < args.length; index += 1) {
 		const arg = args[index]!;
 		if (arg === "--") break;
-		if (PI_RUST_VALUE_OPTIONS.has(arg)) {
+		if (arg === "--session") {
+			if (index + 1 < args.length) flags.session = args[index + 1];
+			index += 1;
+		} else if (PI_RUST_VALUE_OPTIONS.has(arg)) {
 			index += 1;
 		} else if (PI_RUST_VALUE_OPTIONS_CONDITIONAL.has(arg)) {
 			const next = args[index + 1];
-			if (next !== undefined && next !== "--" && (next.startsWith("--") || !next.startsWith("-"))) index += 1;
+			if (next !== undefined && !next.startsWith("-")) index += 1;
 		} else if (arg === "--no-extensions" || arg === "-ne") flags.noExtensions = true;
 		else if (arg === "--approve" || arg === "-a") flags.trust = "approve";
 		else if (arg === "--no-approve" || arg === "-na") flags.trust = "no-approve";
+		else if (arg === "--no-session") flags.noSession = true;
+		else if (arg === "--resume" || arg === "-r") flags.resume = true;
 	}
 	return flags;
 }
@@ -308,9 +318,17 @@ function parsePre(text: string | undefined): (string | number)[] {
 	return text ? text.split(".").map((id) => (/^\d+$/.test(id) ? Number(id) : id)) : [];
 }
 
-function parseInstalledVersion(text: string): SemVer | undefined {
+// pi-rust 0.12.56's locked nodejs-semver 7.0.0 rejects a version component
+// above its MAX_SAFE_INTEGER (900719925474099, not JavaScript's).
+const SEMVER_MAX_COMPONENT = 900_719_925_474_099;
+
+// undefined: not semver; null: semver with a component nodejs-semver rejects.
+function parseInstalledVersion(text: string): SemVer | null | undefined {
 	const match = INSTALLED_VERSION.exec(text);
-	return match ? semver(Number(match[1]), Number(match[2]), Number(match[3]), parsePre(match[4])) : undefined;
+	if (!match) return undefined;
+	const core = [Number(match[1]), Number(match[2]), Number(match[3])] as const;
+	if (core.some((component) => component > SEMVER_MAX_COMPONENT)) return null;
+	return semver(core[0], core[1], core[2], parsePre(match[4]));
 }
 
 function compareSemVer(a: SemVer, b: SemVer): number {
@@ -406,6 +424,7 @@ export function checkGentlePiVersion(spec: string | undefined, installedVersion:
 	// or dist-tag source never parses the version and accepts any string.
 	if (Buffer.byteLength(installedVersion, "utf8") > 256) return "rejected";
 	const version = parseInstalledVersion(installedVersion);
+	if (version === null) return "rejected";
 	if (!version) return "unknown-version";
 	return satisfiesNpmRange(version, range) ? "accepted" : "rejected";
 }
@@ -503,11 +522,15 @@ function isExtensionIndex(name: string): boolean {
 	return /^index\.(?:ts|js)$/.test(name);
 }
 
-// pi-rust 0.12.56 directory discovery ignores files excluded by the ignore
-// files in the listed directory itself (`.gitignore`, `.ignore`, `.fdignore`),
-// applied to the whole subtree; ignore files in ancestors or nested
-// directories are not consulted for this walk. The launcher reads only these,
-// and treats anything it cannot evaluate conservatively (as if ignored).
+// pi-rust 0.12.56 directory discovery first resolves the listed directory's
+// own index.ts/index.js, without reading any ignore file. Otherwise it skips
+// the top-level entries excluded by the ignore files in the listed directory
+// itself (`.gitignore`, `.ignore`, `.fdignore`); a kept subdirectory's
+// index.ts/index.js loads without a further ignore check, and ignore files in
+// ancestors or nested directories are not consulted for this walk. The
+// launcher reads only these, and treats anything it cannot evaluate
+// conservatively (as if ignored), including brace alternatives, which
+// pi-rust's globset expands.
 const DISCOVERY_IGNORE_FILES = [".gitignore", ".ignore", ".fdignore"] as const;
 
 interface IgnoreRule { negate: boolean; dirOnly: boolean; anchored: boolean; pattern: string; test: RegExp }
@@ -521,8 +544,8 @@ function compileIgnoreGlob(pattern: string): RegExp | undefined {
 			out += "[^/]*";
 		} else if (c === "?") {
 			out += "[^/]";
-		} else if (c === "[" || c === "]" || c === "\\") {
-			return undefined; // character classes and escapes are not evaluated
+		} else if (c === "[" || c === "]" || c === "\\" || c === "{" || c === "}") {
+			return undefined; // character classes, escapes and brace alternatives are not evaluated
 		} else {
 			out += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 		}
@@ -605,6 +628,7 @@ async function listsLoadableExtension(path: string, deps: GsliteDeps): Promise<b
 	const resource = await deps.readPackageResource(path);
 	if (resource.kind === "file") return isExtensionScript(nodePath.basename(path));
 	if (resource.kind !== "directory") return false;
+	if (resource.files.some(isExtensionIndex)) return true;
 	const ignores = await readDiscoveryIgnoreRules(path, deps);
 	if (ignores === undefined) return false;
 	const rules = ignores ?? [];
@@ -614,10 +638,7 @@ async function listsLoadableExtension(path: string, deps: GsliteDeps): Promise<b
 		if (directory.startsWith(".") || directory === "node_modules") continue;
 		if (isIgnoredPath(rules, directory, true)) continue;
 		const child = await deps.readPackageResource(nodePath.join(path, directory));
-		if (child.kind !== "directory") continue;
-		for (const file of child.files) {
-			if (isExtensionIndex(file) && !isIgnoredPath(rules, `${directory}/${file}`, false)) return true;
-		}
+		if (child.kind === "directory" && child.files.some(isExtensionIndex)) return true;
 	}
 	return false;
 }
@@ -953,6 +974,10 @@ export interface GsliteDeps {
 	// not a regular file, and it throws on other read errors so the caller can
 	// fail safe.
 	readTextFile(path: string): string | undefined | Promise<string | undefined>;
+	// Whether a path exists, following symlinks like pi-rust's Path::exists
+	// (any error reads as missing); used for a resumed session's stored
+	// working directory.
+	pathExists(path: string): boolean | Promise<boolean>;
 	// The working directory pi-rust starts in; its .pi holds the project
 	// settings. Resolved lazily so --help/--version never need a live cwd.
 	cwd(): string;
@@ -1073,19 +1098,15 @@ async function confirmsGentlePi(dir: string, sources: readonly string[], deps: G
 	return usable;
 }
 
-// pi-rust opens `--session <path>` in the session file's stored working
-// directory, so a resumed session may run a different project than the launch
-// cwd; the launcher must check that project, not the launch cwd. A session id
-// (not a file path) stays in the current project, and pi-rust aborts when an
-// id resolves to a different project.
-function sessionArg(args: readonly string[]): string | undefined {
-	for (let index = 0; index < args.length; index += 1) {
-		const arg = args[index]!;
-		if (arg === "--") break;
-		if (arg === "--session") return args[index + 1];
-		if (arg.startsWith("--session=")) return arg.slice("--session=".length);
-	}
-	return undefined;
+// pi-rust 0.12.56 opens `--session <path>` in the session file's stored
+// working directory, so a resumed session may run a different project than
+// the launch cwd; the launcher must check that project, not the launch cwd.
+// An operand containing `/` or `\` or ending in `.jsonl` is a path, resolved
+// lexically against the launch cwd; anything else is a session id, which
+// stays in the current project (pi-rust forks or aborts when an id resolves
+// to a different project).
+function isSessionPath(operand: string): boolean {
+	return operand.includes("/") || operand.includes("\\") || operand.endsWith(".jsonl");
 }
 
 function sessionHeaderCwd(header: string): string | undefined {
@@ -1100,35 +1121,58 @@ function sessionHeaderCwd(header: string): string | undefined {
 	return typeof cwd === "string" && cwd.trim() !== "" ? cwd : undefined;
 }
 
-// The project `.pi` directory pi-rust reads for settings: from a resumed
-// session's stored cwd when `--session <path>` names a session file, else from
-// the launch cwd. undefined when it cannot be established, which keeps the
-// GSLite injection.
-async function effectiveProjectDir(args: readonly string[], deps: GsliteDeps): Promise<string | undefined> {
-	const session = sessionArg(args);
-	if (session !== undefined) {
-		let header: string | undefined;
-		try {
-			header = await deps.readTextFile(session);
-		} catch (error) {
-			deps.stderr.write(`gslite: could not read the resumed session ${session} (${message(error)}); injecting the GSLite package\n`);
-			return undefined;
-		}
-		if (header !== undefined) {
-			const cwd = sessionHeaderCwd(header);
-			if (cwd) return projectPiDir(cwd);
-			deps.stderr.write(`gslite: could not establish the resumed session's project from ${session}; injecting the GSLite package\n`);
-			return undefined;
-		}
-		// Not a regular file: a session id (or a path pi-rust will reject), so
-		// the project stays the launch cwd.
-	}
+function launchCwd(deps: GsliteDeps): string | undefined {
 	try {
-		return projectPiDir(deps.cwd());
+		return deps.cwd();
 	} catch (error) {
 		deps.stderr.write(`gslite: could not resolve the working directory (${message(error)}); injecting the GSLite package\n`);
 		return undefined;
 	}
+}
+
+// The project `.pi` directory pi-rust reads for settings: from a resumed
+// session's stored cwd when the last `--session <path>` names a session file,
+// else from the launch cwd (--no-session ignores --session and --resume). A
+// missing session file starts a new session in the launch cwd. undefined when
+// it cannot be established, which keeps the GSLite injection: an unreadable
+// session, one without a stored cwd, a stored cwd that no longer exists (Pi
+// then fails or continues in the launch cwd after a prompt), or --resume,
+// whose picker can open another project's session after the launch.
+async function effectiveProjectDir(flags: PiRunFlags, deps: GsliteDeps): Promise<string | undefined> {
+	const session = flags.noSession ? undefined : flags.session;
+	if (session !== undefined && isSessionPath(session)) {
+		let path: string;
+		if (nodePath.isAbsolute(session)) path = nodePath.resolve(session);
+		else {
+			const base = launchCwd(deps);
+			if (base === undefined) return undefined;
+			path = nodePath.resolve(base, session);
+		}
+		let header: string | undefined;
+		try {
+			header = await deps.readTextFile(path);
+		} catch (error) {
+			deps.stderr.write(`gslite: could not read the resumed session ${path} (${message(error)}); injecting the GSLite package\n`);
+			return undefined;
+		}
+		if (header !== undefined) {
+			const cwd = sessionHeaderCwd(header);
+			if (!cwd) {
+				deps.stderr.write(`gslite: could not establish the resumed session's project from ${path}; injecting the GSLite package\n`);
+				return undefined;
+			}
+			if (!(await deps.pathExists(cwd))) {
+				deps.stderr.write(`gslite: the resumed session ${path} records the working directory ${cwd}, which does not exist, so Pi may continue it in the launch directory; injecting the GSLite package, so Pi may report resource name collisions\n`);
+				return undefined;
+			}
+			return projectPiDir(cwd);
+		}
+	} else if (!flags.noSession && session === undefined && flags.resume) {
+		deps.stderr.write("gslite: --resume lets Pi open a session from another project, whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n");
+		return undefined;
+	}
+	const cwd = launchCwd(deps);
+	return cwd === undefined ? undefined : projectPiDir(cwd);
 }
 
 // A linked Pi home whose settings declare npm gentle-pi loads that package
@@ -1148,7 +1192,7 @@ async function injectsPackage(layout: GsliteLayout, args: readonly string[], dep
 	// An untrusted project's settings are ignored; a trusted project's
 	// npm:gentle-pi entry replaces the home's, whatever its spec or filters.
 	if (flags.trust === "no-approve") return false;
-	const projectDir = await effectiveProjectDir(args, deps);
+	const projectDir = await effectiveProjectDir(flags, deps);
 	if (!projectDir) return true;
 	const project = await readGentlePiDeclaration(projectDir, deps);
 	if (!project) return true;

@@ -115,6 +115,17 @@ function readTextFile(path) {
 	return readOptionalAgentFile(path);
 }
 
+// Whether a path exists, following symlinks like pi-rust's Path::exists: any
+// error (missing, dangling symlink, no access) reads as missing.
+function pathExists(path) {
+	try {
+		statSync(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 // A listed package resource, following symlinks as pi-rust does: a regular
 // file, or a directory with its immediate regular files and subdirectories.
 // Anything missing, unreadable or special reads as missing.
@@ -364,6 +375,7 @@ try {
 		readAgentPackageManifest,
 		readPackageResource,
 		readTextFile,
+		pathExists,
 		cwd: () => process.cwd(),
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
