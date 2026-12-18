@@ -93,7 +93,12 @@ function readAgentPackageManifest(agentDir, name) {
 	return readOptionalAgentFile(agentNpmPackageManifestPath(agentDir, name));
 }
 
-function readOptionalAgentFile(path) {
+// pi-rust reads discovery ignore files with read_to_string, which fails on
+// invalid UTF-8; a fatal decoder throws there instead of replacing the bytes.
+// ignoreBOM keeps a leading BOM in the text, as the default reader does.
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function readOptionalAgentFile(path, strict = false) {
 	let fd;
 	try {
 		fd = openSync(path, fsConstants.O_RDONLY | O_NONBLOCK);
@@ -103,7 +108,7 @@ function readOptionalAgentFile(path) {
 	}
 	try {
 		if (!fstatSync(fd).isFile()) return undefined;
-		return readFileSync(fd, "utf8");
+		return strict ? strictUtf8.decode(readFileSync(fd)) : readFileSync(fd, "utf8");
 	} finally {
 		closeSync(fd);
 	}
@@ -111,9 +116,10 @@ function readOptionalAgentFile(path) {
 
 // An arbitrary regular file the launcher reads (a discovery ignore file, an
 // extension directory's package.json, a resumed session file or Git worktree
-// metadata); undefined when missing or not a regular file.
-function readTextFile(path) {
-	return readOptionalAgentFile(path);
+// metadata); undefined when missing or not a regular file. With strictUtf8
+// (discovery ignore files) invalid UTF-8 throws.
+function readTextFile(path, options) {
+	return readOptionalAgentFile(path, options?.strictUtf8 === true);
 }
 
 // Whether a path exists, following symlinks like pi-rust's Path::exists: any

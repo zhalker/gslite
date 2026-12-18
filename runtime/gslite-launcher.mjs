@@ -234,9 +234,10 @@ export function projectPiDir(cwd        , path                           = nodeP
 	return path.join(cwd, ".pi");
 }
 
-// pi-rust strips a leading UTF-8 BOM from settings.json and package.json.
+// pi-rust 0.12.56 strips every consecutive leading UTF-8 BOM from
+// settings.json and package.json (trim_start_matches on U+FEFF).
 function parseLinkedJson(text                    )                                      {
-	return text === undefined ? undefined : parseSettingsObject(text.replace(/^\uFEFF/, ""));
+	return text === undefined ? undefined : parseSettingsObject(text.replace(/^\uFEFF+/, ""));
 }
 
 // pi-rust 0.12.56 options that consume the next argument unconditionally,
@@ -257,10 +258,12 @@ const PI_RUST_VALUE_OPTIONS_CONDITIONAL = new Set(["--mode", "--use-theme", "--t
 
 // `trust`: the last --approve/-a or --no-approve/-na, which decides project
 // trust for the run. `session`: the last `--session <value>` (pi-rust reads
-// `--session=<value>` as an unknown flag); `sessionDir`: the last
-// `--session-dir <value>`; `noSession`: --no-session, which makes pi-rust
-// ignore --session and --resume; `resume`: --resume/-r. Arguments after a
-// bare `--` are messages.
+// `--session=<value>` as an unknown flag); `sessionId`: the last
+// `--session-id <value>`; `sessionDir`: the last `--session-dir <value>`;
+// `noSession`: --no-session, which makes pi-rust ignore --session and
+// --resume and create a new session without looking --session-id up;
+// `resume`: --resume/-r. Arguments after a bare `--` are messages.
+
 
 
 
@@ -277,6 +280,9 @@ export function piRunFlags(args                   )             {
 		if (arg === "--") break;
 		if (arg === "--session") {
 			if (index + 1 < args.length) flags.session = args[index + 1];
+			index += 1;
+		} else if (arg === "--session-id") {
+			if (index + 1 < args.length) flags.sessionId = args[index + 1];
 			index += 1;
 		} else if (arg === "--session-dir") {
 			if (index + 1 < args.length) flags.sessionDir = args[index + 1];
@@ -599,13 +605,15 @@ function isIgnored(rules                       , relPath        , isDir         
 
 // The rules of `dir`'s own ignore files, prefixed with `prefix`; undefined
 // when one cannot be read or evaluated (then nothing below `dir` is assumed
-// loadable).
+// loadable). pi-rust 0.12.56 reads them with read_to_string and skips a file
+// that is not valid UTF-8, so they are decoded strictly and such a file, like
+// an unreadable one, counts as rules GSLite cannot evaluate.
 async function readDiscoveryIgnoreRules(dir        , prefix        , deps            )                                    {
 	const rules               = [];
 	for (const name of DISCOVERY_IGNORE_FILES) {
 		let text                    ;
 		try {
-			text = await deps.readTextFile(nodePath.join(dir, name));
+			text = await deps.readTextFile(nodePath.join(dir, name), { strictUtf8: true });
 		} catch {
 			return undefined;
 		}
@@ -1064,6 +1072,7 @@ export function spawnPiRustChild(
 
 
 
+
 function message(error         )         {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -1203,17 +1212,31 @@ function launchCwd(deps            )                     {
 	}
 }
 
+// A session id pi-rust looks up before it opens a session: the last
+// `--session` when it is an id, else the last `--session-id` (an exact id
+// pi-rust opens when a session in the session directory has it, else creates).
+// --no-session ignores --session and creates a new session with the
+// --session-id without a lookup.
+
+
+function sessionIdLookup(flags            )                              {
+	if (flags.noSession) return undefined;
+	if (flags.session !== undefined && !isSessionPath(flags.session)) return { option: "--session", id: flags.session };
+	return flags.sessionId === undefined ? undefined : { option: "--session-id", id: flags.sessionId };
+}
+
 // The working directory whose project settings pi-rust reads: a resumed
 // session's stored cwd when the last `--session <path>` names a session file,
 // else the launch cwd (--no-session ignores --session and --resume), with
-// `sessionId` set when the last `--session` is a session id. A missing
+// `lookup` set when Pi looks a session id up (see sessionIdLookup). A missing
 // session file starts a new session in the launch cwd. undefined when it
 // cannot be established, which keeps the GSLite injection: an unreadable
 // session, one without a stored cwd, a stored cwd that no longer exists (Pi
 // then fails or continues in the launch cwd after a prompt), or --resume,
 // whose picker can open another project's session after the launch.
-async function effectiveProject(flags            , deps            )                                                           {
+async function effectiveProject(flags            , deps            )                                                                 {
 	const session = flags.noSession ? undefined : flags.session;
+	const lookup = sessionIdLookup(flags);
 	if (session !== undefined && isSessionPath(session)) {
 		let path        ;
 		if (nodePath.isAbsolute(session)) path = nodePath.resolve(session);
@@ -1239,7 +1262,7 @@ async function effectiveProject(flags            , deps            )            
 				deps.stderr.write(`gslite: the resumed session ${path} records the working directory ${cwd}, which does not exist, so Pi may continue it in the launch directory; injecting the GSLite package, so Pi may report resource name collisions\n`);
 				return undefined;
 			}
-			return { cwd };
+			return lookup ? { cwd, lookup } : { cwd };
 		}
 	} else if (!flags.noSession && session === undefined && flags.resume) {
 		deps.stderr.write("gslite: --resume lets Pi open a session from another project, whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n");
@@ -1247,7 +1270,7 @@ async function effectiveProject(flags            , deps            )            
 	}
 	const cwd = launchCwd(deps);
 	if (cwd === undefined) return undefined;
-	return session === undefined || isSessionPath(session) ? { cwd } : { cwd, sessionId: session };
+	return lookup ? { cwd, lookup } : { cwd };
 }
 
 // Paths as pi-rust compares them; Windows paths compare without case, as
@@ -1314,12 +1337,18 @@ async function mainCheckoutDir(cwd        , deps            )                   
 // worktree, the main checkout's at the same relative directory when that
 // exists; project packages install beside the file that applies. `text` is
 // undefined when no settings file applies. undefined after reporting what
-// cannot be read or established.
+// cannot be read or established. A local settings path that exists after it
+// read as missing (created in between, or not a regular file) is read again,
+// so the decision never rests on the stale missing text.
 async function readProjectSettings(cwd        , deps            )                                                                 {
 	const local = projectPiDir(cwd);
 	const own = await readSettingsText(local, deps);
 	if (!own) return undefined;
-	if (own.text !== undefined || (await deps.pathExists(agentSettingsPath(local)))) return { dir: local, text: own.text };
+	if (own.text !== undefined) return { dir: local, text: own.text };
+	if (await deps.pathExists(agentSettingsPath(local))) {
+		const reloaded = await readSettingsText(local, deps);
+		return reloaded && { dir: local, text: reloaded.text };
+	}
 	const main = await mainCheckoutDir(cwd, deps);
 	if (main === undefined) return undefined;
 	if (main === null) return { dir: local, text: undefined };
@@ -1329,8 +1358,9 @@ async function readProjectSettings(cwd        , deps            )               
 	return text && { dir: inherited, text: text.text };
 }
 
-// pi-rust 0.12.56 resolves a bare or partial `--session <id>` in the
-// session directory: --session-dir, else PI_CODING_AGENT_SESSION_DIR when
+// pi-rust 0.12.56 resolves a bare or partial `--session <id>`, and an exact
+// `--session-id <id>`, in the session directory: --session-dir, else
+// PI_CODING_AGENT_SESSION_DIR when
 // not empty, else the sessionDir setting (the project's replacing the
 // home's) when it is a non-empty string, with a leading `~` expanded, else
 // <agent>/sessions/--<cwd with `/`, `\` and `:` replaced by `-`>--. In that
@@ -1338,7 +1368,8 @@ async function readProjectSettings(cwd        , deps            )               
 // cwd, and working directories such as `/work/a-b` and `/work/a/b` share it,
 // so the id may run another project. In any other directory only sessions
 // of the launch cwd resolve directly, and Pi offers to fork another
-// project's into the launch cwd or aborts.
+// project's into the launch cwd or aborts (--session), or creates a new
+// session with the id there (--session-id).
 const SESSION_DIR_ENV = "PI_CODING_AGENT_SESSION_DIR";
 
 function expandTilde(path        , deps            )         {
@@ -1387,8 +1418,8 @@ async function injectsPackage(layout              , args                   , dep
 	if (!target) return true;
 	const settings = await readProjectSettings(target.cwd, deps);
 	if (!settings) return true;
-	if (target.sessionId !== undefined && !sessionIdStaysInLaunchProject(flags, target.cwd, layout.agentDir, homeSettings.text, settings.text, deps)) {
-		deps.stderr.write(`gslite: --session ${target.sessionId} is a session id Pi looks up in its default session directory without checking the session's project, so it may open another project's session whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n`);
+	if (target.lookup && !sessionIdStaysInLaunchProject(flags, target.cwd, layout.agentDir, homeSettings.text, settings.text, deps)) {
+		deps.stderr.write(`gslite: ${target.lookup.option} ${target.lookup.id} is a session id Pi looks up in its default session directory without checking the session's project, so it may open another project's session whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n`);
 		return true;
 	}
 	const projectDir = settings.dir;
