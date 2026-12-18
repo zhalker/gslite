@@ -89,8 +89,10 @@ function readAgentSettings(agentDir) {
 	return readOptionalAgentFile(agentSettingsPath(agentDir));
 }
 
+// Installed package manifests are decoded as strict UTF-8, like pi-rust's
+// read_to_string (an invalid byte rejects the manifest before version checks).
 function readAgentPackageManifest(agentDir, name) {
-	return readOptionalAgentFile(agentNpmPackageManifestPath(agentDir, name));
+	return readOptionalAgentFile(agentNpmPackageManifestPath(agentDir, name), true);
 }
 
 // pi-rust reads discovery ignore files with read_to_string, which fails on

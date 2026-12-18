@@ -84,8 +84,18 @@ export function gsliteLayout(home: string, path: PathFlavor = nodePath): GsliteL
 // The user's own Pi agent home, read from the base env before GSLite
 // overwrites PI_CODING_AGENT_DIR (nested launches carry it in
 // GENTLE_SHELL_USER_PI_HOME).
+// pi-rust 0.12.56 expand_tilde (config.rs): a leading `~` followed by nothing,
+// `/` or `\` becomes <home> joined with the rest (leading separators dropped);
+// anything else (`~user`, no `~`) is unchanged.
+function expandTildePath(input: string, home: string, path: Pick<PathFlavor, "join"> = nodePath): string {
+	const rest = input.startsWith("~") ? input.slice(1) : undefined;
+	if (rest === undefined || (rest !== "" && !rest.startsWith("/") && !rest.startsWith("\\"))) return input;
+	return path.join(home, rest.replace(/^[/\\]+/, ""));
+}
+
 export function resolveUserPiHome(env: Env, homeDir: string, path: PathFlavor = nodePath): string {
-	return env.GENTLE_SHELL_USER_PI_HOME || env.PI_CODING_AGENT_DIR || path.join(homeDir, ".pi", "agent");
+	const selected = env.GENTLE_SHELL_USER_PI_HOME || env.PI_CODING_AGENT_DIR || path.join(homeDir, ".pi", "agent");
+	return expandTildePath(selected, env.HOME ?? env.USERPROFILE ?? homeDir, path);
 }
 
 export function resolveGsliteLayout(choice: GsliteHomeChoice, env: Env, homeDir: string, path: PathFlavor = nodePath): GsliteLayout {
@@ -265,6 +275,7 @@ const PI_RUST_VALUE_OPTIONS_CONDITIONAL = new Set(["--mode", "--use-theme", "--t
 export interface PiRunFlags {
 	noExtensions: boolean;
 	trust?: "approve" | "no-approve";
+	mode?: string;
 	session?: string;
 	sessionId?: string;
 	sessionDir?: string;
@@ -288,6 +299,9 @@ export function piRunFlags(args: readonly string[]): PiRunFlags {
 			index += 1;
 		} else if (PI_RUST_VALUE_OPTIONS.has(arg)) {
 			index += 1;
+		} else if (arg === "--mode") {
+			const next = args[index + 1];
+			if (next !== undefined && !next.startsWith("-")) { flags.mode = next; index += 1; }
 		} else if (PI_RUST_VALUE_OPTIONS_CONDITIONAL.has(arg)) {
 			const next = args[index + 1];
 			if (next !== undefined && !next.startsWith("-")) index += 1;
@@ -308,7 +322,7 @@ export function disablesExtensionDiscovery(args: readonly string[]): boolean {
 
 // ---- npm version specs, checked as pi-rust 0.12.56 checks an installed package ----
 
-type SemVer = { major: number; minor: number; patch: number; pre: (string | number)[] };
+type SemVer = { major: number; minor: number; patch: number; pre: (string | bigint)[] };
 type Comparator = { op: "<" | "<=" | ">" | ">=" | "="; version: SemVer };
 
 const SEMVER_NUMBER = "0|[1-9]\\d*";
@@ -321,12 +335,21 @@ const RANGE_TOKEN = new RegExp(`^(<=|>=|<|>|=|~>|~|\\^)?v?(${SEMVER_X})(?:\\.(${
 // An npm dist-tag such as `latest` or `next`; pi-rust accepts any string version for it.
 const NPM_DIST_TAG = /^[A-Za-z][A-Za-z0-9._-]*$/;
 
-function semver(major: number, minor: number, patch: number, pre: (string | number)[] = []): SemVer {
+function semver(major: number, minor: number, patch: number, pre: (string | bigint)[] = []): SemVer {
 	return { major, minor, patch, pre };
 }
 
-function parsePre(text: string | undefined): (string | number)[] {
-	return text ? text.split(".").map((id) => (/^\d+$/.test(id) ? Number(id) : id)) : [];
+// nodejs-semver 7.0.0 (pi-rust's locked semver) stores a digit-only prerelease
+// identifier as u64 when it fits, and as an alphanumeric string otherwise; both
+// compare without JavaScript Number precision loss.
+const SEMVER_U64_MAX = 18_446_744_073_709_551_615n;
+
+function parsePre(text: string | undefined): (string | bigint)[] {
+	return text ? text.split(".").map((id) => {
+		if (!/^\d+$/.test(id)) return id;
+		const value = BigInt(id);
+		return value <= SEMVER_U64_MAX ? value : id;
+	}) : [];
 }
 
 // pi-rust 0.12.56's locked nodejs-semver 7.0.0 rejects a version component
@@ -349,7 +372,8 @@ function compareSemVer(a: SemVer, b: SemVer): number {
 		const x = a.pre[index], y = b.pre[index];
 		if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
 		if (x === y) continue;
-		if (typeof x !== typeof y) return typeof x === "number" ? -1 : 1;
+		const numeric = (value: string | bigint) => typeof value === "bigint";
+		if (numeric(x) !== numeric(y)) return numeric(x) ? -1 : 1;
 		return x < y ? -1 : 1;
 	}
 	return 0;
@@ -361,34 +385,34 @@ function rangeTokenComparators(token: string): Comparator[] | undefined {
 	if (!match) return undefined;
 	const op = match[1] ?? "";
 	const isX = (part: string | undefined) => part === undefined || part === "x" || part === "X" || part === "*";
-	if (isX(match[2])) return op === "<" || op === ">" ? [{ op: "<", version: semver(0, 0, 0, [0]) }] : [];
+	if (isX(match[2])) return op === "<" || op === ">" ? [{ op: "<", version: semver(0, 0, 0, [0n]) }] : [];
 	const major = Number(match[2]);
 	const minor = isX(match[3]) ? undefined : Number(match[3]);
 	const patch = minor === undefined || isX(match[4]) ? undefined : Number(match[4]);
 	const pre = patch === undefined ? [] : parsePre(match[5]);
 	const atLeast = (version: SemVer): Comparator => ({ op: ">=", version });
 	const below = (version: SemVer): Comparator => ({ op: "<", version });
-	const nextMajor = below(semver(major + 1, 0, 0, [0]));
+	const nextMajor = below(semver(major + 1, 0, 0, [0n]));
 	if (op === "" || op === "=") {
 		if (minor === undefined) return [atLeast(semver(major, 0, 0)), nextMajor];
-		if (patch === undefined) return [atLeast(semver(major, minor, 0)), below(semver(major, minor + 1, 0, [0]))];
+		if (patch === undefined) return [atLeast(semver(major, minor, 0)), below(semver(major, minor + 1, 0, [0n]))];
 		return [{ op: "=", version: semver(major, minor, patch, pre) }];
 	}
 	if (op === "~" || op === "~>") {
 		if (minor === undefined) return [atLeast(semver(major, 0, 0)), nextMajor];
-		return [atLeast(semver(major, minor, patch ?? 0, pre)), below(semver(major, minor + 1, 0, [0]))];
+		return [atLeast(semver(major, minor, patch ?? 0, pre)), below(semver(major, minor + 1, 0, [0n]))];
 	}
 	if (op === "^") {
 		if (minor === undefined) return [atLeast(semver(major, 0, 0)), nextMajor];
 		if (major > 0) return [atLeast(semver(major, minor, patch ?? 0, pre)), nextMajor];
-		if (patch === undefined || minor > 0) return [atLeast(semver(0, minor, patch ?? 0, pre)), below(semver(0, minor + 1, 0, [0]))];
-		return [atLeast(semver(0, 0, patch, pre)), below(semver(0, 0, patch + 1, [0]))];
+		if (patch === undefined || minor > 0) return [atLeast(semver(0, minor, patch ?? 0, pre)), below(semver(0, minor + 1, 0, [0n]))];
+		return [atLeast(semver(0, 0, patch, pre)), below(semver(0, 0, patch + 1, [0n]))];
 	}
 	if (patch !== undefined) return [{ op: op as Comparator["op"], version: semver(major, minor!, patch, pre) }];
 	if (op === ">") return [atLeast(minor === undefined ? semver(major + 1, 0, 0) : semver(major, minor + 1, 0))];
 	if (op === ">=") return [atLeast(semver(major, minor ?? 0, 0))];
-	if (op === "<=") return [minor === undefined ? nextMajor : below(semver(major, minor + 1, 0, [0]))];
-	return [below(semver(major, minor ?? 0, 0, [0]))];
+	if (op === "<=") return [minor === undefined ? nextMajor : below(semver(major, minor + 1, 0, [0n]))];
+	return [below(semver(major, minor ?? 0, 0, [0n]))];
 }
 
 // An npm range: `||` alternatives of space-separated tokens or `a - b`.
@@ -460,29 +484,55 @@ function gentlePiSpec(source: string): { spec?: string } | null {
 // source strings or objects holding only `source` (listed in `sources`).
 // `uncertain`: a gentle-pi entry carries options (resource filters or keys the
 // launcher does not know) that may leave part of it unloaded, so nothing is
-// assumed. `none`: no npm gentle-pi entry, or settings that are missing or not
-// a JSON object.
+// assumed. `none`: no npm gentle-pi entry, or settings that are missing, not
+// a JSON object, or whose `packages` key pi-rust drops as a whole because an
+// entry fails its package-entry schema.
 export interface GentlePiDeclaration {
 	status: "declared" | "uncertain" | "none";
 	sources: string[];
 }
 
-export function gentlePiDeclaration(settingsText: string | undefined): GentlePiDeclaration {
-	const packages = parseLinkedJson(settingsText)?.packages;
-	const sources: string[] = [];
-	if (!Array.isArray(packages)) return { status: "none", sources };
-	for (const entry of packages) {
-		if (typeof entry === "string") {
-			if (gentlePiSpec(entry)) sources.push(entry);
-			continue;
-		}
-		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-		const source = (entry as { source?: unknown }).source;
-		if (typeof source !== "string" || !gentlePiSpec(source)) continue;
-		if (Object.keys(entry).length !== 1) return { status: "uncertain", sources: [source] };
-		sources.push(source);
+// pi-rust 0.12.56 (settings/schema.rs) accepts a `packages` entry as a source
+// string, or a filter object with a required string `source`, an optional
+// boolean `autoload`, and optional string-array `extensions`/`skills`/`prompts`/
+// `themes`; unknown keys are ignored. Anything else fails the untagged enum and
+// drops the whole `packages` key.
+type GentlePiEntry = { source: string; filtered: boolean } | "invalid" | "unrelated";
+
+function gentlePiEntry(entry: unknown): GentlePiEntry {
+	if (typeof entry === "string") return gentlePiSpec(entry) ? { source: entry, filtered: false } : "unrelated";
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return "invalid";
+	const object = entry as Record<string, unknown>;
+	if (typeof object.source !== "string") return "invalid";
+	for (const key of ["extensions", "skills", "prompts", "themes"] as const) {
+		const value = object[key];
+		if (value !== undefined && (!Array.isArray(value) || value.some((item) => typeof item !== "string"))) return "invalid";
 	}
-	return { status: sources.length > 0 ? "declared" : "none", sources };
+	if (object.autoload !== undefined && typeof object.autoload !== "boolean") return "invalid";
+	const spec = gentlePiSpec(object.source);
+	if (!spec) return "unrelated";
+	return { source: object.source, filtered: Object.keys(object).length !== 1 };
+}
+
+// pi-rust 0.12.56 dedupe (resolve.rs): within one scope the first duplicate
+// wins for user settings, the last for project settings.
+export type GentlePiScope = "user" | "project";
+
+export function gentlePiDeclaration(settingsText: string | undefined, scope: GentlePiScope = "user"): GentlePiDeclaration {
+	const packages = parseLinkedJson(settingsText)?.packages;
+	if (!Array.isArray(packages)) return { status: "none", sources: [] };
+	// Every gentle-pi entry shares pi-rust's identity `npm:gentle-pi`, so at
+	// most one survives the dedupe: the first (user) or last (project).
+	let selected: { source: string; filtered: boolean } | undefined;
+	for (const entry of packages) {
+		const parsed = gentlePiEntry(entry);
+		if (parsed === "invalid") return { status: "none", sources: [] };
+		if (parsed === "unrelated") continue;
+		if (selected === undefined || scope === "project") selected = parsed;
+	}
+	if (selected === undefined) return { status: "none", sources: [] };
+	if (selected.filtered) return { status: "uncertain", sources: [selected.source] };
+	return { status: "declared", sources: [selected.source] };
 }
 
 // What a listed package resource path holds, following symlinks as pi-rust
@@ -635,7 +685,9 @@ async function resolveExtensionEntries(dir: string, listing: { files: string[]; 
 	if (listing.files.includes("package.json")) {
 		let manifest: Record<string, unknown> | undefined;
 		try {
-			manifest = parseLinkedJson(await deps.readTextFile(nodePath.join(dir, "package.json")));
+			// pi-rust 0.12.56 reads this manifest with read_to_string (strict UTF-8),
+			// so an invalid byte rejects it before any `pi` entry is used.
+			manifest = parseLinkedJson(await deps.readTextFile(nodePath.join(dir, "package.json"), { strictUtf8: true }));
 		} catch {
 			return false;
 		}
@@ -1346,7 +1398,14 @@ async function readProjectSettings(cwd: string, deps: GsliteDeps): Promise<{ dir
 	if (own.text !== undefined) return { dir: local, text: own.text };
 	if (await deps.pathExists(agentSettingsPath(local))) {
 		const reloaded = await readSettingsText(local, deps);
-		return reloaded && { dir: local, text: reloaded.text };
+		if (!reloaded) return undefined;
+		if (reloaded.text !== undefined) return { dir: local, text: reloaded.text };
+		// The path reads as no text. A still-present non-regular path (a
+		// directory) is no settings and pi-rust keeps it, so the home's package
+		// still wins; a path removed since the existence check makes pi-rust
+		// read the main checkout's settings instead, which GSLite cannot confirm.
+		if (!(await deps.pathExists(agentSettingsPath(local)))) return undefined;
+		return { dir: local, text: undefined };
 	}
 	const main = await mainCheckoutDir(cwd, deps);
 	if (main === undefined) return undefined;
@@ -1372,9 +1431,7 @@ async function readProjectSettings(cwd: string, deps: GsliteDeps): Promise<{ dir
 const SESSION_DIR_ENV = "PI_CODING_AGENT_SESSION_DIR";
 
 function expandTilde(path: string, deps: GsliteDeps): string {
-	const rest = path.startsWith("~") ? path.slice(1) : undefined;
-	if (rest === undefined || (rest !== "" && !rest.startsWith("/") && !rest.startsWith("\\"))) return path;
-	return nodePath.join(deps.env.HOME ?? deps.env.USERPROFILE ?? deps.homeDir, rest.replace(/^[/\\]+/, ""));
+	return expandTildePath(path, deps.env.HOME ?? deps.env.USERPROFILE ?? deps.homeDir);
 }
 
 function sessionIdStaysInLaunchProject(flags: PiRunFlags, cwd: string, agentDir: string, homeText: string | undefined, projectText: string | undefined, deps: GsliteDeps): boolean {
@@ -1407,12 +1464,18 @@ async function injectsPackage(layout: GsliteLayout, args: readonly string[], dep
 	if (flags.noExtensions) return true;
 	const homeSettings = await readSettingsText(layout.agentDir, deps);
 	if (!homeSettings) return true;
-	const home = gentlePiDeclaration(homeSettings.text);
+	const home = gentlePiDeclaration(homeSettings.text, "user");
 	if (home.status === "uncertain") warnUncertain(layout.agentDir, deps);
 	if (home.status !== "declared" || !(await confirmsGentlePi(layout.agentDir, home.sources, deps))) return true;
 	// An untrusted project's settings are ignored; a trusted project's
 	// npm:gentle-pi entry replaces the home's, whatever its spec or filters.
 	if (flags.trust === "no-approve") return false;
+	// An ACP server serves sessions for projects its clients choose, so the
+	// launch directory does not identify the project settings that will apply.
+	if (flags.mode === "acp") {
+		deps.stderr.write("gslite: --mode acp lets a client open a session in another project, whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n");
+		return true;
+	}
 	const target = await effectiveProject(flags, deps);
 	if (!target) return true;
 	const settings = await readProjectSettings(target.cwd, deps);
@@ -1422,7 +1485,7 @@ async function injectsPackage(layout: GsliteLayout, args: readonly string[], dep
 		return true;
 	}
 	const projectDir = settings.dir;
-	const project = gentlePiDeclaration(settings.text);
+	const project = gentlePiDeclaration(settings.text, "project");
 	if (project.status === "none") return false;
 	if (flags.trust !== "approve") {
 		deps.stderr.write(`gslite: ${agentSettingsPath(projectDir)} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`);
