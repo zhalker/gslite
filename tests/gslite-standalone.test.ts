@@ -33,6 +33,8 @@ import {
 	type GsliteImportFs,
 	type GsliteLayout,
 	type GslitePersistedHome,
+	type PackageResource,
+	type PathKind,
 } from "../lib/gslite-launcher.ts";
 import {
 	ensureActivePiRust,
@@ -446,8 +448,13 @@ function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHo
 		ensurePiRust: async (l) => { calls.push(`ensure:${l.runtimeDir}`); return piRustBin; },
 		upgradePiRust: async (l, version) => { calls.push(`upgrade:${l.runtimeDir}:${version ?? "latest"}`); return { version: (version ?? "0.12.57").replace(/^v/, ""), previousVersion: PI_RUST_VERSION, binaryPath: piRustBin, changed: true }; },
 		upgradeGslite: async (l, channel) => { calls.push(`upgrade-gslite:${l.home}:${channel}`); return { channel, lines: [`GSLite upgraded (${channel})`, "second line"] }; },
+		cwd: () => resolve("/work/project"),
 		readAgentSettings: async () => undefined,
 		readAgentPackageManifest: async () => undefined,
+		readPackageResource: async () => ({ kind: "directory", files: ["index.ts"], directories: [] }),
+		readTextFile: async () => undefined,
+		pathExists: async () => true,
+		pathKind: async (): Promise<PathKind> => "missing",
 		spawn: (command, args, options) => {
 			spawned.push({ command, args, env: options.env });
 			child = fakeChild();
@@ -471,6 +478,10 @@ const forbidden = {
 	upgradeGslite: async (): Promise<never> => { assert.fail("must not upgrade GSLite"); },
 	readAgentSettings: async (): Promise<never> => { assert.fail("must not read agent settings"); },
 	readAgentPackageManifest: async (): Promise<never> => { assert.fail("must not read an agent package manifest"); },
+	readPackageResource: async (): Promise<never> => { assert.fail("must not check package resources"); },
+	readTextFile: async (): Promise<never> => { assert.fail("must not read a text file"); },
+	pathExists: async (): Promise<never> => { assert.fail("must not check a path"); },
+	pathKind: async (): Promise<never> => { assert.fail("must not inspect a path kind"); },
 	spawn: () => { assert.fail("must not start a session"); },
 };
 
@@ -791,45 +802,96 @@ const piSettings = (packages: unknown) => JSON.stringify({ defaultModel: "claude
 
 // pi-rust 0.12.56 installs a user npm package under <agent>/npm/node_modules/<name>.
 const linkedGentlePiDir = join(linkedPiHome, "npm", "node_modules", "gentle-pi");
+const linkedManifestPath = join(linkedGentlePiDir, "package.json");
 const installedManifest = JSON.stringify({ name: "gentle-pi", version: "5.3.0", pi: { extensions: ["./extensions"] } });
+const manifestWith = (fields: Record<string, unknown>) => JSON.stringify({ name: "gentle-pi", version: "5.3.0", pi: { extensions: ["./extensions"] }, ...fields });
 
-// Every agent-home settings and manifest read is recorded; nothing may write anywhere.
-function settingsRun(settings: string | undefined | Error, persisted?: GslitePersistedHome, overrides: Partial<GsliteDeps> = {}, manifest: { text: string | undefined | Error } = { text: installedManifest }) {
+// pi-rust 0.12.56 reads project settings from <cwd>/.pi and installs project packages below it.
+const projectCwd = resolve("/work/project");
+const projectPiDir = join(projectCwd, ".pi");
+const projectSettingsPath = join(projectPiDir, "settings.json");
+const projectManifestPath = join(projectPiDir, "npm", "node_modules", "gentle-pi", "package.json");
+
+interface LinkedFiles {
+	project?: string | Error;
+	projectManifest?: string | Error;
+	// Every listed resource is a directory holding index.ts unless this answers.
+	resources?: (path: string) => PackageResource | undefined;
+}
+
+const dirWith = (files: string[], directories: string[] = []): PackageResource => ({ kind: "directory", files, directories });
+
+// Every agent-home and project settings, manifest and resource read is
+// recorded; nothing may write anywhere.
+function settingsRun(settings: string | undefined | Error, persisted?: GslitePersistedHome, overrides: Partial<GsliteDeps> = {}, manifest: { text: string | undefined | Error } = { text: installedManifest }, files: LinkedFiles = {}) {
 	const settingsReads: string[] = [];
 	const manifestReads: string[] = [];
+	const resourceChecks: string[] = [];
+	const pick = <T,>(dir: string, home: T, project: T): T => {
+		if (dir === linkedPiHome) return home;
+		if (dir === projectPiDir) return project;
+		return assert.fail(`unexpected read of ${dir}`);
+	};
 	const d = deps({
 		env: { GENTLE_PI_CONFIG_HOME: "/inherited", [CHILD_PACKAGE_INJECTION_ENV]: outerSignal },
 		writeHomePreference: forbidden.writeHomePreference,
 		importFs: forbidden.importFs,
 		readAgentSettings: async (agentDir) => {
 			settingsReads.push(agentDir);
-			if (settings instanceof Error) throw settings;
-			return settings;
+			const text = pick(agentDir, settings, files.project);
+			if (text instanceof Error) throw text;
+			return text;
 		},
 		readAgentPackageManifest: async (agentDir, name) => {
 			manifestReads.push(`${agentDir}|${name}`);
-			if (manifest.text instanceof Error) throw manifest.text;
-			return manifest.text;
+			const text = pick(agentDir, manifest.text, files.projectManifest);
+			if (text instanceof Error) throw text;
+			return text;
 		},
+		readPackageResource: async (path) => {
+			resourceChecks.push(path);
+			return files.resources?.(path) ?? dirWith(["index.ts"]);
+		},
+		// The project settings file exists only when the case gives it.
+		pathExists: async (path) => path !== projectSettingsPath || files.project !== undefined,
 		...overrides,
 	}, persisted);
-	return { ...d, settingsReads, manifestReads };
+	return { ...d, settingsReads, manifestReads, resourceChecks };
 }
 
-const gentlePiDeclarations: unknown[] = ["npm:gentle-pi", "npm:gentle-pi@5.3.0", "npm:gentle-pi@^5.0.0", "npm:gentle-pi@latest", { source: "npm:gentle-pi" }, { source: "npm:gentle-pi@5.3.0" }];
+function assertDeferred(d: ReturnType<typeof settingsRun>, args: readonly string[], label: string) {
+	assert.equal(d.spawned.length, 1, label);
+	assert.deepEqual(d.spawned[0].args, args, label);
+	assert.equal(CHILD_PACKAGE_INJECTION_ENV in d.spawned[0].env, false, label);
+	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome, label);
+	assert.deepEqual(d.err, [], label);
+}
+
+function assertInjected(d: ReturnType<typeof settingsRun>, args: readonly string[], err: readonly string[], label: string) {
+	assert.equal(d.spawned.length, 1, label);
+	assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, ...args], label);
+	assert.equal(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal, label);
+	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome, label);
+	assert.deepEqual(d.err, err, label);
+}
+
+const gentlePiDeclarations: unknown[] = ["npm:gentle-pi", "npm:gentle-pi@5.3.0", "npm:gentle-pi@^5.0.0", "npm:gentle-pi@latest", "npm:gentle-pi@>=5.0.0 <6.0.0", "npm:gentle-pi@5.3.0 - 5.4.0", "npm:gentle-pi@5.2.0 || 5.3.0", { source: "npm:gentle-pi" }, { source: "npm:gentle-pi@5.3.0" }, { source: "npm:gentle-pi@>=5.0.0 <6.0.0" }];
 
 test("a linked Pi home that declares npm gentle-pi runs that package without injecting GSLite or its child signal", async () => {
 	for (const declaration of gentlePiDeclarations) {
-		for (const [argv, persisted] of [[["--link", "--session", "abc123"], undefined], [["--session", "abc123"], "link"]] as const) {
+		// A custom session directory keeps the session id in the launch project.
+		const sessionDir = resolve("/sessions/custom");
+		for (const [argv, persisted] of [[["--link", "--session", "abc123", "--session-dir", sessionDir], undefined], [["--session", "abc123", "--session-dir", sessionDir], "link"]] as const) {
 			const label = `${JSON.stringify(declaration)} ${argv.join(" ")}`;
 			const d = settingsRun(piSettings(["npm:other-extension", declaration, { source: "npm:themes-only", themes: ["x"] }]), persisted);
 			assert.equal(await runGslite([...argv], d.value), 7, label);
-			assert.deepEqual(d.settingsReads, [linkedPiHome], label);
+			assert.deepEqual(d.settingsReads, [linkedPiHome, projectPiDir], label);
 			assert.deepEqual(d.manifestReads, [`${linkedPiHome}|gentle-pi`], label);
+			assert.deepEqual(d.resourceChecks, [join(linkedGentlePiDir, "extensions")], label);
 			assert.deepEqual(d.calls, [`prepare:${layout.home}`, `ensure:${layout.runtimeDir}`], label);
 			assert.equal(d.spawned.length, 1, label);
 			assert.equal(d.spawned[0].command, piRustBin, label);
-			assert.deepEqual(d.spawned[0].args, ["--session", "abc123"], label);
+			assert.deepEqual(d.spawned[0].args, ["--session", "abc123", "--session-dir", sessionDir], label);
 			const env = d.spawned[0].env;
 			assert.equal(CHILD_PACKAGE_INJECTION_ENV in env, false, `${label}: no GSLite child injection, not even an inherited one`);
 			assert.equal(env.PI_CODING_AGENT_DIR, linkedPiHome, label);
@@ -935,6 +997,959 @@ test("an explicit --no-extensions keeps the GSLite injection and the user flag i
 	assert.equal(await runGslite(["--link", "-p", "--", "-ne"], message.value), 7);
 	assert.deepEqual(message.spawned[0].args, ["-p", "--", "-ne"], "after -- the text is a message, not the flag");
 	assert.equal(CHILD_PACKAGE_INJECTION_ENV in message.spawned[0].env, false);
+});
+
+// Observed on pi-rust 0.12.56 (PR #29 review): an option that takes a value
+// consumes the next argument even when it is `--` or `-ne`.
+test("pi-rust options that take a value consume the next argument when the launcher looks for -ne", async () => {
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const readers = { readAgentSettings: forbidden.readAgentSettings, readAgentPackageManifest: forbidden.readAgentPackageManifest, readPackageResource: forbidden.readPackageResource };
+	for (const args of [["--name", "--", "-ne"], ["-n", "--", "-ne"], ["--model", "m", "hello", "--no-extensions"]]) {
+		const d = settingsRun(declared, "link", readers);
+		assert.equal(await runGslite([...args], d.value), 7, args.join(" "));
+		assertInjected(d, args, [], args.join(" "));
+	}
+	for (const option of ["--name", "-n", "--model", "--provider", "--api-key", "--system-prompt", "--append-system-prompt", "--session", "--session-id", "--fork", "--session-dir", "--models", "--tools", "-t", "--exclude-tools", "-xt", "--thinking", "--extension", "-e", "--skill", "--prompt-template", "--theme", "--export", "--max-turns", "--max-cost", "--output-schema", "--output-retries"]) {
+		// --no-session keeps a `-ne` session id from naming another project's session.
+		const args = option === "--session" || option === "--session-id" ? [option, "-ne", "--no-session"] : [option, "-ne"];
+		const d = settingsRun(declared, "link");
+		assert.equal(await runGslite(args, d.value), 7, option);
+		assertDeferred(d, args, option);
+	}
+	// Observed on pi-rust 0.12.56 (PR #30 review, third round): --mode,
+	// --use-theme, --tui-mode and --extension-runtime consume the next argument
+	// only when it does not start with `-`. `--mode --no-extensions` and
+	// `--mode -ne` read the flag (pi then reports the missing mode), `--mode --foo`
+	// leaves `--foo` an unknown flag, and `--mode -- -ne` ends the options before -ne.
+	for (const option of ["--mode", "--use-theme", "--tui-mode", "--extension-runtime"]) {
+		for (const args of [[option, "-ne"], [option, "--no-extensions"], [option, "-x", "-ne"], [option, "-", "-ne"], [option, "--foo", "-ne"]]) {
+			const d = settingsRun(declared, "link", readers);
+			assert.equal(await runGslite([...args], d.value), 7, args.join(" "));
+			assertInjected(d, args, [], args.join(" "));
+		}
+		for (const args of [[option, "--foo"], [option, "--", "-ne"], [option, "value", "-p", "hi"]]) {
+			const d = settingsRun(declared, "link");
+			assert.equal(await runGslite([...args], d.value), 7, args.join(" "));
+			assertDeferred(d, args, args.join(" "));
+		}
+		const valueThenFlag = settingsRun(declared, "link", readers);
+		assert.equal(await runGslite([option, "value", "-ne"], valueThenFlag.value), 7, option);
+		assertInjected(valueThenFlag, [option, "value", "-ne"], [], `${option} value -ne`);
+	}
+	for (const args of [["-p", "--", "-ne"], ["hello", "--", "--no-extensions"], ["--name", "x", "--", "-ne"]]) {
+		const d = settingsRun(declared, "link");
+		assert.equal(await runGslite([...args], d.value), 7, args.join(" "));
+		assertDeferred(d, args, args.join(" "));
+	}
+});
+
+// Observed on pi-rust 0.12.56 (PR #29 review): it loads an installed npm
+// package only when the version string satisfies the declared spec (npm
+// ranges, x-ranges, hyphen ranges and `||`; a dist-tag or no spec accepts any
+// string version) and loads nothing when `version` is not a string.
+test("a linked gentle-pi defers only when its installed version satisfies the declared spec", async () => {
+	const accepted: [unknown, unknown][] = [
+		["npm:gentle-pi@5.3.0", "5.3.0"], ["npm:gentle-pi@5.3.0", "v5.3.0"], ["npm:gentle-pi@5.3.0", "5.3.0+build.1"], ["npm:gentle-pi@=5.3.0", "5.3.0"], ["npm:gentle-pi@v5.3.0", "5.3.0"],
+		["npm:gentle-pi@^5.0.0", "5.2.0"], ["npm:gentle-pi@~5.3.0", "5.3.9"], ["npm:gentle-pi@~5.2.0", "5.2.0"], ["npm:gentle-pi@5.x", "5.2.0"], ["npm:gentle-pi@5.3", "5.3.0"], ["npm:gentle-pi@5", "5.3.0"],
+		["npm:gentle-pi@*", "5.3.0"], ["npm:gentle-pi@x", "5.3.0"], ["npm:gentle-pi@<=5.3.0", "5.3.0"], ["npm:gentle-pi@>= 5.0.0 < 6", "5.3.0"], ["npm:gentle-pi@>=5.0.0 <6.0.0", "5.2.0"],
+		["npm:gentle-pi@5.3.0 - 5.4.0", "5.3.0"], ["npm:gentle-pi@5.2.0 || 5.3.0", "5.2.0"], ["npm:gentle-pi@^0.2.3", "0.2.9"], ["npm:gentle-pi@^5.4.0-beta.0", "5.4.0-beta.1"],
+		["npm:gentle-pi@latest", "5.2.0"], ["npm:gentle-pi@next", "garbage"], ["npm:gentle-pi", "garbage"], ["npm:gentle-pi", ""], [{ source: "npm:gentle-pi@>=5.0.0 <6.0.0" }, "5.3.0"],
+	];
+	for (const [declaration, version] of accepted) {
+		const label = `${JSON.stringify(declaration)} with ${JSON.stringify(version)}`;
+		const d = settingsRun(piSettings([declaration]), "link", {}, { text: manifestWith({ version }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, label);
+		assertDeferred(d, ["-p", "hi"], label);
+	}
+	const rejected: [string, string][] = [
+		["npm:gentle-pi@5.3.0", "5.2.0"], ["npm:gentle-pi@5.3.0", "5.4.0"], ["npm:gentle-pi@~5.2.0", "5.3.0"], ["npm:gentle-pi@^6.0.0", "5.3.0"], ["npm:gentle-pi@>=6.0.0", "5.3.0"],
+		["npm:gentle-pi@6.x", "5.3.0"], ["npm:gentle-pi@<5.0.0", "5.3.0"], ["npm:gentle-pi@>=5.0.0 <5.3.0", "5.3.0"], ["npm:gentle-pi@>=5.0.0 <6.0.0", "6.0.0"], ["npm:gentle-pi@5.2.0 || 5.2.1", "5.3.0"],
+		["npm:gentle-pi@5.3.0-beta.1", "5.3.0"], ["npm:gentle-pi@>5.3.0", "5.3.0"], ["npm:gentle-pi@^5.3.1", "5.3.0"], ["npm:gentle-pi@~5.3.1", "5.3.0"], ["npm:gentle-pi@^0.2.3", "0.3.0"], ["npm:gentle-pi@^5.0.0", "5.4.0-beta.1"],
+	];
+	for (const [source, version] of rejected) {
+		const d = settingsRun(piSettings(["npm:other", source]), "link", {}, { text: manifestWith({ version }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, `${source} with ${version}`);
+		assertInjected(d, ["-p", "hi"], [`gslite: ${linkedSettingsPath} declares ${source}, but the installed gentle-pi ${version} (${linkedManifestPath}) does not satisfy it; injecting the GSLite package\n`], `${source} with ${version}`);
+	}
+	const unchecked: [string, string, string][] = [
+		["npm:gentle-pi@>=abc", "5.3.0", `gslite: ${linkedSettingsPath} declares npm:gentle-pi@>=abc, a version spec GSLite cannot check; injecting the GSLite package, so Pi may report resource name collisions\n`],
+		["npm:gentle-pi@5.3.0.1", "5.3.0", `gslite: ${linkedSettingsPath} declares npm:gentle-pi@5.3.0.1, a version spec GSLite cannot check; injecting the GSLite package, so Pi may report resource name collisions\n`],
+		["npm:gentle-pi@5.0.0 - >6", "5.3.0", `gslite: ${linkedSettingsPath} declares npm:gentle-pi@5.0.0 - >6, a version spec GSLite cannot check; injecting the GSLite package, so Pi may report resource name collisions\n`],
+		["npm:gentle-pi@^5.0.0", "garbage", `gslite: ${linkedSettingsPath} declares npm:gentle-pi@^5.0.0, but GSLite cannot check the installed gentle-pi version "garbage" (${linkedManifestPath}) against it; injecting the GSLite package, so Pi may report resource name collisions\n`],
+	];
+	for (const [source, version, warning] of unchecked) {
+		const d = settingsRun(piSettings([source]), "link", {}, { text: manifestWith({ version }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, source);
+		assertInjected(d, ["-p", "hi"], [warning], source);
+	}
+	const notInstalled = `gslite: ${linkedSettingsPath} declares npm:gentle-pi, but ${linkedManifestPath} is not an installed gentle-pi package; injecting the GSLite package\n`;
+	for (const [source, manifest] of [["npm:gentle-pi", JSON.stringify({ name: "gentle-pi", pi: { extensions: ["./extensions"] } })], ["npm:gentle-pi", manifestWith({ version: 5 })], ["npm:gentle-pi", manifestWith({ version: null })], ["npm:gentle-pi@5.3.0", JSON.stringify({ name: "gentle-pi", pi: { extensions: ["./extensions"] } })]]) {
+		const d = settingsRun(piSettings([source]), "link", {}, { text: manifest });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, manifest);
+		assertInjected(d, ["-p", "hi"], [notInstalled], manifest);
+	}
+});
+
+// Observed on pi-rust 0.12.56 (PR #29 review): it strips a leading UTF-8 BOM
+// from settings.json and package.json.
+test("a leading UTF-8 BOM in the linked settings or installed manifest still defers; malformed JSON still injects", async () => {
+	const bom = "\uFEFF";
+	for (const [settings, manifest] of [[`${bom}${piSettings(["npm:gentle-pi@5.3.0"])}`, installedManifest], [piSettings(["npm:gentle-pi@5.3.0"]), `${bom}${installedManifest}`], [`${bom}${piSettings(["npm:gentle-pi"])}`, `${bom}${installedManifest}`]]) {
+		const d = settingsRun(settings, "link", {}, { text: manifest });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, settings);
+		assertDeferred(d, ["-p", "hi"], settings);
+	}
+	const malformedSettings = settingsRun(`${bom}{ broken`, "link");
+	assert.equal(await runGslite(["-p", "hi"], malformedSettings.value), 7);
+	assertInjected(malformedSettings, ["-p", "hi"], [], "malformed settings after a BOM");
+	const malformedManifest = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: `${bom}{ broken` });
+	assert.equal(await runGslite(["-p", "hi"], malformedManifest.value), 7);
+	assertInjected(malformedManifest, ["-p", "hi"], [`gslite: ${linkedSettingsPath} declares npm:gentle-pi, but ${linkedManifestPath} is not an installed gentle-pi package; injecting the GSLite package\n`], "malformed manifest after a BOM");
+});
+
+// Observed on pi-rust 0.12.56 (PR #29 review): it loads only the paths a
+// package's `pi` manifest lists and silently skips missing ones.
+test("a linked gentle-pi defers only when every resource its manifest lists exists", async () => {
+	const all = { extensions: ["./extensions"], skills: ["skills"], prompts: ["./prompts"], themes: ["./themes"] };
+	// Each listed directory holds a resource pi-rust discovers for its kind.
+	const byKind = (path: string): PackageResource | undefined => (path.endsWith("skills") ? dirWith(["SKILL.md"]) : path.endsWith("prompts") ? dirWith(["review.md"]) : path.endsWith("themes") ? dirWith(["dark.json"]) : undefined);
+	const complete = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: manifestWith({ pi: all }) }, { resources: byKind });
+	assert.equal(await runGslite(["-p", "hi"], complete.value), 7);
+	assertDeferred(complete, ["-p", "hi"], "every listed resource exists");
+	assert.deepEqual(complete.resourceChecks, ["extensions", "skills", "prompts", "themes"].map((name) => join(linkedGentlePiDir, name)));
+
+	const warning = `gslite: ${linkedManifestPath} lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n`;
+	const missing = (): PackageResource => ({ kind: "missing" });
+	const cases: [string, Record<string, unknown>, LinkedFiles["resources"]][] = [
+		["manifest only", { pi: { extensions: ["./extensions"] } }, missing],
+		["one listed path missing", { pi: all }, (path) => (path.endsWith("prompts") ? missing() : byKind(path))],
+		["one listed path an empty directory", { pi: all }, (path) => (path.endsWith("themes") ? dirWith([]) : byKind(path))],
+		["no pi manifest", { pi: undefined }, undefined],
+		["empty pi manifest", { pi: {} }, undefined],
+		["empty lists", { pi: { extensions: [], skills: [] } }, undefined],
+		["pi manifest not an object", { pi: ["./extensions"] }, undefined],
+		["list not an array", { pi: { extensions: "./extensions" } }, undefined],
+		["non-string entry", { pi: { extensions: [5] } }, undefined],
+		["glob entry", { pi: { extensions: ["extensions/*.ts"] } }, undefined],
+		["exclusion entry", { pi: { extensions: ["./extensions", "!extensions/x.ts"] } }, undefined],
+		["outside the package", { pi: { extensions: ["./extensions"], skills: ["../skills"] } }, undefined],
+		["absolute path", { pi: { extensions: ["./extensions"], skills: [resolve("/abs/skills")] } }, undefined],
+	];
+	for (const [label, fields, resources] of cases) {
+		const d = settingsRun(piSettings(["npm:gentle-pi@5.3.0"]), "link", {}, { text: manifestWith(fields) }, { resources });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, label);
+		assertInjected(d, ["-p", "hi"], [warning], label);
+	}
+});
+
+// Observed on pi-rust 0.12.56 with the node extension runtime: a listed
+// extension file loads when it ends in .ts or .js; a listed directory loads
+// its index.ts/index.js, else its top-level non-hidden .ts/.js files and the
+// index.ts/index.js of its subdirectories. It does not load .mjs, .cjs, .mts,
+// .tsx, upper-case .TS, hidden files or deeper files, and a .d.ts or a
+// non-script file fails the launch. Skills alone are not the GSLite harness.
+test("a linked gentle-pi defers only when its manifest lists an extension pi-rust would load", async () => {
+	const warning = `gslite: ${linkedManifestPath} lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n`;
+	const ext = join(linkedGentlePiDir, "extensions");
+	const injected: [string, Record<string, unknown>, LinkedFiles["resources"]][] = [
+		["skills only", { skills: ["./skills"] }, undefined],
+		["empty extensions with skills", { extensions: [], skills: ["./skills"], prompts: ["./prompts"] }, undefined],
+		["extension directory of non-loadable files", { extensions: ["./extensions"], skills: ["./skills"] }, (path) => (path === ext ? dirWith(["README.md", "a.mjs", "a.cjs", "a.mts", "a.tsx", "A.TS", ".hidden.ts", "types.d.ts", "index.mjs"], ["lib", "deep"]) : path === join(ext, "lib") ? dirWith(["other.ts"], ["nested"]) : path === join(ext, "deep") ? dirWith([], ["x"]) : undefined)],
+		["non-script extension file", { extensions: ["./notes.md"] }, () => ({ kind: "file" })],
+		["declaration extension file", { extensions: ["./extensions/types.d.ts"] }, () => ({ kind: "file" })],
+		["one of two extension entries without a loadable file", { extensions: ["./extensions", "./more"] }, (path) => (path.endsWith("more") ? dirWith(["README.md"]) : undefined)],
+	];
+	for (const [label, pi, resources] of injected) {
+		const d = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: manifestWith({ pi }) }, { resources });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, label);
+		assertInjected(d, ["-p", "hi"], [warning], label);
+	}
+	const deferred: [string, Record<string, unknown>, LinkedFiles["resources"], string[]][] = [
+		["top-level .ts", { extensions: ["./extensions"] }, () => dirWith(["README.md", "gentle-ai.ts"], ["history"]), [ext]],
+		["top-level .js", { extensions: ["./extensions"] }, () => dirWith(["main.js"]), [ext]],
+		["underscore .ts", { extensions: ["./extensions"] }, () => dirWith(["_private.ts"]), [ext]],
+		["subdirectory index.js", { extensions: ["./extensions"] }, (path) => (path === ext ? dirWith(["README.md"], ["empty", "sub"]) : path.endsWith("sub") ? dirWith(["index.js"]) : dirWith([])), [ext, join(ext, "empty"), join(ext, "sub")]],
+		["extension file", { extensions: ["./extensions/main.ts"] }, () => ({ kind: "file" }), [join(ext, "main.ts")]],
+		["extension and skills", { extensions: ["./extensions"], skills: ["./skills"] }, (path) => (path === ext ? dirWith(["index.ts"]) : dirWith(["SKILL.md"])), [ext, join(linkedGentlePiDir, "skills")]],
+	];
+	for (const [label, pi, resources, checks] of deferred) {
+		const d = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: manifestWith({ pi }) }, { resources });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, label);
+		assertDeferred(d, ["-p", "hi"], label);
+		assert.deepEqual(d.resourceChecks, checks, label);
+	}
+});
+
+// Observed on pi-rust 0.12.56 (PR #29 review): a trusted project's
+// <cwd>/.pi/settings.json entry for npm:gentle-pi replaces the home's, filters
+// included; an untrusted project's is ignored. --approve/-a and
+// --no-approve/-na decide trust for the run (the last one wins); without them
+// a saved decision, defaultProjectTrust or a prompt decides.
+test("a project gentle-pi entry that can replace the linked home's keeps the injection unless the run ignores the project", async () => {
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const filtered = JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] });
+	const plain = JSON.stringify({ packages: ["npm:gentle-pi"] });
+	const replaces = `gslite: ${projectSettingsPath} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const uncertain = `gslite: ${projectSettingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const notInstalled = `gslite: ${projectSettingsPath} declares npm:gentle-pi, but ${projectManifestPath} is not an installed gentle-pi package; injecting the GSLite package\n`;
+	const injected: [string[], LinkedFiles, string][] = [
+		[[], { project: filtered }, replaces],
+		[[], { project: plain }, replaces],
+		[[], { project: JSON.stringify({ packages: ["npm:gentle-pi@9.9.9"] }) }, replaces],
+		[[], { project: `\uFEFF${filtered}` }, replaces],
+		[["--name", "-na"], { project: filtered }, replaces],
+		[["--approve"], { project: filtered }, uncertain],
+		[["-na", "-a"], { project: filtered }, uncertain],
+		[["-a"], { project: plain }, notInstalled],
+		[["-a"], { project: new Error("EACCES: project") }, `gslite: could not read ${projectSettingsPath} (EACCES: project); injecting the GSLite package\n`],
+	];
+	for (const [flags, files, warning] of injected) {
+		const label = `${flags.join(" ")} ${String(files.project)}`;
+		const d = settingsRun(declared, "link", {}, { text: installedManifest }, files);
+		assert.equal(await runGslite([...flags, "-p", "hi"], d.value), 7, label);
+		assertInjected(d, [...flags, "-p", "hi"], [warning], label);
+		assert.deepEqual(d.settingsReads, [linkedPiHome, projectPiDir], label);
+	}
+	const deferred: [string[], LinkedFiles, string[]][] = [
+		[["--no-approve"], { project: filtered }, [linkedPiHome]],
+		[["-a", "-na"], { project: filtered }, [linkedPiHome]],
+		[["hello", "-na"], { project: plain }, [linkedPiHome]],
+		[["--approve"], { project: plain, projectManifest: installedManifest }, [linkedPiHome, projectPiDir]],
+		[["-a"], { project: JSON.stringify({ packages: ["npm:other"] }) }, [linkedPiHome, projectPiDir]],
+		[[], { project: undefined }, [linkedPiHome, projectPiDir]],
+		[[], { project: "{ broken" }, [linkedPiHome, projectPiDir]],
+		[[], { project: JSON.stringify({ theme: "dark", packages: [] }) }, [linkedPiHome, projectPiDir]],
+	];
+	for (const [flags, files, reads] of deferred) {
+		const label = `${flags.join(" ")} ${String(files.project)}`;
+		const d = settingsRun(declared, "link", {}, { text: installedManifest }, files);
+		assert.equal(await runGslite([...flags, "-p", "hi"], d.value), 7, label);
+		assertDeferred(d, [...flags, "-p", "hi"], label);
+		assert.deepEqual(d.settingsReads, reads, label);
+	}
+});
+
+test("a padded npm gentle-pi spec is normalized like pi-rust trims it", async () => {
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const paddedFiltered = (source: string) => JSON.stringify({ packages: [{ source, extensions: [] }] });
+	const replaces = `gslite: ${projectSettingsPath} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const uncertain = `gslite: ${projectSettingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	for (const source of ["npm:gentle-pi ", "npm: gentle-pi", "npm:gentle-pi@5.3.0 ", "npm:gentle-pi@ 5.3.0"]) {
+		const approved = settingsRun(declared, "link", {}, { text: installedManifest }, { project: paddedFiltered(source) });
+		assert.equal(await runGslite(["-a", "-p", "hi"], approved.value), 7, source);
+		assertInjected(approved, ["-a", "-p", "hi"], [uncertain], source);
+		const unapproved = settingsRun(declared, "link", {}, { text: installedManifest }, { project: paddedFiltered(source) });
+		assert.equal(await runGslite(["-p", "hi"], unapproved.value), 7, source);
+		assertInjected(unapproved, ["-p", "hi"], [replaces], source);
+		const home = settingsRun(piSettings([source]), "link", {}, { text: installedManifest });
+		assert.equal(await runGslite(["-p", "hi"], home.value), 7, source);
+		assertDeferred(home, ["-p", "hi"], source);
+	}
+	// A leading space is not an npm: source, so it is no gentle-pi declaration.
+	const leading = settingsRun(declared, "link", {}, { text: installedManifest }, { project: paddedFiltered(" npm:gentle-pi") });
+	assert.equal(await runGslite(["-a", "-p", "hi"], leading.value), 7);
+	assertDeferred(leading, ["-a", "-p", "hi"], "leading space is not npm:gentle-pi");
+});
+
+test("an installed version over 256 bytes is rejected like pi-rust's parser when a range is checked", async () => {
+	const long = (bytes: number) => `5.3.0+${"a".repeat(bytes - 6)}`;
+	const rejected = (spec: string, version: string) => `gslite: ${linkedSettingsPath} declares ${spec}, but the installed gentle-pi ${version} (${linkedManifestPath}) does not satisfy it; injecting the GSLite package\n`;
+	for (const [spec, version] of [["npm:gentle-pi@>=5.0.0", long(257)], ["npm:gentle-pi@5.3.0", long(257)], ["npm:gentle-pi@>=5.0.0", "v" + long(256)]]) {
+		const label = `${spec} with ${version.length} bytes`;
+		const d = settingsRun(piSettings([spec]), "link", {}, { text: manifestWith({ version }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, label);
+		assertInjected(d, ["-p", "hi"], [rejected(spec, version)], label);
+	}
+	for (const [spec, version] of [["npm:gentle-pi@>=5.0.0", long(256)], ["npm:gentle-pi@5.3.0", long(256)], ["npm:gentle-pi", long(300)], ["npm:gentle-pi@latest", long(300)]]) {
+		const label = `${spec} with ${version.length} bytes`;
+		const d = settingsRun(piSettings([spec]), "link", {}, { text: manifestWith({ version }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, label);
+		assertDeferred(d, ["-p", "hi"], label);
+	}
+});
+
+// Observed on pi-rust 0.12.56 (PR #30 review, third round): its locked
+// nodejs-semver 7.0.0 rejects a version component above 900719925474099, so
+// with a range `1.2.900719925474100` loads nothing, while a no-spec or
+// dist-tag source still loads it.
+test("an installed version component above nodejs-semver's bound is rejected when a range is checked", async () => {
+	const rejected = (spec: string, version: string) => `gslite: ${linkedSettingsPath} declares ${spec}, but the installed gentle-pi ${version} (${linkedManifestPath}) does not satisfy it; injecting the GSLite package\n`;
+	for (const version of ["1.2.900719925474100", "1.900719925474100.0", "900719925474100.0.0", "1.2.99999999999999999999"]) {
+		const d = settingsRun(piSettings(["npm:gentle-pi@>=1.0.0"]), "link", {}, { text: manifestWith({ version }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, version);
+		assertInjected(d, ["-p", "hi"], [rejected("npm:gentle-pi@>=1.0.0", version)], version);
+	}
+	for (const [spec, version] of [["npm:gentle-pi@>=1.0.0", "1.2.900719925474099"], ["npm:gentle-pi", "1.2.900719925474100"], ["npm:gentle-pi@latest", "900719925474100.0.0"]]) {
+		const label = `${spec} with ${version}`;
+		const d = settingsRun(piSettings([spec]), "link", {}, { text: manifestWith({ version }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, label);
+		assertDeferred(d, ["-p", "hi"], label);
+	}
+});
+
+test("manifest entries starting with - or + are override directives, not path evidence", async () => {
+	const warning = `gslite: ${linkedManifestPath} lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n`;
+	for (const pi of [{ extensions: ["-main.ts"] }, { extensions: ["+main.ts"] }, { extensions: ["-extensions"] }, { extensions: ["+extensions"] }, { extensions: ["./extensions", "-extensions/main.ts"] }]) {
+		const d = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: manifestWith({ pi }) });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, JSON.stringify(pi));
+		assertInjected(d, ["-p", "hi"], [warning], JSON.stringify(pi));
+	}
+	const plain = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: manifestWith({ pi: { extensions: ["main.ts"] } }) }, { resources: (path) => (path === join(linkedGentlePiDir, "main.ts") ? { kind: "file" } : { kind: "missing" }) });
+	assert.equal(await runGslite(["-p", "hi"], plain.value), 7);
+	assert.deepEqual(plain.resourceChecks, [join(linkedGentlePiDir, "main.ts")]);
+	assertDeferred(plain, ["-p", "hi"], "a regular main.ts entry still qualifies");
+});
+
+test("directory discovery honors pi-rust ignore files like .gitignore/.ignore/.fdignore", async () => {
+	const warning = `gslite: ${linkedManifestPath} lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n`;
+	const ext = join(linkedGentlePiDir, "extensions");
+	const runCase = async (resources: LinkedFiles["resources"], readTextFile: (path: string) => string | undefined) => {
+		const d = settingsRun(piSettings(["npm:gentle-pi"]), "link", { readTextFile: async (p) => readTextFile(p) }, { text: installedManifest }, { resources });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7);
+		return d;
+	};
+	let d = await runCase((p) => (p === ext ? dirWith(["main.ts"]) : undefined), (p) => (p === join(ext, ".gitignore") ? "main.ts\n" : undefined));
+	assertInjected(d, ["-p", "hi"], [warning], ".gitignore excludes the only script");
+	for (const name of [".ignore", ".fdignore"]) {
+		d = await runCase((p) => (p === ext ? dirWith(["main.ts"]) : undefined), (p) => (p === join(ext, name) ? "main.ts\n" : undefined));
+		assertInjected(d, ["-p", "hi"], [warning], `${name} excludes the only script`);
+	}
+	d = await runCase((p) => (p === ext ? dirWith(["main.ts", "other.ts"]) : undefined), (p) => (p === join(ext, ".gitignore") ? "main.ts\n" : undefined));
+	assertDeferred(d, ["-p", "hi"], "an unignored script still qualifies");
+	d = await runCase((p) => (p === ext ? dirWith(["main.ts", "other.ts"]) : undefined), (p) => (p === join(ext, ".gitignore") ? "*\n!main.ts\n" : undefined));
+	assertDeferred(d, ["-p", "hi"], "negation re-includes main.ts");
+	d = await runCase((p) => (p === ext ? dirWith(["README.md"], ["sub"]) : p === join(ext, "sub") ? dirWith(["index.ts"]) : undefined), (p) => (p === join(ext, ".gitignore") ? "sub\n" : undefined));
+	assertInjected(d, ["-p", "hi"], [warning], "an ignored subdirectory prunes its index.ts");
+	d = await runCase((p) => (p === ext ? dirWith(["README.md"], ["sub"]) : p === join(ext, "sub") ? dirWith(["index.ts"]) : undefined), (p) => (p === join(ext, "sub", ".gitignore") ? "index.ts\n" : undefined));
+	assertDeferred(d, ["-p", "hi"], "a nested .gitignore is not consulted for this walk");
+	d = await runCase((p) => (p === ext ? dirWith(["main.ts"]) : undefined), (p) => (p === join(ext, ".gitignore") ? "**/main.ts\n" : undefined));
+	assertInjected(d, ["-p", "hi"], [warning], "an unevaluable pattern keeps the injection");
+	// Observed on pi-rust 0.12.56 (PR #30 review, third round): its globset
+	// expands braces, so `{main,other}.ts` ignores main.ts; GSLite does not
+	// evaluate braces and keeps the injection.
+	for (const pattern of ["{main,other}.ts", "ma{in}.ts", "{x}.ts"]) {
+		d = await runCase((p) => (p === ext ? dirWith(["main.ts"]) : undefined), (p) => (p === join(ext, ".gitignore") ? `${pattern}\n` : undefined));
+		assertInjected(d, ["-p", "hi"], [warning], `${pattern} is not evaluated`);
+	}
+	// Observed on pi-rust 0.12.56: the listed directory's own index.ts/index.js
+	// resolves before its ignore files are read, and a subdirectory's
+	// index.ts/index.js is not filtered once the subdirectory itself is kept.
+	for (const [files, rules] of [[["index.ts"], "index.ts\n"], [["index.js", "main.ts"], "*\n"], [["index.ts"], "**/x\n"]] as const) {
+		d = await runCase((p) => (p === ext ? dirWith([...files]) : undefined), (p) => (p === join(ext, ".gitignore") ? rules : undefined));
+		assertDeferred(d, ["-p", "hi"], `own ${files[0]} with ${JSON.stringify(rules)}`);
+	}
+	const ownIndex = settingsRun(piSettings(["npm:gentle-pi"]), "link", { readTextFile: forbidden.readTextFile }, { text: installedManifest }, { resources: (p) => (p === ext ? dirWith(["index.ts"]) : undefined) });
+	assert.equal(await runGslite(["-p", "hi"], ownIndex.value), 7);
+	assertDeferred(ownIndex, ["-p", "hi"], "the own index never reads the ignore files");
+	for (const rules of ["sub/index.ts\n", "index.ts\n", "/sub/index.js\n", "*.ts\n*.js\n"]) {
+		d = await runCase((p) => (p === ext ? dirWith(["README.md"], ["sub"]) : p === join(ext, "sub") ? dirWith(["index.ts", "index.js"]) : undefined), (p) => (p === join(ext, ".gitignore") ? rules : undefined));
+		assertDeferred(d, ["-p", "hi"], `subdirectory index with ${JSON.stringify(rules)}`);
+	}
+	d = await runCase((p) => (p === ext ? dirWith(["main.ts", "README.md"]) : undefined), (p) => (p === join(ext, ".gitignore") ? "*.ts\n" : undefined));
+	assertInjected(d, ["-p", "hi"], [warning], "an ignored ordinary top-level script is still filtered");
+	d = settingsRun(piSettings(["npm:gentle-pi"]), "link", { readTextFile: async (p) => (p === join(ext, ".gitignore") ? "main.ts\n" : undefined) }, { text: manifestWith({ pi: { extensions: ["./extensions/main.ts"] } }) }, { resources: () => ({ kind: "file" }) });
+	assert.equal(await runGslite(["-p", "hi"], d.value), 7);
+	assertDeferred(d, ["-p", "hi"], "a listed file is not filtered by directory ignore rules");
+});
+
+// A synthetic installed gentle-pi: `files` maps paths relative to the
+// package to their text; directories follow from the paths. Every listing,
+// existence check and text read answers from it.
+function packageTree(files: Record<string, string | Error>) {
+	const root = linkedGentlePiDir;
+	const abs = (rel: string) => join(root, ...rel.split("/"));
+	const texts = new Map(Object.entries(files).map(([rel, text]) => [abs(rel), text]));
+	const dirs = new Set<string>([root]);
+	for (const rel of Object.keys(files)) {
+		const parts = rel.split("/");
+		for (let index = 1; index < parts.length; index += 1) dirs.add(abs(parts.slice(0, index).join("/")));
+	}
+	const resources = (p: string): PackageResource => {
+		if (texts.has(p)) return { kind: "file" };
+		if (!dirs.has(p)) return { kind: "missing" };
+		const children = (set: Iterable<string>) => [...set].filter((child) => path.dirname(child) === p).map((child) => path.basename(child));
+		return dirWith(children(texts.keys()), children(dirs));
+	};
+	const overrides: Partial<GsliteDeps> = {
+		readTextFile: async (p) => {
+			const text = texts.get(p);
+			if (text instanceof Error) throw text;
+			return text;
+		},
+		pathExists: async (p) => texts.has(p) || dirs.has(p),
+	};
+	return { resources, overrides };
+}
+
+async function packageTreeRun(pi: Record<string, unknown>, files: Record<string, string | Error>) {
+	const tree = packageTree(files);
+	const d = settingsRun(piSettings(["npm:gentle-pi"]), "link", tree.overrides, { text: manifestWith({ pi }) }, { resources: tree.resources });
+	assert.equal(await runGslite(["-p", "hi"], d.value), 7);
+	return d;
+}
+
+const noLoadableWarning = `gslite: ${linkedManifestPath} lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n`;
+
+// Observed on pi-rust 0.12.56 (PR #30 review, fourth round; discovery.rs
+// resolve_extension_entries): a directory's own package.json `pi.extensions`
+// entries that exist resolve before its index.ts/index.js, for the listed
+// directory and for each kept subdirectory, and once one exists the
+// directory is not walked. The listed directory's ignore rules still prune a
+// subdirectory before it resolves; the subdirectory's own ignore files are
+// not read.
+test("directory extension discovery resolves a directory's own package.json entries before its index", async () => {
+	const subManifest = (...entries: unknown[]) => JSON.stringify({ name: "sub", pi: { extensions: entries } });
+	const ext = { extensions: ["./extensions"] };
+	const subEntry = { "extensions/README.md": "docs", "extensions/sub/package.json": subManifest("entry/main.ts"), "extensions/sub/entry/main.ts": "export default () => {}" };
+	const deferred: [string, Record<string, string | Error>][] = [
+		["a subdirectory's manifest entry without an index", subEntry],
+		["the listed directory's own manifest entry", { "extensions/README.md": "docs", "extensions/package.json": subManifest("./entry/main.ts"), "extensions/entry/main.ts": "x" }],
+		["a subdirectory's own .gitignore is not read", { ...subEntry, "extensions/sub/.gitignore": "entry\n" }],
+		["a missing manifest entry falls back to index.ts", { "extensions/sub/package.json": subManifest("entry/missing.ts"), "extensions/sub/index.ts": "x" }],
+		["a manifest without pi.extensions falls back to index.js", { "extensions/package.json": JSON.stringify({ name: "x" }), "extensions/index.js": "x" }],
+		["a BOM manifest entry", { "extensions/package.json": `﻿${subManifest("main.js")}`, "extensions/main.js": "x" }],
+	];
+	for (const [label, files] of deferred) {
+		const d = await packageTreeRun(ext, files);
+		assertDeferred(d, ["-p", "hi"], label);
+	}
+	const injected: [string, Record<string, string | Error>][] = [
+		["the listed directory's .gitignore prunes the subdirectory", { ...subEntry, "extensions/.gitignore": "sub\n" }],
+		["a subdirectory without manifest entry or index", { "extensions/sub/entry/main.ts": "x" }],
+		// pi-rust loads only the manifest entries (main.mjs, which GSLite does
+		// not count) and never the top-level top.ts.
+		["a manifest entry wins over the walk", { "extensions/package.json": subManifest("entry/main.mjs"), "extensions/entry/main.mjs": "x", "extensions/top.ts": "x" }],
+		["a manifest entry that is a directory", { "extensions/package.json": subManifest("entry"), "extensions/entry/main.ts": "x", "extensions/index.ts": "x" }],
+		["an unreadable manifest", { "extensions/package.json": new Error("EACCES: manifest"), "extensions/index.ts": "x" }],
+	];
+	for (const [label, files] of injected) {
+		const d = await packageTreeRun(ext, files);
+		assertInjected(d, ["-p", "hi"], [noLoadableWarning], label);
+	}
+});
+
+// Observed on pi-rust 0.12.56 (PR #30 review, fifth round; settings/manager.rs
+// and packages/manifest.rs read_package_json strip with
+// trim_start_matches('\u{feff}')): every consecutive leading UTF-8 BOM is
+// stripped before the JSON is parsed, in settings, installed manifests, an
+// extension directory's own package.json and a project override.
+test("consecutive leading UTF-8 BOMs are stripped like pi-rust strips them", async () => {
+	const boms = "\uFEFF\uFEFF";
+	for (const [settings, manifest] of [[`${boms}${piSettings(["npm:gentle-pi@5.3.0"])}`, installedManifest], [piSettings(["npm:gentle-pi@5.3.0"]), `${boms}${installedManifest}`], [`\uFEFF${boms}${piSettings(["npm:gentle-pi"])}`, `${boms}${installedManifest}`]]) {
+		const d = settingsRun(settings, "link", {}, { text: manifest });
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, settings);
+		assertDeferred(d, ["-p", "hi"], settings);
+	}
+	// A filtered project override behind two BOMs still replaces the home's entry.
+	const filtered = JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] });
+	const project = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: installedManifest }, { project: `${boms}${filtered}` });
+	assert.equal(await runGslite(["-a", "-p", "hi"], project.value), 7);
+	assertInjected(project, ["-a", "-p", "hi"], [`gslite: ${projectSettingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`], "filtered project override behind two BOMs");
+	// pi-rust selects the listed entry/notes.txt of a directory manifest
+	// behind two BOMs over index.ts, so no script GSLite counts loads.
+	const listed = await packageTreeRun({ extensions: ["./extensions"] }, { "extensions/package.json": `${boms}${JSON.stringify({ name: "x", pi: { extensions: ["entry/notes.txt"] } })}`, "extensions/entry/notes.txt": "x", "extensions/index.ts": "x" });
+	assertInjected(listed, ["-p", "hi"], [noLoadableWarning], "directory manifest behind two BOMs");
+	// A BOM after other text is not leading and still fails the JSON parse.
+	const inner = settingsRun(` ${boms}${piSettings(["npm:gentle-pi"])}`, "link");
+	assert.equal(await runGslite(["-p", "hi"], inner.value), 7);
+	assertInjected(inner, ["-p", "hi"], [], "a BOM after a space");
+});
+
+// Observed on pi-rust 0.12.56 (PR #30 review, fourth round) through name
+// collision warnings: a listed skills directory yields every SKILL.md below
+// it (one ends the search in its directory) and only its root .md files; a
+// listed prompts or themes directory yields every .md or .json file below
+// it. Hidden entries and node_modules are skipped, and every .gitignore,
+// .ignore and .fdignore met on the way applies with its patterns prefixed by
+// its directory after a leading `/` is dropped: a root `/x.json` matches at
+// any depth, while a nested `x.json` matches only beside its ignore file.
+test("listed skills, prompts and themes directories count only resources pi-rust discovers for their kind", async () => {
+	const listing = (key: string) => ({ extensions: ["./extensions"], [key]: [`./${key}`] });
+	const base = { "extensions/index.ts": "x" };
+	const cases: [string, string, Record<string, string>, boolean][] = [
+		["themes", "a README only", { "themes/README.md": "x" }, false],
+		["themes", "a nested theme", { "themes/README.md": "x", "themes/deep/probe.json": "{}" }, true],
+		["themes", "an upper-case extension", { "themes/probe.JSON": "{}" }, false],
+		["themes", "hidden and node_modules", { "themes/.hidden/probe.json": "{}", "themes/node_modules/probe.json": "{}", "themes/.probe.json": "{}" }, false],
+		["themes", "an ignored directory", { "themes/.gitignore": "deep\n", "themes/deep/probe.json": "{}" }, false],
+		["themes", "a nested ignore file", { "themes/deep/.ignore": "probe.json\n", "themes/deep/probe.json": "{}" }, false],
+		["themes", "a root /pattern matches at any depth", { "themes/.fdignore": "/probe.json\n", "themes/deep/probe.json": "{}" }, false],
+		["themes", "a nested pattern matches only beside its file", { "themes/a/.gitignore": "probe.json\n", "themes/a/b/probe.json": "{}" }, true],
+		["themes", "an unevaluable nested ignore file skips only its subtree", { "themes/a/.gitignore": "**/x\n", "themes/a/probe.json": "{}", "themes/b/other.json": "{}" }, true],
+		["themes", "an unevaluable nested ignore file hides its subtree", { "themes/a/.gitignore": "**/x\n", "themes/a/probe.json": "{}" }, false],
+		["prompts", "no markdown", { "prompts/notes.txt": "x" }, false],
+		["prompts", "a nested prompt", { "prompts/deep/review.md": "x" }, true],
+		["skills", "markdown below the root without SKILL.md", { "skills/deep/notes.md": "x", "skills/deep/skill.md": "x" }, false],
+		["skills", "a root markdown skill", { "skills/probe.md": "x" }, true],
+		["skills", "a nested SKILL.md", { "skills/deep/probe/SKILL.md": "x" }, true],
+		["skills", "a SKILL.md in an ignored directory", { "skills/.gitignore": "deep/\n", "skills/deep/probe/SKILL.md": "x" }, false],
+	];
+	for (const [key, label, files, loads] of cases) {
+		const d = await packageTreeRun(listing(key), { ...base, ...files });
+		if (loads) assertDeferred(d, ["-p", "hi"], `${key}: ${label}`);
+		else assertInjected(d, ["-p", "hi"], [noLoadableWarning], `${key}: ${label}`);
+	}
+	// A listed file counts whatever its kind, as before.
+	const file = await packageTreeRun({ extensions: ["./extensions"], themes: ["./themes/dark.json"] }, { ...base, "themes/dark.json": "{}" });
+	assertDeferred(file, ["-p", "hi"], "a listed theme file");
+});
+
+test("a resumed session from a different project is checked against that project's settings", async () => {
+	const sessionB = resolve("/work/project-b");
+	const sessionPath = resolve("/sessions/s.jsonl");
+	const header = (cwd: string) => `${JSON.stringify({ type: "session", version: 3, id: "x", cwd })}\n`;
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const filteredB = JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] });
+	const makeDeps = (projectText: string | undefined, readTextFile: (p: string) => string | undefined | Promise<string | undefined>) => deps({
+		env: { GENTLE_PI_CONFIG_HOME: "/inherited", [CHILD_PACKAGE_INJECTION_ENV]: outerSignal },
+		writeHomePreference: forbidden.writeHomePreference,
+		importFs: forbidden.importFs,
+		readAgentSettings: async (dir) => {
+			if (dir === linkedPiHome) return declared;
+			if (dir === join(sessionB, ".pi")) return projectText;
+			return undefined;
+		},
+		readAgentPackageManifest: async (dir) => (dir === linkedPiHome ? installedManifest : undefined),
+		readPackageResource: async () => dirWith(["index.ts"]),
+		readTextFile,
+	});
+	const uncertain = `gslite: ${join(sessionB, ".pi", "settings.json")} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	let d = makeDeps(filteredB, async (p) => (p === sessionPath ? header(sessionB) : undefined));
+	assert.equal(await runGslite(["--link", "-a", "--session", sessionPath, "-p", "hi"], d.value), 7);
+	assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, "-a", "--session", sessionPath, "-p", "hi"]);
+	assert.equal(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal);
+	assert.deepEqual(d.err, [uncertain]);
+	d = makeDeps(JSON.stringify({ theme: "dark", packages: [] }), async (p) => (p === sessionPath ? header(sessionB) : undefined));
+	assert.equal(await runGslite(["--link", "-a", "--session", sessionPath, "-p", "hi"], d.value), 7);
+	assert.deepEqual(d.spawned[0].args, ["-a", "--session", sessionPath, "-p", "hi"]);
+	assert.equal(CHILD_PACKAGE_INJECTION_ENV in d.spawned[0].env, false);
+	assert.deepEqual(d.err, []);
+	d = makeDeps(filteredB, async (p) => (p === sessionPath ? header("") : undefined));
+	assert.equal(await runGslite(["--link", "-a", "--session", sessionPath, "-p", "hi"], d.value), 7);
+	assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, "-a", "--session", sessionPath, "-p", "hi"]);
+	assert.deepEqual(d.err, [`gslite: could not establish the resumed session's project from ${sessionPath}; injecting the GSLite package\n`]);
+	d = makeDeps(filteredB, async (p) => { if (p === sessionPath) throw new Error("EACCES"); return undefined; });
+	assert.equal(await runGslite(["--link", "-a", "--session", sessionPath, "-p", "hi"], d.value), 7);
+	assert.deepEqual(d.err, [`gslite: could not read the resumed session ${sessionPath} (EACCES); injecting the GSLite package\n`]);
+});
+
+// Observed on pi-rust 0.12.56 (PR #30 review, third round): the last
+// --session wins and --no-session (anywhere before `--`) ignores it; only
+// `--session <value>` is the option (`--session=<value>` is an unknown flag).
+// An operand containing `/` or `\` or ending in `.jsonl` is a path resolved
+// lexically against the launch directory (`missing/../b.jsonl` opens b.jsonl
+// even when `missing` does not exist); anything else is a session id, which
+// stays in the launch project. A stored working directory that no longer
+// exists makes Pi fail or, interactively, continue in the launch directory,
+// and --resume opens a picker that can select another project's session.
+test("the resumed session's project follows pi-rust's --session, --no-session and --resume rules", async () => {
+	const launch = resolve("/work/project");
+	const projectB = resolve("/work/project-b");
+	const other = resolve("/work/other");
+	const sessionB = resolve("/sessions/b.jsonl");
+	const sessionOther = resolve("/sessions/other.jsonl");
+	const header = (cwd: string) => `${JSON.stringify({ type: "session", version: 3, id: "x", cwd })}\n`;
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const filtered = JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] });
+	const uncertainB = `gslite: ${join(projectB, ".pi", "settings.json")} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const run = async (args: string[], options: { files?: Record<string, string>; exists?: (p: string) => boolean; cwd?: () => string } = {}) => {
+		const textReads: string[] = [];
+		const existsChecks: string[] = [];
+		const files = options.files ?? { [sessionB]: header(projectB), [sessionOther]: header(other) };
+		const d = deps({
+			env: { GENTLE_PI_CONFIG_HOME: "/inherited", [CHILD_PACKAGE_INJECTION_ENV]: outerSignal },
+			writeHomePreference: forbidden.writeHomePreference,
+			importFs: forbidden.importFs,
+			readAgentSettings: async (dir) => (dir === linkedPiHome ? declared : dir === join(projectB, ".pi") ? filtered : undefined),
+			readAgentPackageManifest: async (dir) => (dir === linkedPiHome ? installedManifest : undefined),
+			readPackageResource: async () => dirWith(["index.ts"]),
+			readTextFile: async (p) => { textReads.push(p); return files[p]; },
+			pathExists: async (p) => { existsChecks.push(p); return options.exists ? options.exists(p) : true; },
+			...(options.cwd ? { cwd: options.cwd } : {}),
+		});
+		assert.equal(await runGslite(["--link", "-a", ...args, "-p", "hi"], d.value), 7, args.join(" "));
+		return { ...d, textReads, existsChecks };
+	};
+	const injected = (d: Awaited<ReturnType<typeof run>>, args: string[], err: string[], label: string) => {
+		assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, "-a", ...args, "-p", "hi"], label);
+		assert.equal(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal, label);
+		assert.deepEqual(d.err, err, label);
+	};
+	const deferred = (d: Awaited<ReturnType<typeof run>>, args: string[], label: string) => {
+		assert.deepEqual(d.spawned[0].args, ["-a", ...args, "-p", "hi"], label);
+		assert.equal(CHILD_PACKAGE_INJECTION_ENV in d.spawned[0].env, false, label);
+		assert.deepEqual(d.err, [], label);
+	};
+
+	// The last --session wins.
+	let args = ["--session", sessionOther, "--session", sessionB];
+	let d = await run(args);
+	injected(d, args, [uncertainB], "last --session is project B");
+	assert.deepEqual(d.textReads, [sessionB]);
+	assert.deepEqual(d.existsChecks, [projectB]);
+	args = ["--session", sessionB, "--session", sessionOther];
+	d = await run(args);
+	deferred(d, args, "last --session is the other project");
+	assert.deepEqual(d.textReads, [sessionOther]);
+
+	// --no-session ignores every --session; the launch project is checked.
+	for (args of [["--session", sessionB, "--no-session"], ["--no-session", "--session", sessionB], ["--no-session", "-r"]]) {
+		d = await run(args);
+		deferred(d, args, args.join(" "));
+		assert.deepEqual(d.textReads, [], args.join(" "));
+	}
+
+	// Only `--session <value>` outside an option value and before `--` counts.
+	for (args of [[`--session=${sessionB}`], ["--name", "--session", sessionB], ["--", "--session", sessionB]]) {
+		d = await run(args);
+		deferred(d, args, args.join(" "));
+		assert.deepEqual(d.textReads, [], args.join(" "));
+	}
+
+	// A path operand is resolved lexically against the launch directory.
+	const inLaunch = join(launch, "b.jsonl");
+	for (const operand of ["missing/../b.jsonl", "b.jsonl", "./b.jsonl", `missing${path.sep}..${path.sep}b.jsonl`]) {
+		d = await run(["--session", operand], { files: { [inLaunch]: header(projectB) } });
+		injected(d, ["--session", operand], [uncertainB], operand);
+		assert.deepEqual(d.textReads, [inLaunch], operand);
+	}
+	// A missing session file starts a new session in the launch directory.
+	d = await run(["--session", "new.jsonl"], { files: {} });
+	deferred(d, ["--session", "new.jsonl"], "a missing session file");
+	assert.deepEqual(d.textReads, [join(launch, "new.jsonl")]);
+	assert.deepEqual(d.existsChecks, [join(launch, ".pi", "settings.json")]);
+	// A relative path operand without a working directory keeps the injection.
+	d = await run(["--session", "b.jsonl"], { cwd: () => { throw new Error("ENOENT: cwd"); } });
+	injected(d, ["--session", "b.jsonl"], ["gslite: could not resolve the working directory (ENOENT: cwd); injecting the GSLite package\n"], "relative path without a cwd");
+
+	// A session id is never read as a file, even when one has that name; in
+	// a custom session directory it stays in the launch project.
+	const customDir = resolve("/sessions/custom");
+	for (const id of ["bid", "0190abcd", "b.json"]) {
+		d = await run(["--session", id, "--session-dir", customDir], { files: { [join(launch, id)]: header(projectB), [id]: header(projectB) } });
+		deferred(d, ["--session", id, "--session-dir", customDir], id);
+		assert.deepEqual(d.textReads, [], id);
+	}
+
+	// A stored working directory that no longer exists keeps the injection.
+	d = await run(["--session", sessionB], { exists: (p) => p !== projectB });
+	injected(d, ["--session", sessionB], [`gslite: the resumed session ${sessionB} records the working directory ${projectB}, which does not exist, so Pi may continue it in the launch directory; injecting the GSLite package, so Pi may report resource name collisions\n`], "missing stored directory");
+	assert.deepEqual(d.existsChecks, [projectB]);
+	// An existing stored directory without project settings defers.
+	d = await run(["--session", sessionOther]);
+	deferred(d, ["--session", sessionOther], "existing stored directory without .pi");
+	assert.deepEqual(d.existsChecks, [other, join(other, ".pi", "settings.json")]);
+
+	// --resume lets the picker choose another project's session after the launch.
+	const resumeWarning = "gslite: --resume lets Pi open a session from another project, whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n";
+	for (args of [["--resume"], ["-r"], ["-c", "-r"]]) {
+		d = await run(args);
+		injected(d, args, [resumeWarning], args.join(" "));
+		assert.deepEqual(d.textReads, [], args.join(" "));
+	}
+	// An explicit --session still decides the project, and -r as a value is no flag.
+	for (args of [["-r", "--session", sessionOther], ["--session", sessionOther, "--resume"]]) {
+		d = await run(args);
+		deferred(d, args, args.join(" "));
+		assert.deepEqual(d.textReads, [sessionOther], args.join(" "));
+	}
+	for (args of [["--name", "-r"], ["--", "-r"]]) {
+		d = await run(args);
+		deferred(d, args, args.join(" "));
+	}
+	// An untrusted run ignores every project, so --resume defers.
+	const untrusted = deps({
+		readAgentSettings: async (dir) => (dir === linkedPiHome ? declared : assert.fail(`unexpected read of ${dir}`)),
+		readAgentPackageManifest: async (dir) => (dir === linkedPiHome ? installedManifest : undefined),
+		readPackageResource: async () => dirWith(["index.ts"]),
+		readTextFile: forbidden.readTextFile,
+	});
+	assert.equal(await runGslite(["--link", "-na", "-r"], untrusted.value), 7);
+	assert.deepEqual(untrusted.spawned[0].args, ["-na", "-r"]);
+	assert.deepEqual(untrusted.err, []);
+});
+
+// Observed on pi-rust 0.12.56 (PR #30 review, fourth round; session/mod.rs
+// session_dir, listing.rs resolve_session_arg): the default session
+// directory is keyed by the working directory with `/`, `\` and `:`
+// replaced by `-`, so `/work/a-b` and `/work/a/b` share it, and a bare or
+// partial `--session <id>` found there opens in the session's stored
+// project without a check. A custom session directory (--session-dir, then
+// PI_CODING_AGENT_SESSION_DIR, then the sessionDir setting) that differs
+// from the default only resolves sessions of the launch project; otherwise
+// Pi offers to fork into the launch project or aborts.
+test("a bare or partial session id keeps the injection unless a custom session directory confines it to the launch project", async () => {
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const withSessionDir = (text: string, sessionDir: unknown) => JSON.stringify({ ...JSON.parse(text), sessionDir });
+	const defaultDir = join(linkedPiHome, "sessions", `--${projectCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
+	const custom = resolve("/sessions/custom");
+	const run = async (args: string[], options: { env?: Record<string, string>; home?: string; project?: string; projectRead?: false } = {}) => {
+		const textReads: string[] = [];
+		const d = deps({
+			env: { GENTLE_PI_CONFIG_HOME: "/inherited", HOME: userHome, [CHILD_PACKAGE_INJECTION_ENV]: outerSignal, ...options.env },
+			writeHomePreference: forbidden.writeHomePreference,
+			importFs: forbidden.importFs,
+			readAgentSettings: async (dir) => {
+				if (dir === linkedPiHome) return options.home ?? declared;
+				if (dir === projectPiDir && options.projectRead !== false) return options.project;
+				return assert.fail(`unexpected read of ${dir}`);
+			},
+			readAgentPackageManifest: async (dir) => (dir === linkedPiHome ? installedManifest : undefined),
+			readPackageResource: async () => dirWith(["index.ts"]),
+			readTextFile: async (p) => { textReads.push(p); return undefined; },
+		});
+		assert.equal(await runGslite(["--link", ...args, "-p", "hi"], d.value), 7, args.join(" "));
+		assert.deepEqual(textReads, [], `${args.join(" ")}: an id is never read as a file`);
+		return d;
+	};
+	const warning = (id: string) => `gslite: --session ${id} is a session id Pi looks up in its default session directory without checking the session's project, so it may open another project's session whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const injected: [string, string[], Parameters<typeof run>[1]][] = [
+		["0190abcd-1111", ["--session", "0190abcd-1111"], {}],
+		["0190ab", ["-a", "--session", "0190ab"], {}],
+		["bid", ["--session", "other", "--session", "bid"], {}],
+		["bid", ["--session", "bid", "--session-dir", defaultDir], {}],
+		// Windows paths compare without case, like the real directory.
+		...(path.sep === "\\" ? [["bid", ["--session", "bid", "--session-dir", defaultDir.toUpperCase()], {}] as [string, string[], Parameters<typeof run>[1]]] : []),
+		["bid", ["--session", "bid", "--session-dir", join(defaultDir, "x", "..")], {}],
+		["bid", ["--session", "bid"], { project: JSON.stringify({ sessionDir: null }), home: withSessionDir(declared, custom) }],
+		["bid", ["--session", "bid"], { env: { PI_CODING_AGENT_SESSION_DIR: "" } }],
+		["bid", ["--session", "bid"], { home: withSessionDir(declared, "") }],
+		["bid", ["--session", "bid"], { home: withSessionDir(declared, custom), project: JSON.stringify({ sessionDir: "" }) }],
+		["bid", ["--session", "bid"], { home: withSessionDir(declared, 5) }],
+	];
+	for (const [id, args, options] of injected) {
+		const d = await run(args, options);
+		assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, ...args, "-p", "hi"], args.join(" "));
+		assert.equal(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal, args.join(" "));
+		assert.deepEqual(d.err, [warning(id)], args.join(" "));
+	}
+	const deferredCases: [string[], Parameters<typeof run>[1]][] = [
+		[["--session", "bid", "--no-session"], {}],
+		[["-na", "--session", "bid"], { projectRead: false }],
+		[["--session", "bid", "--session-dir", custom], {}],
+		[["--session", "bid", "--session-dir", "~/sessions"], {}],
+		[["--session", "bid"], { env: { PI_CODING_AGENT_SESSION_DIR: custom } }],
+		[["--session", "bid"], { home: withSessionDir(declared, custom) }],
+		[["--session", "bid"], { project: JSON.stringify({ sessionDir: "~/sessions" }) }],
+	];
+	for (const [args, options] of deferredCases) {
+		const d = await run(args, options);
+		assert.deepEqual(d.spawned[0].args, [...args, "-p", "hi"], args.join(" "));
+		assert.equal(CHILD_PACKAGE_INJECTION_ENV in d.spawned[0].env, false, args.join(" "));
+		assert.deepEqual(d.err, [], args.join(" "));
+	}
+	// A custom directory confines the id to the launch project, whose own
+	// gentle-pi entry still decides.
+	const project = await run(["--session", "bid", "--session-dir", custom], { project: JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] }) });
+	assert.deepEqual(project.err, [`gslite: ${projectSettingsPath} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`]);
+
+	// Observed on pi-rust 0.12.56 (PR #30 review, fifth round; main.rs
+	// create_session_manager, listing.rs find_by_id): an exact `--session-id
+	// <id>` opens the session with that id from the same session directory,
+	// checking its stored cwd only in a custom directory, and --no-session
+	// creates a new session with that id without a lookup. The last
+	// --session-id wins.
+	const idWarning = (id: string) => `gslite: --session-id ${id} is a session id Pi looks up in its default session directory without checking the session's project, so it may open another project's session whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const idInjected: [string, string[], Parameters<typeof run>[1]][] = [
+		["0190abcd-1111", ["--session-id", "0190abcd-1111"], {}],
+		["bid", ["-a", "--session-id", "bid"], {}],
+		["bid", ["--session-id", "other", "--session-id", "bid"], {}],
+		["bid", ["--session-id", "bid", "--session-dir", defaultDir], {}],
+		["bid", ["--session-id", "bid"], { env: { PI_CODING_AGENT_SESSION_DIR: "" } }],
+		["bid", ["--session-id", "bid"], { home: withSessionDir(declared, custom), project: JSON.stringify({ sessionDir: "" }) }],
+	];
+	for (const [id, args, options] of idInjected) {
+		const d = await run(args, options);
+		assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, ...args, "-p", "hi"], args.join(" "));
+		assert.equal(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal, args.join(" "));
+		assert.deepEqual(d.err, [idWarning(id)], args.join(" "));
+	}
+	const idDeferred: [string[], Parameters<typeof run>[1]][] = [
+		[["--session-id", "bid", "--no-session"], {}],
+		[["--no-session", "--session-id", "bid"], {}],
+		[["-na", "--session-id", "bid"], { projectRead: false }],
+		[["--session-id", "bid", "--session-dir", custom], {}],
+		[["--session-id", "bid"], { env: { PI_CODING_AGENT_SESSION_DIR: custom } }],
+		[["--session-id", "bid"], { home: withSessionDir(declared, custom) }],
+		[["--session-id", "bid"], { project: JSON.stringify({ sessionDir: "~/sessions" }) }],
+		// Only `--session-id <value>` outside an option value and before `--` counts.
+		[["--name", "--session-id"], {}],
+		[["--", "--session-id", "bid"], {}],
+	];
+	for (const [args, options] of idDeferred) {
+		const d = await run(args, options);
+		assert.deepEqual(d.spawned[0].args, [...args, "-p", "hi"], args.join(" "));
+		assert.equal(CHILD_PACKAGE_INJECTION_ENV in d.spawned[0].env, false, args.join(" "));
+		assert.deepEqual(d.err, [], args.join(" "));
+	}
+	// A custom directory confines the id to the launch project, whose own
+	// gentle-pi entry still decides.
+	const idProject = await run(["--session-id", "bid", "--session-dir", custom], { project: JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] }) });
+	assert.deepEqual(idProject.err, [`gslite: ${projectSettingsPath} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`]);
+});
+
+// Observed on pi-rust 0.12.56 (PR #30 review, fourth round; settings/storage.rs
+// and brand.rs project_config_path): in a linked Git worktree without its own
+// .pi/settings.json, Pi reads the main checkout's at the same relative
+// directory and installs project packages beside it. A worktree is linked
+// when its nearest `.git` is a `gitdir:` file naming a git dir with HEAD and
+// a commondir inside a `.git` directory whose gitdir file links back.
+test("a linked Git worktree without its own project settings is checked against the main checkout's", async () => {
+	const main = resolve("/repo/main");
+	const wt = resolve("/repo/wt");
+	const gitDir = join(main, ".git", "worktrees", "wt");
+	const posix = (p: string) => p.replace(/\\/g, "/");
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const filtered = JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] });
+	const linked = (): Record<string, string | Error> => ({
+		[join(wt, ".git")]: `gitdir: ${posix(gitDir)}\n`,
+		[join(gitDir, "HEAD")]: "ref: refs/heads/wt\n",
+		[join(gitDir, "commondir")]: "../..\n",
+		[join(gitDir, "gitdir")]: `${posix(join(wt, ".git"))}\n`,
+	});
+	const run = async (args: string[], files: Record<string, string | Error>, options: { cwd?: string; dirs?: string[] } = {}) => {
+		const all: Record<string, string | Error> = { [linkedSettingsPath]: declared, [linkedManifestPath]: installedManifest, ...files };
+		const dirs = new Set(options.dirs ?? []);
+		const textReads: string[] = [];
+		const settingsReads: string[] = [];
+		const read = (p: string) => { const text = all[p]; if (text instanceof Error) throw text; return text; };
+		const d = deps({
+			env: { GENTLE_PI_CONFIG_HOME: "/inherited", [CHILD_PACKAGE_INJECTION_ENV]: outerSignal },
+			writeHomePreference: forbidden.writeHomePreference,
+			importFs: forbidden.importFs,
+			cwd: () => options.cwd ?? wt,
+			readAgentSettings: async (dir) => { settingsReads.push(join(dir, "settings.json")); return read(join(dir, "settings.json")); },
+			readAgentPackageManifest: async (dir, name) => read(join(dir, "npm", "node_modules", name, "package.json")),
+			readPackageResource: async () => dirWith(["index.ts"]),
+			readTextFile: async (p) => { textReads.push(p); return read(p); },
+			pathExists: async (p) => p in all || dirs.has(p),
+			pathKind: async (p): Promise<PathKind> => (p in all ? "file" : dirs.has(p) ? "directory" : "missing"),
+		});
+		assert.equal(await runGslite(["--link", ...args, "-p", "hi"], d.value), 7, args.join(" "));
+		return { ...d, textReads, settingsReads };
+	};
+	const injected = (d: Awaited<ReturnType<typeof run>>, args: string[], err: string[], label: string) => {
+		assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, ...args, "-p", "hi"], label);
+		assert.equal(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal, label);
+		assert.deepEqual(d.err, err, label);
+	};
+	const deferred = (d: Awaited<ReturnType<typeof run>>, args: string[], label: string) => {
+		assert.deepEqual(d.spawned[0].args, [...args, "-p", "hi"], label);
+		assert.equal(CHILD_PACKAGE_INJECTION_ENV in d.spawned[0].env, false, label);
+		assert.deepEqual(d.err, [], label);
+	};
+	const mainSettings = join(main, ".pi", "settings.json");
+	const uncertain = (settings: string) => `gslite: ${settings} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const replaces = (settings: string) => `gslite: ${settings} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`;
+
+	// The main checkout's settings apply to the worktree.
+	let d = await run(["-a"], { ...linked(), [mainSettings]: filtered });
+	injected(d, ["-a"], [uncertain(mainSettings)], "inherited filtered entry with -a");
+	assert.deepEqual(d.settingsReads, [linkedSettingsPath, join(wt, ".pi", "settings.json"), mainSettings], "inherited settings are read through the settings reader");
+	d = await run([], { ...linked(), [mainSettings]: filtered });
+	injected(d, [], [replaces(mainSettings)], "inherited entry without trust flags");
+	d = await run([], { ...linked(), [mainSettings]: JSON.stringify({ packages: [] }) });
+	deferred(d, [], "inherited settings without gentle-pi");
+	// Project packages install beside the inherited settings.
+	d = await run(["-a"], { ...linked(), [mainSettings]: JSON.stringify({ packages: ["npm:gentle-pi"] }), [join(main, ".pi", "npm", "node_modules", "gentle-pi", "package.json")]: installedManifest });
+	deferred(d, ["-a"], "inherited entry installed beside the main settings");
+	// A subdirectory maps to the same subdirectory of the main checkout.
+	const subSettings = join(main, "sub", ".pi", "settings.json");
+	d = await run(["-a"], { ...linked(), [mainSettings]: JSON.stringify({ packages: [] }), [subSettings]: filtered }, { cwd: join(wt, "sub") });
+	injected(d, ["-a"], [uncertain(subSettings)], "worktree subdirectory");
+	// A resumed session stored in the worktree resolves the same way.
+	const sessionFile = resolve("/sessions/wt.jsonl");
+	d = await run(["-a", "--session", sessionFile], { ...linked(), [mainSettings]: filtered, [sessionFile]: `${JSON.stringify({ type: "session", version: 3, id: "x", cwd: wt })}\n` }, { cwd: resolve("/elsewhere"), dirs: [wt] });
+	injected(d, ["-a", "--session", sessionFile], [uncertain(mainSettings)], "resumed worktree session");
+
+	// The worktree's own settings file wins, even when it reads as no settings.
+	d = await run(["-a"], { ...linked(), [mainSettings]: filtered, [join(wt, ".pi", "settings.json")]: "{}" });
+	deferred(d, ["-a"], "own settings");
+	d = await run(["-a"], { ...linked(), [mainSettings]: filtered }, { dirs: [join(wt, ".pi", "settings.json")] });
+	deferred(d, ["-a"], "own non-regular settings path");
+
+	// Not a linked worktree: the main checkout is never read.
+	const notLinked: [string, Record<string, string | Error>, string[]][] = [
+		["a .git directory", { [mainSettings]: filtered }, [join(wt, ".git")]],
+		["no HEAD in the git dir", { ...linked(), [join(gitDir, "HEAD")]: undefined as unknown as string, [mainSettings]: filtered }, []],
+		["no commondir", { ...linked(), [join(gitDir, "commondir")]: undefined as unknown as string, [mainSettings]: filtered }, []],
+		["no gitdir back-link", { ...linked(), [join(gitDir, "gitdir")]: undefined as unknown as string, [mainSettings]: filtered }, []],
+		["a common dir not named .git", { ...linked(), [join(gitDir, "commondir")]: "../../../other\n", [mainSettings]: filtered }, []],
+	];
+	for (const [label, files, dirs] of notLinked) {
+		const present = Object.fromEntries(Object.entries(files).filter(([, text]) => text !== undefined));
+		d = await run(["-a"], present, { dirs });
+		deferred(d, ["-a"], label);
+		assert.equal(d.settingsReads.includes(mainSettings), false, label);
+		assert.equal(d.textReads.includes(mainSettings), false, label);
+	}
+	// A `.git` file without `gitdir:` is skipped for the next ancestor.
+	d = await run(["-a"], { [join(wt, ".git")]: "not a link\n", [mainSettings]: filtered }, { dirs: [resolve("/repo/.git")] });
+	deferred(d, ["-a"], "a .git file without gitdir");
+
+	// What GSLite cannot establish keeps the injection.
+	const unknown = (reason: string) => `gslite: could not establish whether ${wt} is a linked Git worktree whose project settings Pi reads from its main checkout${reason}; injecting the GSLite package\n`;
+	d = await run(["-a"], { ...linked(), [mainSettings]: JSON.stringify({ packages: [] }), [join(gitDir, "gitdir")]: `${posix(resolve("/repo/elsewhere/.git"))}\n` });
+	injected(d, ["-a"], [unknown("")], "a back-link GSLite cannot match");
+	d = await run(["-a"], { ...linked(), [join(wt, ".git")]: new Error("EACCES: .git") });
+	injected(d, ["-a"], [unknown(" (EACCES: .git)")], "an unreadable .git file");
+	d = await run(["-a"], { ...linked(), [mainSettings]: new Error("EACCES: main") });
+	injected(d, ["-a"], [`gslite: could not read ${mainSettings} (EACCES: main); injecting the GSLite package\n`], "unreadable inherited settings");
+});
+
+// PR #30 review, fifth round: a project settings file created between the
+// launcher's first read (missing) and its existence check is the file Pi
+// reads, so the launcher reads it again instead of deciding on the stale
+// missing text; a re-read that fails keeps the injection.
+test("a project settings file that appears after the first read is read again before the package decision", async () => {
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const filtered = JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] });
+	const appearing = (...later: (string | undefined | Error)[]) => {
+		let projectReads = 0;
+		return settingsRun(declared, "link", {
+			readAgentSettings: async (dir) => {
+				if (dir === linkedPiHome) return declared;
+				if (dir !== projectPiDir) return assert.fail(`unexpected read of ${dir}`);
+				projectReads += 1;
+				const text = projectReads === 1 ? undefined : later[projectReads - 2];
+				if (text instanceof Error) throw text;
+				return text;
+			},
+			pathExists: async () => true,
+		});
+	};
+	let d = appearing(filtered);
+	assert.equal(await runGslite(["-a", "-p", "hi"], d.value), 7);
+	assertInjected(d, ["-a", "-p", "hi"], [`gslite: ${projectSettingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`], "settings created after the first read");
+	d = appearing(new Error("EACCES: appeared"));
+	assert.equal(await runGslite(["-a", "-p", "hi"], d.value), 7);
+	assertInjected(d, ["-a", "-p", "hi"], [`gslite: could not read ${projectSettingsPath} (EACCES: appeared); injecting the GSLite package\n`], "a re-read that fails");
+	// A path that still reads as no file (for example a directory) is no settings.
+	d = appearing(undefined);
+	assert.equal(await runGslite(["-a", "-p", "hi"], d.value), 7);
+	assertDeferred(d, ["-a", "-p", "hi"], "a non-regular settings path");
+});
+
+test("--help and --version never resolve the working directory; a link run that cannot keeps the injection", async () => {
+	const throwing = (): never => { throw new Error("ENOENT: no such file or directory"); };
+	const h = deps({ cwd: throwing });
+	assert.equal(await runGslite(["--help"], h.value), 0);
+	assert.match(h.out.join(""), /Usage:/);
+	assert.deepEqual(h.calls, []);
+	const v = deps({ cwd: throwing });
+	assert.equal(await runGslite(["--version"], v.value), 0);
+	assert.match(v.out.join(""), /^gslite 0\.1\.0 /);
+	const declared = piSettings(["npm:gentle-pi@5.3.0"]);
+	const l = deps({
+		cwd: throwing,
+		env: { GENTLE_PI_CONFIG_HOME: "/inherited" },
+		readAgentSettings: async (dir) => (dir === linkedPiHome ? declared : undefined),
+		readAgentPackageManifest: async (dir) => (dir === linkedPiHome ? installedManifest : undefined),
+		readPackageResource: async () => dirWith(["index.ts"]),
+	});
+	assert.equal(await runGslite(["--link", "-p", "hi"], l.value), 7);
+	assert.deepEqual(l.spawned[0].args, ["--extension", packageRoot, "-p", "hi"]);
+	assert.deepEqual(l.err, [`gslite: could not resolve the working directory (ENOENT: no such file or directory); injecting the GSLite package\n`]);
 });
 
 test("only linked sessions consult the agent settings; isolated, --home and pass-through subcommands are unchanged", async () => {
@@ -1333,22 +2348,58 @@ test("bin/gslite.mjs --link reads the real linked settings.json, defers to a dec
 	await writeFile(settingsPath, declared);
 	const before = await stat(settingsPath);
 	const gentlePiDir = join(piHome, "npm", "node_modules", "gentle-pi");
+	const project = join(dir, "project");
+	await mkdir(project);
+	const run = (...args: string[]) => spawnSync(process.execPath, [bin, "--link", ...args], { env, encoding: "utf8", cwd: project });
 
-	const notInstalled = spawnSync(process.execPath, [bin, "--link", probe, "one"], { env, encoding: "utf8" });
+	const notInstalled = run(probe, "one");
 	assert.notEqual(notInstalled.status, 0, "a declared but uninstalled gentle-pi keeps --extension");
 	assert.match(notInstalled.stderr, /^gslite: .*settings\.json declares npm:gentle-pi, but .*package\.json is not an installed gentle-pi package; injecting the GSLite package\n.*--extension/s);
 	assert.deepEqual(await readdir(piHome), ["settings.json"], "nothing is created in the linked Pi home");
 
 	await mkdir(gentlePiDir, { recursive: true });
 	await writeFile(join(gentlePiDir, "package.json"), installedManifest);
-	const deferred = spawnSync(process.execPath, [bin, "--link", probe, "one"], { env, encoding: "utf8" });
+	const noResources = /^gslite: .*package\.json lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n.*--extension/s;
+	const manifestOnly = run(probe, "one");
+	assert.notEqual(manifestOnly.status, 0, "a manifest whose ./extensions is missing keeps --extension");
+	assert.match(manifestOnly.stderr, noResources);
+	await mkdir(join(gentlePiDir, "extensions"));
+	const emptyDir = run(probe, "one");
+	assert.notEqual(emptyDir.status, 0, "an empty ./extensions keeps --extension");
+	assert.match(emptyDir.stderr, noResources);
+
+	await writeFile(join(gentlePiDir, "extensions", "README.md"), "not an extension\n");
+	await writeFile(join(gentlePiDir, "extensions", "helper.mjs"), "export default function () {}\n");
+	const noLoadable = run(probe, "one");
+	assert.notEqual(noLoadable.status, 0, "an ./extensions without a .ts or .js pi-rust loads keeps --extension");
+	assert.match(noLoadable.stderr, noResources);
+	await writeFile(join(gentlePiDir, "extensions", "index.ts"), "export default function () {}\n");
+	const deferred = run(probe, "one");
 	assert.equal(deferred.status, 0, deferred.stderr);
 	assert.equal(deferred.stderr, "");
 	assert.deepEqual(JSON.parse(deferred.stdout), { args: ["one"], injection: null, agentDir: piHome });
 	assert.equal(await readFile(settingsPath, "utf8"), declared, "the linked settings are never rewritten");
 	assert.equal((await stat(settingsPath)).mtimeMs, before.mtimeMs);
 	assert.deepEqual(await readdir(piHome), ["npm", "settings.json"], "nothing is created in the linked Pi home");
-	assert.deepEqual(await readdir(gentlePiDir), ["package.json"]);
+	assert.deepEqual(await readdir(gentlePiDir), ["extensions", "package.json"]);
+	assert.deepEqual(await readdir(project), [], "nothing is created in the project");
+
+	await writeFile(settingsPath, `\uFEFF${declared}`);
+	await writeFile(join(gentlePiDir, "package.json"), `\uFEFF${installedManifest}`);
+	const bom = run(probe, "one");
+	assert.equal(bom.status, 0, bom.stderr);
+	assert.deepEqual(JSON.parse(bom.stdout), { args: ["one"], injection: null, agentDir: piHome });
+
+	await mkdir(join(project, ".pi"));
+	const projectSettings = JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] });
+	await writeFile(join(project, ".pi", "settings.json"), projectSettings);
+	const projectEntry = run(probe, "one");
+	assert.notEqual(projectEntry.status, 0, "a project entry that may replace the home's keeps --extension");
+	assert.match(projectEntry.stderr, /^gslite: .*project[\\/]\.pi[\\/]settings\.json declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n.*--extension/s);
+	const ignoredProject = run(probe, "one", "-na");
+	assert.equal(ignoredProject.status, 0, ignoredProject.stderr);
+	assert.deepEqual(JSON.parse(ignoredProject.stdout), { args: ["one", "-na"], injection: null, agentDir: piHome });
+	assert.equal(await readFile(join(project, ".pi", "settings.json"), "utf8"), projectSettings, "the project settings are never rewritten");
 
 	const noExtensions = spawnSync(process.execPath, [bin, "--link", "-ne", probe], { env, encoding: "utf8" });
 	assert.notEqual(noExtensions.status, 0, "an explicit -ne keeps --extension");
@@ -1366,6 +2417,267 @@ test("bin/gslite.mjs --link reads the real linked settings.json, defers to a dec
 	assert.notEqual(nonRegular.status, 0, "a non-regular settings.json is no declaration");
 	assert.match(nonRegular.stderr, /--extension/);
 	assert.doesNotMatch(nonRegular.stderr, /gslite: could not read/);
+});
+
+// The generated runtime must apply the same extension rules as lib/: the
+// build rewrites `.ts` before a quote to `.mjs`, which once turned the
+// `.d.ts` and `index.ts` names into `.d.mjs` and `index.mjs`.
+test("bin/gslite.mjs --link applies the extension script rules through the generated runtime", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const piHome = join(dir, "user-pi", "agent");
+	const gentlePiDir = join(piHome, "npm", "node_modules", "gentle-pi");
+	const probe = join(dir, "probe.mjs");
+	const project = join(dir, "project");
+	await mkdir(project);
+	await mkdir(join(gentlePiDir, "extensions"), { recursive: true });
+	await mkdir(join(gentlePiDir, "more", "sub"), { recursive: true });
+	await writeFile(probe, `process.stdout.write(JSON.stringify({ args: process.argv.slice(2), injection: process.env.${CHILD_PACKAGE_INJECTION_ENV} ?? null }));\n`);
+	await writeFile(join(piHome, "settings.json"), JSON.stringify({ packages: ["npm:gentle-pi"] }));
+	const env: Record<string, string | undefined> = { ...process.env, GSLITE_HOME: join(dir, "gslite-home"), GENTLE_SHELL_USER_PI_HOME: piHome, PI_CODING_AGENT_DIR: piHome, GSLITE_PI_RUST_BIN: process.execPath, [CHILD_PACKAGE_INJECTION_ENV]: outerSignal };
+	const run = () => spawnSync(process.execPath, [bin, "--link", probe, "one"], { env, encoding: "utf8", cwd: project });
+
+	// pi-rust 0.12.56 fails the launch on a .d.ts and loads nothing else here.
+	await writeFile(join(gentlePiDir, "package.json"), manifestWith({ pi: { extensions: ["./extensions"] } }));
+	await writeFile(join(gentlePiDir, "extensions", "types.d.ts"), "export {};\n");
+	const declaration = run();
+	assert.notEqual(declaration.status, 0, "a .d.ts is not an extension pi-rust loads, so --extension stays");
+	assert.match(declaration.stderr, /^gslite: .*package\.json lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n.*--extension/s);
+
+	// pi-rust 0.12.56 loads a subdirectory's index.ts.
+	await writeFile(join(gentlePiDir, "package.json"), manifestWith({ pi: { extensions: ["./more"] } }));
+	await writeFile(join(gentlePiDir, "more", "sub", "index.ts"), "export default function () {}\n");
+	const subIndex = run();
+	assert.equal(subIndex.status, 0, subIndex.stderr);
+	assert.equal(subIndex.stderr, "");
+	assert.deepEqual(JSON.parse(subIndex.stdout), { args: ["one"], injection: null });
+});
+
+test("bin/gslite.mjs --link applies the conditional operand rule through the generated runtime", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const piHome = join(dir, "user-pi", "agent");
+	const gentlePiDir = join(piHome, "npm", "node_modules", "gentle-pi");
+	const probe = join(dir, "probe.mjs");
+	const project = join(dir, "project");
+	await mkdir(project);
+	await mkdir(join(gentlePiDir, "extensions"), { recursive: true });
+	await writeFile(join(gentlePiDir, "extensions", "index.ts"), "export default function () {}\n");
+	await writeFile(join(gentlePiDir, "package.json"), installedManifest);
+	await writeFile(join(piHome, "settings.json"), JSON.stringify({ packages: ["npm:gentle-pi"] }));
+	await writeFile(probe, `process.stdout.write(JSON.stringify({ args: process.argv.slice(2) }));\n`);
+	const env: Record<string, string | undefined> = { ...process.env, GSLITE_HOME: join(dir, "gslite-home"), GENTLE_SHELL_USER_PI_HOME: piHome, PI_CODING_AGENT_DIR: piHome, GSLITE_PI_RUST_BIN: process.execPath, [CHILD_PACKAGE_INJECTION_ENV]: outerSignal };
+	const run = (...args: string[]) => spawnSync(process.execPath, [bin, "--link", ...args, probe], { env, encoding: "utf8", cwd: project });
+
+	// `--mode -ne`: -ne is the no-extensions flag, so GSLite is injected (Node
+	// as pi-rust rejects --extension before it ever sees --mode).
+	const ne = run("--mode", "-ne");
+	assert.notEqual(ne.status, 0);
+	assert.match(ne.stderr, /bad option: --extension/);
+	assert.doesNotMatch(ne.stderr, /bad option: --mode/);
+
+	// `--mode --no-extensions`: pi-rust 0.12.56 never consumes a `-`-prefixed
+	// token as --mode's value, so --no-extensions is the flag and GSLite is
+	// injected.
+	const noext = run("--mode", "--no-extensions");
+	assert.notEqual(noext.status, 0);
+	assert.match(noext.stderr, /bad option: --extension/);
+	assert.doesNotMatch(noext.stderr, /bad option: --mode/);
+
+	// `--mode --foo`: --foo is an unknown flag, not -ne, so the home's
+	// gentle-pi defers (no --extension; Node rejects --mode instead).
+	const foo = run("--mode", "--foo");
+	assert.notEqual(foo.status, 0);
+	assert.doesNotMatch(foo.stderr, /--extension/);
+	assert.match(foo.stderr, /bad option: --mode/);
+
+	// `--mode -- -ne`: `--` ends the options, so -ne is a message and the home
+	// defers.
+	const end = run("--mode", "--", "-ne");
+	assert.notEqual(end.status, 0);
+	assert.doesNotMatch(end.stderr, /--extension/);
+	assert.match(end.stderr, /bad option: --mode/);
+});
+
+// The generated runtime and the real filesystem readers apply pi-rust
+// 0.12.56's ignore and session rules (PR #30 review, third round).
+test("bin/gslite.mjs --link applies the ignore and resumed-session rules through the generated runtime", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const piHome = join(dir, "user-pi", "agent");
+	const gentlePiDir = join(piHome, "npm", "node_modules", "gentle-pi");
+	const ext = join(gentlePiDir, "extensions");
+	const probe = join(dir, "probe.mjs");
+	const launch = join(dir, "launch");
+	const projectB = join(dir, "project-b");
+	await mkdir(launch);
+	await mkdir(join(projectB, ".pi"), { recursive: true });
+	await mkdir(ext, { recursive: true });
+	await writeFile(join(gentlePiDir, "package.json"), installedManifest);
+	await writeFile(join(piHome, "settings.json"), JSON.stringify({ packages: ["npm:gentle-pi"] }));
+	await writeFile(join(projectB, ".pi", "settings.json"), JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] }));
+	await writeFile(probe, `process.stdout.write(JSON.stringify({ args: process.argv.slice(2), injection: process.env.${CHILD_PACKAGE_INJECTION_ENV} ?? null }));\n`);
+	const header = (cwd: string) => `${JSON.stringify({ type: "session", version: 3, id: "x", cwd })}\n`;
+	await writeFile(join(launch, "b.jsonl"), header(projectB));
+	await writeFile(join(launch, "bid"), header(projectB));
+	await writeFile(join(launch, "gone.jsonl"), header(join(dir, "gone")));
+	const env: Record<string, string | undefined> = { ...process.env, GSLITE_HOME: join(dir, "gslite-home"), GENTLE_SHELL_USER_PI_HOME: piHome, PI_CODING_AGENT_DIR: piHome, PI_CODING_AGENT_SESSION_DIR: undefined, GSLITE_PI_RUST_BIN: process.execPath, [CHILD_PACKAGE_INJECTION_ENV]: outerSignal };
+	const run = (...args: string[]) => spawnSync(process.execPath, [bin, "--link", probe, ...args], { env, encoding: "utf8", cwd: launch });
+	const injected = (result: ReturnType<typeof run>, stderr: RegExp, label: string) => {
+		assert.notEqual(result.status, 0, label);
+		assert.match(result.stderr, stderr, label);
+		assert.match(result.stderr, /bad option: --extension/, label);
+	};
+	const deferred = (result: ReturnType<typeof run>, args: string[], label: string) => {
+		assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+		assert.equal(result.stderr, "", label);
+		assert.deepEqual(JSON.parse(result.stdout), { args, injection: null }, label);
+	};
+
+	// The listed directory's own index.ts loads even when its .gitignore lists it.
+	await writeFile(join(ext, "index.ts"), "export default function () {}\n");
+	await writeFile(join(ext, ".gitignore"), "index.ts\n");
+	deferred(run("one"), ["one"], "own index.ts is not filtered");
+	// A brace pattern is not evaluated, so an ordinary script keeps the injection.
+	await rm(join(ext, "index.ts"));
+	await writeFile(join(ext, "main.ts"), "export default function () {}\n");
+	await writeFile(join(ext, ".gitignore"), "{main,other}.ts\n");
+	injected(run("one"), /lists no gentle-pi extension pi-rust would load/, "brace pattern");
+	await writeFile(join(ext, ".gitignore"), "");
+
+	// `missing/../b.jsonl` opens b.jsonl from the launch directory: project B.
+	const uncertainB = /declares npm:gentle-pi with package options GSLite cannot confirm load all of it/;
+	injected(run("-a", "--session", "missing/../b.jsonl"), uncertainB, "normalized session path");
+	// --no-session ignores it; a bare id is never read as a file.
+	deferred(run("-a", "--session", "b.jsonl", "--no-session"), ["-a", "--session", "b.jsonl", "--no-session"], "--no-session");
+	// A bare id may open another project's session from the shared default
+	// session directory; a custom one confines it to the launch project.
+	injected(run("-a", "--session", "bid"), /--session bid is a session id Pi looks up in its default session directory/, "session id");
+	const sessions = join(dir, "sessions");
+	deferred(run("-a", "--session", "bid", "--session-dir", sessions), ["-a", "--session", "bid", "--session-dir", sessions], "session id in a custom directory");
+	// A stored working directory that no longer exists keeps the injection.
+	injected(run("-a", "--session", "gone.jsonl"), /records the working directory .*gone, which does not exist/, "missing stored directory");
+	// --resume can pick another project's session.
+	injected(run("-a", "--resume"), /--resume lets Pi open a session from another project/, "--resume");
+});
+
+// The generated runtime and the real filesystem readers apply pi-rust
+// 0.12.56's manifest entry, per-kind discovery and linked-worktree settings
+// rules (PR #30 review, fourth round).
+test("bin/gslite.mjs --link applies manifest entries, per-kind discovery and worktree settings through the generated runtime", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const piHome = join(dir, "user-pi", "agent");
+	const gentlePiDir = join(piHome, "npm", "node_modules", "gentle-pi");
+	const ext = join(gentlePiDir, "extensions");
+	const probe = join(dir, "probe.mjs");
+	const project = join(dir, "project");
+	await mkdir(project);
+	await mkdir(join(ext, "sub", "entry"), { recursive: true });
+	await mkdir(join(gentlePiDir, "themes", "deep"), { recursive: true });
+	await writeFile(join(piHome, "settings.json"), JSON.stringify({ packages: ["npm:gentle-pi"] }));
+	await writeFile(probe, `process.stdout.write(JSON.stringify({ args: process.argv.slice(2), injection: process.env.${CHILD_PACKAGE_INJECTION_ENV} ?? null }));\n`);
+	const env: Record<string, string | undefined> = { ...process.env, GSLITE_HOME: join(dir, "gslite-home"), GENTLE_SHELL_USER_PI_HOME: piHome, PI_CODING_AGENT_DIR: piHome, PI_CODING_AGENT_SESSION_DIR: undefined, GSLITE_PI_RUST_BIN: process.execPath, [CHILD_PACKAGE_INJECTION_ENV]: outerSignal };
+	const run = (cwd: string, ...args: string[]) => spawnSync(process.execPath, [bin, "--link", probe, ...args], { env, encoding: "utf8", cwd });
+	const injected = (result: ReturnType<typeof run>, stderr: RegExp, label: string) => {
+		assert.notEqual(result.status, 0, label);
+		assert.match(result.stderr, stderr, label);
+		assert.match(result.stderr, /bad option: --extension/, label);
+	};
+	const deferred = (result: ReturnType<typeof run>, args: string[], label: string) => {
+		assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+		assert.equal(result.stderr, "", label);
+		assert.deepEqual(JSON.parse(result.stdout), { args, injection: null }, label);
+	};
+	const noLoadable = /lists no gentle-pi extension pi-rust would load/;
+
+	// A subdirectory's own manifest entry loads without an index.
+	await writeFile(join(gentlePiDir, "package.json"), installedManifest);
+	await writeFile(join(ext, "sub", "package.json"), JSON.stringify({ name: "sub", pi: { extensions: ["entry/main.ts"] } }));
+	await writeFile(join(ext, "sub", "entry", "main.ts"), "export default function () {}\n");
+	deferred(run(project, "one"), ["one"], "subdirectory manifest entry");
+	await writeFile(join(ext, ".gitignore"), "sub\n");
+	injected(run(project, "one"), noLoadable, "ignored subdirectory");
+	await writeFile(join(ext, ".gitignore"), "");
+
+	// A listed themes directory needs a .json theme somewhere below it.
+	await writeFile(join(gentlePiDir, "package.json"), manifestWith({ pi: { extensions: ["./extensions"], themes: ["./themes"] } }));
+	await writeFile(join(gentlePiDir, "themes", "README.md"), "not a theme\n");
+	injected(run(project, "one"), noLoadable, "themes README only");
+	await writeFile(join(gentlePiDir, "themes", "deep", "dark.json"), "{}\n");
+	deferred(run(project, "one"), ["one"], "nested theme");
+
+	// A linked worktree without its own settings reads the main checkout's.
+	const main = join(dir, "repo", "main");
+	const wt = join(dir, "repo", "wt");
+	const gitDir = join(main, ".git", "worktrees", "wt");
+	await mkdir(gitDir, { recursive: true });
+	await mkdir(join(main, ".pi"));
+	await mkdir(wt);
+	await writeFile(join(gitDir, "HEAD"), "ref: refs/heads/wt\n");
+	await writeFile(join(gitDir, "commondir"), "../..\n");
+	await writeFile(join(gitDir, "gitdir"), `${join(wt, ".git").replace(/\\/g, "/")}\n`);
+	await writeFile(join(wt, ".git"), `gitdir: ${gitDir.replace(/\\/g, "/")}\n`);
+	await writeFile(join(main, ".pi", "settings.json"), JSON.stringify({ packages: [{ source: "npm:gentle-pi", extensions: [] }] }));
+	injected(run(wt, "-a"), /main[\\/]\.pi[\\/]settings\.json declares npm:gentle-pi with package options GSLite cannot confirm load all of it/, "inherited worktree settings");
+	await mkdir(join(wt, ".pi"));
+	await writeFile(join(wt, ".pi", "settings.json"), "{}\n");
+	deferred(run(wt, "-a"), ["-a"], "own worktree settings");
+});
+
+// The generated runtime and the real filesystem readers apply pi-rust
+// 0.12.56's ignore-file decoding, BOM and --session-id rules (PR #30
+// review, fifth round).
+test("bin/gslite.mjs --link applies strict ignore decoding, leading BOMs and --session-id through the generated runtime", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const piHome = join(dir, "user-pi", "agent");
+	const gentlePiDir = join(piHome, "npm", "node_modules", "gentle-pi");
+	const themes = join(gentlePiDir, "themes");
+	const probe = join(dir, "probe.mjs");
+	const project = join(dir, "project");
+	await mkdir(project);
+	await mkdir(join(gentlePiDir, "extensions"), { recursive: true });
+	await mkdir(themes);
+	await writeFile(join(gentlePiDir, "extensions", "index.ts"), "export default function () {}\n");
+	await writeFile(join(gentlePiDir, "package.json"), manifestWith({ pi: { extensions: ["./extensions"], themes: ["./themes"] } }));
+	await writeFile(join(themes, "dark.json"), "{}\n");
+	const settings = JSON.stringify({ packages: ["npm:gentle-pi"] });
+	await writeFile(join(piHome, "settings.json"), settings);
+	await writeFile(probe, `process.stdout.write(JSON.stringify({ args: process.argv.slice(2), injection: process.env.${CHILD_PACKAGE_INJECTION_ENV} ?? null }));\n`);
+	const env: Record<string, string | undefined> = { ...process.env, GSLITE_HOME: join(dir, "gslite-home"), GENTLE_SHELL_USER_PI_HOME: piHome, PI_CODING_AGENT_DIR: piHome, PI_CODING_AGENT_SESSION_DIR: undefined, GSLITE_PI_RUST_BIN: process.execPath, [CHILD_PACKAGE_INJECTION_ENV]: outerSignal };
+	const run = (...args: string[]) => spawnSync(process.execPath, [bin, "--link", probe, ...args], { env, encoding: "utf8", cwd: project });
+	const injected = (result: ReturnType<typeof run>, stderr: RegExp, label: string) => {
+		assert.notEqual(result.status, 0, label);
+		assert.match(result.stderr, stderr, label);
+		assert.match(result.stderr, /bad option: --extension/, label);
+	};
+	const deferred = (result: ReturnType<typeof run>, args: string[], label: string) => {
+		assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+		assert.equal(result.stderr, "", label);
+		assert.deepEqual(JSON.parse(result.stdout), { args, injection: null }, label);
+	};
+
+	// pi-rust skips an ignore file that is not valid UTF-8 entirely, so its
+	// `!dark.json` never re-includes the theme .gitignore excludes; GSLite
+	// cannot evaluate it and keeps the injection.
+	await writeFile(join(themes, ".gitignore"), "dark.json\n");
+	await writeFile(join(themes, ".ignore"), Buffer.concat([Buffer.from([0xff, 0x0a]), Buffer.from("!dark.json\n")]));
+	injected(run("one"), /lists no gentle-pi extension pi-rust would load/, "invalid UTF-8 ignore file");
+	// A valid UTF-8 negation still re-includes it.
+	await writeFile(join(themes, ".ignore"), "!dark.json\n");
+	deferred(run("one"), ["one"], "valid UTF-8 negation");
+
+	// Every leading BOM of the linked settings is stripped.
+	await writeFile(join(piHome, "settings.json"), `\uFEFF\uFEFF${settings}`);
+	deferred(run("one"), ["one"], "two leading BOMs");
+
+	// An exact --session-id is looked up in the shared default session
+	// directory unless a custom one confines it to the launch project.
+	injected(run("-a", "--session-id", "bid"), /--session-id bid is a session id Pi looks up in its default session directory/, "--session-id");
+	const sessions = join(dir, "sessions");
+	deferred(run("-a", "--session-id", "bid", "--session-dir", sessions), ["-a", "--session-id", "bid", "--session-dir", sessions], "--session-id in a custom directory");
+	deferred(run("-a", "--session-id", "bid", "--no-session"), ["-a", "--session-id", "bid", "--no-session"], "--session-id with --no-session");
 });
 
 test("bin/gslite.mjs home link/isolated persist config.json under GSLITE_HOME without creating the linked Pi home", async (t) => {
