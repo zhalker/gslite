@@ -957,6 +957,47 @@ test("a schema-invalid packages entry keeps the injection like no declaration", 
 	}
 });
 
+// Observed on pi-rust 0.12.56 (PR #29 review, new major): the five optional
+// package-entry fields are Option<T> in settings/schema.rs, so JSON null
+// deserializes to None (absent), never a schema failure and never a filter.
+// A null field therefore defers exactly like an entry holding only `source`,
+// while a real filter (an empty array, or autoload: false) stays uncertain.
+test("JSON null on the five optional package fields is absent, so the entry still loads the whole package", async () => {
+	const cases: unknown[][] = [
+		[{ source: "npm:gentle-pi", autoload: null }],
+		[{ source: "npm:gentle-pi", extensions: null }],
+		[{ source: "npm:gentle-pi", skills: null }],
+		[{ source: "npm:gentle-pi", prompts: null }],
+		[{ source: "npm:gentle-pi", themes: null }],
+		[{ source: "npm:gentle-pi@5.3.0", autoload: null, extensions: null, skills: null, prompts: null, themes: null }],
+	];
+	for (const packages of cases) {
+		const label = JSON.stringify(packages);
+		const d = settingsRun(piSettings(packages), "link");
+		assert.equal(await runGslite(["-p", "hi"], d.value), 7, label);
+		assertDeferred(d, ["-p", "hi"], label);
+	}
+});
+
+// Observed on pi-rust 0.12.56 (PR #29 review, new major): `pi list` keeps the
+// whole packages array when a field is null, so the launcher must not drop it.
+// With a filtered gentle-pi entry (`extensions: []`) plus an unrelated entry
+// whose `autoload` is null, the surviving gentle-pi entry is still filtered and
+// GSLite must stay injected; treating the array as dropped would defer and lose
+// the harness.
+test("a null optional field on an unrelated package entry no longer drops the whole packages array", async () => {
+	const example = [{ source: "npm:gentle-pi", extensions: [] }, { source: "npm:other", autoload: null }];
+	const homeWarning = `gslite: ${linkedSettingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const home = settingsRun(piSettings(example), "link");
+	assert.equal(await runGslite(["-p", "hi"], home.value), 7);
+	assertInjected(home, ["-p", "hi"], [homeWarning], "home scope");
+	const projectWarning = `gslite: ${projectSettingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
+	const project = settingsRun(piSettings(["npm:gentle-pi"]), "link", {}, { text: installedManifest }, { project: JSON.stringify({ packages: example }) });
+	assert.equal(await runGslite(["-a", "-p", "hi"], project.value), 7);
+	assertInjected(project, ["-a", "-p", "hi"], [projectWarning], "project scope");
+	assert.deepEqual(project.settingsReads, [linkedPiHome, projectPiDir]);
+});
+
 test("gentle-pi declarations GSLite cannot confirm load the whole package keep the injection and say so", async () => {
 	const warning = `gslite: ${linkedSettingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
 	const cases: unknown[][] = [

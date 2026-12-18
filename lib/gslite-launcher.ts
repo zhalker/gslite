@@ -495,8 +495,10 @@ export interface GentlePiDeclaration {
 // pi-rust 0.12.56 (settings/schema.rs) accepts a `packages` entry as a source
 // string, or a filter object with a required string `source`, an optional
 // boolean `autoload`, and optional string-array `extensions`/`skills`/`prompts`/
-// `themes`; unknown keys are ignored. Anything else fails the untagged enum and
-// drops the whole `packages` key.
+// `themes`; unknown keys are ignored. The five optional fields are `Option<T>`
+// with `#[serde(default)]`, so JSON null deserializes to `None` (absent): it is
+// neither a schema failure nor a resource filter. Anything else fails the
+// untagged enum and drops the whole `packages` key.
 type GentlePiEntry = { source: string; filtered: boolean } | "invalid" | "unrelated";
 
 function gentlePiEntry(entry: unknown): GentlePiEntry {
@@ -506,12 +508,12 @@ function gentlePiEntry(entry: unknown): GentlePiEntry {
 	if (typeof object.source !== "string") return "invalid";
 	for (const key of ["extensions", "skills", "prompts", "themes"] as const) {
 		const value = object[key];
-		if (value !== undefined && (!Array.isArray(value) || value.some((item) => typeof item !== "string"))) return "invalid";
+		if (value !== undefined && value !== null && (!Array.isArray(value) || value.some((item) => typeof item !== "string"))) return "invalid";
 	}
-	if (object.autoload !== undefined && typeof object.autoload !== "boolean") return "invalid";
+	if (object.autoload !== undefined && object.autoload !== null && typeof object.autoload !== "boolean") return "invalid";
 	const spec = gentlePiSpec(object.source);
 	if (!spec) return "unrelated";
-	return { source: object.source, filtered: Object.keys(object).length !== 1 };
+	return { source: object.source, filtered: Object.entries(object).some(([key, value]) => key !== "source" && value !== undefined && value !== null) };
 }
 
 // pi-rust 0.12.56 dedupe (resolve.rs): within one scope the first duplicate
