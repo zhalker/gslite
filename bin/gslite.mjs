@@ -109,8 +109,9 @@ function readOptionalAgentFile(path) {
 	}
 }
 
-// An arbitrary regular file the launcher reads (a discovery ignore file or a
-// resumed session file); undefined when missing or not a regular file.
+// An arbitrary regular file the launcher reads (a discovery ignore file, an
+// extension directory's package.json, a resumed session file or Git worktree
+// metadata); undefined when missing or not a regular file.
 function readTextFile(path) {
 	return readOptionalAgentFile(path);
 }
@@ -123,6 +124,17 @@ function pathExists(path) {
 		return true;
 	} catch {
 		return false;
+	}
+}
+
+// What a path is, following symlinks like pi-rust's fs::metadata: any error
+// (missing, dangling symlink, no access) reads as missing.
+function pathKind(path) {
+	try {
+		const stats = statSync(path);
+		return stats.isFile() ? "file" : stats.isDirectory() ? "directory" : "other";
+	} catch {
+		return "missing";
 	}
 }
 
@@ -376,6 +388,7 @@ try {
 		readPackageResource,
 		readTextFile,
 		pathExists,
+		pathKind,
 		cwd: () => process.cwd(),
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
