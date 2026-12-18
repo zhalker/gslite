@@ -5,11 +5,11 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, resolveUserPiHome, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
+import { agentNpmPackageManifestPath, agentSettingsPath, gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, resolveUserPiHome, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
 import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -81,6 +81,97 @@ function writeFileAtomic(target, text, mode) {
 function writeHomePreference(home, mode) {
 	mkdirSync(home, { recursive: true, mode: 0o700 });
 	writeFileAtomic(gsliteConfigPath(home), gsliteConfigText(mode), 0o600);
+}
+
+// Linked Pi home and project <cwd>/.pi files, only read: a symlink is followed
+// as Pi follows it, and a missing or non-regular file reads as undefined.
+function readAgentSettings(agentDir) {
+	return readOptionalAgentFile(agentSettingsPath(agentDir));
+}
+
+// Installed package manifests are decoded as strict UTF-8, like pi-rust's
+// read_to_string (an invalid byte rejects the manifest before version checks).
+function readAgentPackageManifest(agentDir, name) {
+	return readOptionalAgentFile(agentNpmPackageManifestPath(agentDir, name), true);
+}
+
+// pi-rust reads discovery ignore files with read_to_string, which fails on
+// invalid UTF-8; a fatal decoder throws there instead of replacing the bytes.
+// ignoreBOM keeps a leading BOM in the text, as the default reader does.
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function readOptionalAgentFile(path, strict = false) {
+	let fd;
+	try {
+		fd = openSync(path, fsConstants.O_RDONLY | O_NONBLOCK);
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ENOTDIR" || error?.code === "EISDIR") return undefined;
+		throw error;
+	}
+	try {
+		if (!fstatSync(fd).isFile()) return undefined;
+		return strict ? strictUtf8.decode(readFileSync(fd)) : readFileSync(fd, "utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// An arbitrary regular file the launcher reads (a discovery ignore file, an
+// extension directory's package.json, a resumed session file or Git worktree
+// metadata); undefined when missing or not a regular file. With strictUtf8
+// (discovery ignore files) invalid UTF-8 throws.
+function readTextFile(path, options) {
+	return readOptionalAgentFile(path, options?.strictUtf8 === true);
+}
+
+// Whether a path exists, following symlinks like pi-rust's Path::exists: any
+// error (missing, dangling symlink, no access) reads as missing.
+function pathExists(path) {
+	try {
+		statSync(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// What a path is, following symlinks like pi-rust's fs::metadata: any error
+// (missing, dangling symlink, no access) reads as missing.
+function pathKind(path) {
+	try {
+		const stats = statSync(path);
+		return stats.isFile() ? "file" : stats.isDirectory() ? "directory" : "other";
+	} catch {
+		return "missing";
+	}
+}
+
+// A listed package resource, following symlinks as pi-rust does: a regular
+// file, or a directory with its immediate regular files and subdirectories.
+// Anything missing, unreadable or special reads as missing.
+function readPackageResource(path) {
+	try {
+		const stats = statSync(path);
+		if (stats.isFile()) return { kind: "file" };
+		if (!stats.isDirectory()) return { kind: "missing" };
+		const files = [];
+		const directories = [];
+		for (const entry of readdirSync(path, { withFileTypes: true })) {
+			let kind = entry;
+			if (entry.isSymbolicLink()) {
+				try {
+					kind = statSync(join(path, entry.name));
+				} catch {
+					continue;
+				}
+			}
+			if (kind.isFile()) files.push(entry.name);
+			else if (kind.isDirectory()) directories.push(entry.name);
+		}
+		return { kind: "directory", files, directories };
+	} catch {
+		return { kind: "missing" };
+	}
 }
 
 // ---- home import-pi: source reads never follow a symlink, copies never overwrite ----
@@ -300,6 +391,13 @@ try {
 		readHomePreference,
 		writeHomePreference,
 		importFs,
+		readAgentSettings,
+		readAgentPackageManifest,
+		readPackageResource,
+		readTextFile,
+		pathExists,
+		pathKind,
+		cwd: () => process.cwd(),
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),
