@@ -137,8 +137,8 @@ test("append preserves existing bytes and mode; existing exact line is a no-op; 
 	assert.equal(planPathEntry(f.input).kind, "none");
 	fs.appendFileSync(target, "# concurrent\n");
 	assert.deepEqual(revertPathEntry(result.receipt, {}), { status: "removed" });
-	// Both added newlines belonged to our append; the two unrelated byte ranges survive.
-	assert.equal(fs.readFileSync(target, "utf8"), "# previous, no newline# concurrent\n");
+	// Our line goes; the separator stays because the concurrent line after it needs it.
+	assert.equal(fs.readFileSync(target, "utf8"), "# previous, no newline\n# concurrent\n");
 	assert.equal(fs.statSync(target).mode & 0o777, mode);
 	assert.equal(revertPathEntry(result.receipt, {}).status, "kept");
 });
@@ -355,4 +355,24 @@ test("real Windows registry constant script (opt-in, throwaway subkey only)", { 
 		assert.equal(revertPathEntry(result.receipt, { runPowerShell: spawnSync }).status, "removed");
 		assert.equal(invoke(read).stdout, "C:\\pnpm;%FIXTURE%");
 	} finally { assert.equal(invoke(clean).status, 0); }
+});
+
+test("receipt failure preserves a concurrent profile append", (t) => {
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), "gslite-race-"));
+	t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+	const profile = path.join(home, ".bashrc");
+	fs.writeFileSync(profile, "original");
+	const plan = planPathEntry({ platform: "linux", env: { SHELL: "/bin/bash", PATH: "/usr/bin" }, homeDir: home, binDir: "/owned/bin" });
+	const io: typeof fs = {
+		...fs,
+		mkdirSync: ((dir: fs.PathLike, ...args: unknown[]) => {
+			if (dir === path.join(home, "gslite")) {
+				fs.appendFileSync(profile, "user edit\n");
+				throw new Error("receipt failure");
+			}
+			return (fs.mkdirSync as (...a: unknown[]) => unknown)(dir, ...args);
+		}) as typeof fs.mkdirSync,
+	};
+	assert.throws(() => applyPathEntry(plan, { home, fs: io }), /receipt failure/);
+	assert.equal(fs.readFileSync(profile, "utf8"), "original\nuser edit\n");
 });

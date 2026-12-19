@@ -309,7 +309,9 @@ export function revertPathEntry(receipt                  , deps               ) 
 	const parts           = before.match(/[^\n]*\n|[^\n]+$/g) ?? [];
 	const index = parts.findIndex(part => part.replace(/\r?\n$/, "") === receipt.line);
 	let prefix = parts.slice(0, index).join("");
-	if (receipt.separator) {
+	// The separator is ours to remove only while our line is still the last one:
+	// content appended after it (a concurrent user edit) needs that separator.
+	if (receipt.separator && index === parts.length - 1) {
 		if (!prefix.endsWith(receipt.separator)) return { status: "kept", reason: "Profile separator missing or edited" };
 		prefix = prefix.slice(0, -receipt.separator.length);
 	}
