@@ -639,6 +639,8 @@ test("main reuses an existing valid built binary without invoking Go", async () 
 		const binary = join(home, "main", "gentle-ai", MAIN_COMMIT, process.platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
 		await writeFixture(binary, "main binary");
 		if (process.platform !== "win32") await chmod(binary, 0o755);
+		// A content-bound sidecar is required for reuse: record the exact bytes.
+		await writeFile(binary + ".sha256", createHash("sha256").update("main binary").digest("hex") + "\n");
 		const calls: Recorded[] = [];
 		let ranGo = false;
 		const runCommand = async () => { ranGo = true; return { code: 0, stdout: "", stderr: "" }; };
@@ -646,6 +648,26 @@ test("main reuses an existing valid built binary without invoking Go", async () 
 		assert.equal(prepared.gentleAiKind, "main-build");
 		assert.equal(prepared.gentleAiBinary, binary);
 		assert.equal(ranGo, false, "the Go toolchain was probed instead of reusing the valid binary");
+	});
+});
+
+test("main rebuilds instead of reusing a binary whose bytes differ from its recorded sha256", async () => {
+	await withHome(async ({ root, stage, scratchRoot }) => {
+		const noGo = join(root, "no-go");
+		await mkdir(noGo);
+		const home = join(root, "main-home");
+		await mkdir(home, { recursive: true });
+		const binary = join(home, "main", "gentle-ai", MAIN_COMMIT, process.platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
+		await writeFixture(binary, "main binary");
+		if (process.platform !== "win32") await chmod(binary, 0o755);
+		await writeFile(binary + ".sha256", "0".repeat(64) + "\n");
+		const calls: Recorded[] = [];
+		const runCommand = async () => ({ code: 0, stdout: "", stderr: "" });
+		// A mismatched sidecar must not be reused: the build path runs and fails on Go.
+		await assert.rejects(
+			withBundledStageOperations(mainInput(calls, scratchRoot, home, runCommand, { env: { Path: noGo, PATHEXT: ".EXE" } }), (operations) => prepareBundledCandidate({ stage, expectedVersion: PIN, operations })),
+			stageError("gentle-ai-build-failed", "go-toolchain-unavailable"),
+		);
 	});
 });
 

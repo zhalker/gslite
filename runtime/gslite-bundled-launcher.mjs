@@ -303,21 +303,34 @@ function reconcileMain(selected) {
 	const registration = join(HOME, "gentle-ai", "dev-binary.json");
 	const expectedText = JSON.stringify({ schema: DEV_BINARY_SCHEMA, path: expected }) + "\\n";
 	withActivationLock(() => {
-		let currentPath;
+		// Re-read the pointer under the lock: a release (or different-main) activation
+		// that committed in the gap must win, so the main registration is written only
+		// while the pointer still selects this main version and commit.
+		const current = selectedVersion();
+		if (current.channel !== "main" || current.version !== selected.version || current.gentleAiCommit !== selected.gentleAiCommit) {
+			return;
+		}
+		let text;
+		let exists = false;
 		try {
-			const text = readFileSync(registration, "utf8");
+			text = readFileSync(registration, "utf8");
+			exists = true;
+		} catch (error) {
+			if (!missing(error)) throw new Refusal("could not read the dev-binary registration: " + registration + ": " + error.message);
+		}
+		if (exists) {
 			let parsed;
 			try { parsed = JSON.parse(text); } catch { parsed = undefined; }
+			let currentPath;
 			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 				const keys = Object.keys(parsed).sort();
 				if (keys.length === 2 && keys[0] === "path" && keys[1] === "schema" && parsed.schema === DEV_BINARY_SCHEMA && typeof parsed.path === "string" && parsed.path.length > 0) {
 					currentPath = parsed.path;
 				}
 			}
-		} catch (error) {
-			if (!missing(error)) throw new Refusal("could not read the dev-binary registration: " + registration + ": " + error.message);
-		}
-		if (currentPath !== undefined) {
+			if (currentPath === undefined) {
+				throw new Refusal("the dev-binary registration at " + registration + " exists but is not a valid main-channel registration; refusing to overwrite it");
+			}
 			if (currentPath === expected) return;
 			if (!isInsideMain(currentPath)) {
 				throw new Refusal("a dev-binary registration at " + registration + " is not owned by the main channel (points to " + JSON.stringify(currentPath) + "); refusing to overwrite it");

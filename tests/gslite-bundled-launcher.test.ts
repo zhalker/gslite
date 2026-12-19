@@ -736,6 +736,23 @@ test("a main selection with a foreign dev-binary registration refuses to start a
 	}
 });
 
+test("a main selection with a malformed dev-binary registration refuses to start and never overwrites it", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		await installBundledLauncher({ home });
+		await mainBinary(home, GENTLE_AI_MAIN_COMMIT);
+		await mkdir(join(home, "gentle-ai"), { recursive: true });
+		const malformed = "not json\n";
+		await writeFile(join(home, "gentle-ai", "dev-binary.json"), malformed);
+		await selectMain(home);
+		assertRefused(dispatch(root, home), /not a valid main-channel registration/);
+		assert.equal(await readFile(join(home, "gentle-ai", "dev-binary.json"), "utf8"), malformed);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("a main reconcile fails closed while the activation lock is held", async () => {
 	const root = await scratch();
 	try {

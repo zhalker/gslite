@@ -626,7 +626,15 @@ export async function buildGentleAiMain(input                        )          
 			}
 			throw error;
 		}
-		if (previousMoved) rmSync(aside, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+		if (previousMoved) {
+			try {
+				rmSync(aside, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+			} catch (error) {
+				// The replacement is already published and verified; a leftover aside is
+				// unselected and harmless, never a build failure.
+				input.log?.(`left an unselected previous build at ${aside} (${error instanceof Error ? error.message : String(error)}); it does not affect the active build`);
+			}
+		}
 		return { binaryPath: nodePath.join(published, executable), version };
 	} finally {
 		if (staging !== undefined) rmSync(staging, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

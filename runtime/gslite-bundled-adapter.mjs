@@ -5,7 +5,7 @@ import { lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { isGentleAiWindowsGoVersionSupported } from "../scripts/gentle-ai-installer.mjs";
 import { GENTLE_AI_VERSION, gentleAiBinaryPath, resolveGentleAiBinary } from "./gentle-ai-binary.mjs";
-import { GSLITE_PACKAGE_NAME, mainGentleAiBinaryPath, verifyMainGentleAiBinary,                                                       } from "./gslite-bundled-install.mjs";
+import { GSLITE_PACKAGE_NAME, mainGentleAiBinaryPath, reuseMainGentleAiBinary, verifyMainGentleAiBinary, writeMainGentleAiSha256,                                                       } from "./gslite-bundled-install.mjs";
 import {
 	buildGentleAiMain,
 	findExecutableOnPath,
@@ -591,17 +591,17 @@ export async function withBundledStageOperations   (input                       
 			}
 		},
 		async buildGentleAiMain({ packageRoot }) {
-			// reuse-if-valid: an existing binary at this commit that already validates is
-			// reused, so a published, currently-registered binary is never rebuilt over.
+			// reuse-if-valid: reuse only a binary whose recorded sha256 binds its bytes to
+			// this commit (D4); a missing, malformed or mismatched sidecar forces a rebuild.
 			try {
-				await verifyMainGentleAiBinary({ home: mainHome          , commit: mainCommit          , platform, packageRoot });
-				return mainGentleAiBinaryPath(mainHome          , mainCommit          , platform);
+				return await reuseMainGentleAiBinary(mainHome          , mainCommit          , platform);
 			} catch {
-				// Missing or invalid: build from source below.
+				// Missing or not content-bound: build from source below.
 			}
 			const goPath = await resolveGoToolchain(parentEnv, platform, mainRun                     , paths.root);
 			try {
 				const built = await buildGentleAiMain({ home: mainHome          , commit: mainCommit          , goPath, platform, env: parentEnv, runCommand: mainRun                     , log: input.log });
+				await writeMainGentleAiSha256(mainHome          , mainCommit          , platform);
 				return built.binaryPath;
 			} catch (error) {
 				fail("gentle-ai-build-failed", `Gentle AI main build failed at commit ${mainCommit}: ${message(error)}`, error);

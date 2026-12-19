@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { GENTLE_AI_DEV_BINARY_ENV, resolveGentleAiBinary } from "./gentle-ai-binary.ts";
 
@@ -236,6 +236,10 @@ export function mainGentleAiBinaryPath(home: string, commit: string, platform: s
 	return join(home, "main", "gentle-ai", commit, platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
 }
 
+export function mainGentleAiSha256Path(home: string, commit: string, platform: string): string {
+	return mainGentleAiBinaryPath(home, commit, platform) + ".sha256";
+}
+
 /** Every segment from `home` to the binary must be a real directory (the last a regular file) with no link at any segment. */
 async function assertMainBinaryConfined(home: string, path: string): Promise<void> {
 	if (!within(path, home)) throw new Error(`main Gentle AI binary escapes the home: ${path}`);
@@ -273,6 +277,33 @@ export async function verifyMainGentleAiBinary(input: { home: string; commit: st
 	const resolved = resolveGentleAiBinary(input.packageRoot ?? home, platform as NodeJS.Platform, readFileSync, { env: { [GENTLE_AI_DEV_BINARY_ENV]: path }, home: randomHome });
 	if (resolved !== path) throw new Error(`Gentle AI main binary resolved to ${resolved}, expected ${path}`);
 	return { path, sha256: await sha256File(path) };
+}
+
+/**
+ * Content-bound reuse: a binary already at the commit's path is reused only when a
+ * recorded sha256 sidecar matches its bytes; any missing, malformed or mismatched
+ * sidecar forces a rebuild instead of reusing an unverified file.
+ */
+export async function reuseMainGentleAiBinary(home: string, commit: string, platform: string): Promise<string> {
+	const path = mainGentleAiBinaryPath(home, commit, platform);
+	const sidecar = mainGentleAiSha256Path(home, commit, platform);
+	let recorded: string;
+	try {
+		recorded = (await readFile(sidecar, "utf8")).trim();
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("no recorded sha256 for the main Gentle AI binary");
+		throw error;
+	}
+	if (!/^[0-9a-f]{64}$/.test(recorded)) throw new Error("the main Gentle AI sha256 sidecar is invalid");
+	await assertMainBinaryConfined(home, path);
+	if (await sha256File(path) !== recorded) throw new Error("the main Gentle AI binary does not match its recorded sha256");
+	return path;
+}
+
+/** Records the built binary's sha256 so a later reuse is bound to the commit's content. */
+export async function writeMainGentleAiSha256(home: string, commit: string, platform: string): Promise<void> {
+	const sidecar = mainGentleAiSha256Path(home, commit, platform);
+	await writeFile(sidecar, `${await sha256File(mainGentleAiBinaryPath(home, commit, platform))}\n`, "utf8");
 }
 
 /**
