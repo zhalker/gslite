@@ -2,6 +2,7 @@
 import nodePath from "node:path";
 import { constants } from "node:os";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "./child-package-injection.mjs";
+import { OWNED_LAUNCHER_ENV, runMigrationFlow,                                                 } from "./gslite-migration-flow.mjs";
 
 // The standalone `gslite` command (see docs/standalone.md): an isolated
 // `.gslite` home, a pinned pi-rust host and the GSLite package injected as its
@@ -1024,7 +1025,11 @@ export function helpText(version        , piRustVersion        )         {
 		"  gslite update --extensions update installed extensions",
 		"  gslite bundled-install     explicitly (re)install the bundled launcher and the latest",
 		"      GSLite release into <home> (a re-run or migration), then print the owned",
-		"      launcher and how to put its bin directory before pnpm (nothing is written to PATH)",
+		"      launcher and how to put its bin directory before pnpm",
+		"      first run and bundled-install offer guided migration only with stdin/stderr TTYs:",
+		"      confirm PATH changes and npm global removal with [y/N] (EOF/Ctrl+C = No)",
+		"      pnpm global removal waits for the next interactive owned-launcher run; a decline is asked once",
+		"      bundled-install re-offers; RPC, JSON, -p/--print, CI and pipes never prompt or migrate",
 		"  gslite upgrade [--channel release|main]",
 		"      upgrade GSLite in the bundled home; release reinstalls the latest published",
 		"      GSLite (npm, else the GitHub release); main installs GSLite main and builds",
@@ -1064,13 +1069,17 @@ function posixQuoted(value        )         {
 // PowerShell (win32) or POSIX instruction to put its bin directory before pnpm.
 // The report never changes PATH or a shell profile and never removes or edits the
 // legacy global install.
-export function bundledInstallReport(outcome                             , platform        )           {
+export function bundledInstallReport(outcome                             , platform        , guidedMigration = false)           {
 	const lines = [
 		`installed GSLite ${outcome.version} (${outcome.channel} channel, ${outcome.spec}) into the bundled home`,
 	];
 	if (outcome.channel === "main" && outcome.gentleAiCommit) lines.push(`built Gentle AI main at commit ${outcome.gentleAiCommit}`);
 	if (outcome.createdHome) lines.push("created the bundled home (it did not exist before this command)");
 	lines.push(`owned launcher: ${outcome.launcherPath}`);
+	if (guidedMigration) {
+		for (const issue of outcome.cleanupIssues) lines.push(`warning: ${issue}`);
+		return lines; // The stderr flow reports PATH/removal, after verification.
+	}
 	lines.push("no PATH or shell profile was changed, and the previous global gslite was left unchanged");
 	for (const issue of outcome.cleanupIssues) lines.push(`warning: ${issue}`);
 	if (platform === "win32") {
@@ -1156,6 +1165,12 @@ export function spawnPiRustChild(
 
 
 /** Node arguments produced only by the trusted bootstrap verifier, never by stored dispatcher code. */
+
+
+
+
+
+
 
 
 
@@ -1638,13 +1653,16 @@ async function provisionBundledSession(stateRoot        , argv                  
 		deps.stderr.write(`gslite: ${message(error)}\n`);
 		return 1;
 	}
-	for (const line of bundledInstallReport(outcome, deps.platform)) deps.stderr.write(`gslite: ${line}\n`);
+	for (const line of bundledInstallReport(outcome, deps.platform, Boolean(deps.migration))) deps.stderr.write(`gslite: ${line}\n`);
 	let dispatcher                         ;
 	try {
 		dispatcher = await deps.verifyBundledDispatcher(stateRoot);
 	} catch (error) {
 		deps.stderr.write(`gslite: ${message(error)}; the bundled session was not started\n`);
 		return 1;
+	}
+	if (!await migrate({ kind: "first-run", argv, binDir: outcome.binDir, verifyLauncher: async () => dispatcher }, deps)) {
+		deps.stderr.write("gslite: warning: migration was not completed; continuing with the verified bundled session\n");
 	}
 	deps.stderr.write("gslite: starting the bundled GSLite session\n");
 	return runBundledDispatcher(dispatcher, argv, deps);
@@ -1665,7 +1683,24 @@ function runBundledDispatcher(target                         , argv             
 	return waitForChild(child, dispatcher, deps.stderr, BUNDLED_LAUNCHER);
 }
 
+async function migrate(input                    , deps            )                   {
+	if (!deps.migration) return true;
+	try {
+		return await deps.migration.withScratch(scratch => runMigrationFlow(input, {
+			...deps.migration , scratch, platform: deps.platform, env: deps.env,
+			homeDir: deps.homeDir, packageRoot: deps.packageRoot, stderr: deps.stderr,
+		}));
+	} catch (error) {
+		deps.stderr.write(`gslite: could not prepare migration (${message(error)}); no global removal was requested\n`);
+		return false;
+	}
+}
+
 export async function runGslite(argv                   , deps            )                  {
+	// Never forward wrapper/dispatcher provenance through a bootstrap or to pi.
+	const cleanEnv = { ...deps.env };
+	delete cleanEnv[OWNED_LAUNCHER_ENV];
+	deps = { ...deps, env: cleanEnv };
 	// The selected package owns command semantics too, even options this bootstrap
 	// does not know yet. Never read linked settings, prepare a layout, or prompt
 	// before this read-only check. No selection means the previous local behavior.
@@ -1688,6 +1723,11 @@ export async function runGslite(argv                   , deps            )      
 		if (dispatcher !== undefined) return runBundledDispatcher(dispatcher, argv, deps);
 	}
 	const command = parseGsliteArgs(argv);
+	if (home !== undefined && deps.ownedLauncher && command.kind !== "bundled-install") {
+		// Only the selected entry can reach here; a delegating bootstrap returned
+		// above and its child receives no owned-launcher evidence.
+		if (!await migrate({ kind: "owned-run", argv, ownedLauncher: true, binDir: nodePath.join(home, "bin"), verifyLauncher: () => deps.verifyBundledDispatcher(home ) }, deps)) return 1;
+	}
 	if (command.kind === "help") {
 		deps.stdout.write(helpText(deps.version, deps.piRustVersion));
 		return 0;
@@ -1726,7 +1766,8 @@ export async function runGslite(argv                   , deps            )      
 			// leaves no home, agent or config directory behind.
 			const home = resolveGsliteHome(deps.env, deps.homeDir);
 			const outcome = await deps.bundledInstall(home, channel);
-			for (const line of bundledInstallReport(outcome, deps.platform)) deps.stdout.write(`gslite: ${line}\n`);
+			for (const line of bundledInstallReport(outcome, deps.platform, command.kind === "bundled-install" && Boolean(deps.migration))) deps.stdout.write(`gslite: ${line}\n`);
+			if (command.kind === "bundled-install" && !await migrate({ kind: "bundled-install", argv, binDir: outcome.binDir, ownedLauncher: deps.ownedLauncher, verifyLauncher: () => deps.verifyBundledDispatcher(home) }, deps)) return 1;
 			return 0;
 		} catch (error) {
 			deps.stderr.write(`gslite: ${message(error)}\n`);

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// GSLite owned-launcher evidence consumer v1.
 // The standalone `gslite` command: GSLite on a pinned pi-rust with its own
 // `.gslite` home. All logic lives in runtime/gslite-launcher.mjs; this file only
 // wires the real filesystem, provisioning and process spawn into it.
@@ -6,8 +7,10 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createInterface } from "node:readline";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agentNpmPackageManifestPath, agentSettingsPath, gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, resolveUserPiHome, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
@@ -16,9 +19,67 @@ import { createExecFileRunner } from "../runtime/gslite-bundled-adapter.mjs";
 import { runBundledInstall } from "../runtime/gslite-bundled-command.mjs";
 import { resolveBundledVersion } from "../runtime/gslite-bundled-store.mjs";
 import { resolveBundledHandoff, verifyBundledDispatcher } from "../runtime/gslite-bundled-launcher.mjs";
+import { consumeOwnedLauncherEvidence, OWNED_LAUNCHER_ENV } from "../runtime/gslite-migration-flow.mjs";
+import { locateGlobalGslite, ownerOfPackageRoot, removeGlobalGslite, readMigrationState, writeMigrationState } from "../runtime/gslite-global-removal.mjs";
+import { planPathEntry, applyPathEntry, predictShadow } from "../runtime/gslite-path-entry.mjs";
 
 const invokedEntry = fileURLToPath(import.meta.url);
 const packageRoot = dirname(dirname(invokedEntry));
+// Consume before activePiRustVersion, probes, installers or any other child.
+let ownedLauncher = false;
+try { ownedLauncher = consumeOwnedLauncherEvidence(globalThis, resolveGsliteHome(process.env, homedir())); }
+catch { /* Invalid homes retain the normal parser/help error handling. */ }
+finally {
+	Reflect.deleteProperty(globalThis, Symbol.for("gslite.owned-launcher/v1"));
+	delete process.env[OWNED_LAUNCHER_ENV];
+}
+
+function promptMigration(question) {
+	// A second readline on an already-ended stdin never receives another EOF.
+	// Fail closed immediately instead of leaving startup's top-level await pending.
+	if (process.stdin.readableEnded || process.stdin.destroyed) return Promise.resolve(undefined);
+	return new Promise(resolveAnswer => {
+		const line = createInterface({ input: process.stdin, output: process.stderr, terminal: Boolean(process.stdin.isTTY) });
+		let settled = false;
+		const finish = answer => {
+			if (settled) return;
+			settled = true;
+			process.off("SIGINT", interrupt);
+			line.close();
+			process.stdin.pause();
+			if (answer === undefined) process.stderr.write("\n");
+			resolveAnswer(answer);
+		};
+		const interrupt = () => finish(undefined);
+		line.once("line", finish);
+		line.once("close", () => finish(undefined));
+		line.once("SIGINT", interrupt);
+		process.once("SIGINT", interrupt);
+		process.stderr.write(`${question} `);
+	});
+}
+
+async function withMigrationScratch(run) {
+	const scratch = await mkdtemp(join(tmpdir(), "gslite-migration-"));
+	try { return await run(scratch); }
+	finally {
+		await rm(scratch, { recursive: true, force: true }).catch(error => {
+			process.stderr.write(`gslite: warning: migration scratch cleanup failed (${scratch}): ${error.message}\n`);
+		});
+	}
+}
+
+async function readMachinePath() {
+	const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+	if (!systemRoot || !/^[a-z]:\\/i.test(systemRoot) || /[\x00-\x1f]/.test(systemRoot)) throw new Error("an absolute SystemRoot is required");
+	const executable = win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	const script = "$ErrorActionPreference='Stop'; $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'); try { @{path=[string]$key.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)} | ConvertTo-Json -Compress } finally { $key.Close() }";
+	const result = await mainRunCommand(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { cwd: win32.parse(systemRoot).root, env: { SystemRoot: systemRoot }, shell: false, timeoutMs: 15000 });
+	if (result.code !== 0) throw new Error("could not read the machine PATH snapshot");
+	const snapshot = JSON.parse(result.stdout);
+	if (typeof snapshot.path !== "string") throw new Error("invalid machine PATH snapshot");
+	return snapshot.path;
+}
 
 function packageVersion() {
 	return JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version;
@@ -379,7 +440,8 @@ function mainRunCommand(command, args, options) {
 	return promisify(execFile)(command, [...args], {
 		cwd: options.cwd,
 		env: options.env,
-		shell: false,
+		// Only the removal primitives request shell:true for fixed npm/pnpm argv.
+		shell: options.shell === true,
 		windowsHide: true,
 		timeout: options.timeoutMs,
 		maxBuffer: 64 * 1024 * 1024,
@@ -461,6 +523,13 @@ try {
 		version: packageVersion(),
 		piRustVersion: await activePiRustVersion(),
 		packageRoot,
+		ownedLauncher,
+		migration: {
+			stdinIsTTY: Boolean(process.stdin.isTTY), stderrIsTTY: Boolean(process.stderr.isTTY),
+			prompt: promptMigration, withScratch: withMigrationScratch, runCommand: mainRunCommand,
+			planPathEntry, applyPathEntry, predictShadow, readMachinePath,
+			locateGlobalGslite, ownerOfPackageRoot, removeGlobalGslite, readMigrationState, writeMigrationState,
+		},
 		env: process.env,
 		homeDir: homedir(),
 		readHomePreference,

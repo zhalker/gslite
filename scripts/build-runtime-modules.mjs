@@ -22,6 +22,9 @@ const sources = [
 	"provider-configs",
 	// The standalone `gslite` command (bin/gslite.mjs) and its pinned pi-rust host.
 	"gslite-launcher",
+	"gslite-migration-flow",
+	"gslite-global-removal",
+	"gslite-path-entry",
 	"gslite-bundled-store",
 	"gslite-bundled-install",
 	"gslite-bundled-transaction",
@@ -64,7 +67,12 @@ async function main() {
 		const destination = join(runtime, `${name}.mjs`);
 		const expected = await generatedBytes(name);
 		if (mode === "--write") {
-			await writeFile(destination, expected, "utf8");
+			// Leave unrelated, already-current runtime files untouched.
+			const current = await readFile(destination, "utf8").catch(error => {
+				if (error.code === "ENOENT") return undefined;
+				throw error;
+			});
+			if (current !== expected) await writeFile(destination, expected, "utf8");
 			continue;
 		}
 		let actual;

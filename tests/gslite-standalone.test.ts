@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path, { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import type { MigrationFlowDeps } from "../lib/gslite-migration-flow.ts";
 import { CHILD_PACKAGE_INJECTION_ENV, parseChildPackageInjection } from "../lib/child-package-injection.ts";
 import { installBundledLauncher } from "../lib/gslite-bundled-launcher.ts";
 import {
@@ -762,6 +763,85 @@ test("run reports a synchronous spawn throw and a provisioning failure", async (
 	const failed = deps({ ensurePiRust: async () => { throw new Error("pi-rust download failed"); }, spawn: forbidden.spawn });
 	assert.equal(await runGslite([], failed.value), 1);
 	assert.equal(failed.err.join(""), "gslite: pi-rust download failed\n");
+});
+
+// ---- guided migration CLI wiring ----
+function migrationFixture(failed = false) {
+	const questions: string[] = [], actions: string[] = [];
+	const core: MigrationFlowDeps = {
+		platform: "linux", env: {}, homeDir: userHome, packageRoot, scratch: resolve("/fixture-scratch"),
+		stdinIsTTY: true, stderrIsTTY: true, stderr: { write: () => {} },
+		prompt: async question => { questions.push(question); return "y"; },
+		runCommand: async () => assert.fail("no real commands"),
+		planPathEntry: () => ({ kind: "none", reason: "bin-already-on-path" }),
+		applyPathEntry: () => assert.fail("no PATH changes"), predictShadow: () => null,
+		ownerOfPackageRoot: async () => ({ status: "found", owner: "npm", packageRoot }),
+		locateGlobalGslite: async () => ({ status: "found", owner: "pnpm", packageRoot }),
+		removeGlobalGslite: async ({ expected }) => { actions.push(`remove:${expected.owner}`); return failed ? { status: "failed", command: "npm uninstall -g @zhalker/gslite", detail: "fixture failure" } : { status: "removed" }; },
+		readMigrationState: () => ({ status: "found", state: { pendingRemoval: { owner: "pnpm", packageRoot } } }),
+		writeMigrationState: () => { actions.push("state"); return { status: "written" }; },
+	};
+	return { questions, actions, migration: { ...core, withScratch: async <T>(run: (scratch: string) => Promise<T>) => run(core.scratch) } };
+}
+
+for (const firstRun of [false, true]) test(`guided migration npm failure ${firstRun ? "still hands off first run" : "exits bundled-install 1"}`, async () => {
+	const migration = migrationFixture(true);
+	const d = deps({ migration: migration.migration, hasBundledInstall: async () => false });
+	assert.equal(await runGslite(firstRun ? [] : ["bundled-install"], d.value), firstRun ? 7 : 1);
+	assert.deepEqual(migration.questions, ["Remove the old global @zhalker/gslite with npm (npm uninstall -g @zhalker/gslite)? [y/N]"]);
+	assert.deepEqual(migration.actions, ["remove:npm"]);
+	assert.ok(d.err.includes("gslite: could not remove the global @zhalker/gslite with npm; it may be partially removed. The bundled GSLite launcher stays installed. Remove it manually with: npm uninstall -g @zhalker/gslite\n"));
+	assert.ok(d.err.includes("gslite: fixture failure\n"));
+	assert.equal(d.spawned.length, firstRun ? 1 : 0);
+	if (firstRun) assert.equal(d.out.join(""), "");
+});
+
+test("guided reports do not claim PATH/global were left unchanged before offering changes", async () => {
+	const migration = migrationFixture();
+	const d = deps({ migration: migration.migration });
+	assert.equal(await runGslite(["bundled-install"], d.value), 0);
+	assert.doesNotMatch(d.out.join(""), /no PATH or shell profile was changed|previous global gslite was left unchanged|SetEnvironmentVariable|export PATH=/);
+	assert.deepEqual(migration.actions, ["remove:npm", "state"]);
+});
+
+test("deferred owned-run removal failure exits 1 instead of starting pi", async () => {
+	const migration = migrationFixture(true);
+	const d = deps({ ownedLauncher: true, migration: migration.migration });
+	assert.equal(await runGslite([], d.value), 1);
+	assert.equal(d.spawned.length, 0); assert.deepEqual(migration.actions, ["remove:pnpm"]);
+});
+
+test("bundled-install verifies before prompting; verification failure leaves global untouched", async () => {
+	const migration = migrationFixture();
+	const d = deps({ migration: migration.migration, verifyBundledDispatcher: async () => { throw new Error("unverified dispatcher"); } });
+	assert.equal(await runGslite(["bundled-install"], d.value), 1);
+	assert.deepEqual(migration.actions, []); assert.deepEqual(migration.questions, []);
+	assert.deepEqual(d.err, ["gslite: Migration was not completed: unverified dispatcher; the bundled launcher stays installed. The old global installation was not removed\n"]);
+});
+
+test("noninteractive CLI migration prints stderr instructions and changes nothing", async () => {
+	for (const argv of [["bundled-install"], ["--mode", "rpc"], ["--mode", "json"], ["-p", "message"]]) {
+		const migration = migrationFixture(); migration.migration.stdinIsTTY = false;
+		const d = deps({ migration: migration.migration, hasBundledInstall: async () => false });
+		assert.equal(await runGslite(argv, d.value), argv[0] === "bundled-install" ? 0 : 7);
+		assert.deepEqual(migration.actions, []); assert.deepEqual(migration.questions, []);
+		assert.ok(d.err.includes("gslite: Remove the old global @zhalker/gslite manually with: npm uninstall -g @zhalker/gslite\n"));
+	}
+});
+
+test("deferred offer runs only locally with owned-wrapper evidence, and marker never reaches children", async () => {
+	for (const ownedLauncher of [false, true]) {
+		const migration = migrationFixture();
+		const d = deps({ ownedLauncher, migration: migration.migration });
+		assert.equal(await runGslite([], d.value), 7);
+		assert.deepEqual(migration.questions, ownedLauncher ? ["Remove the old global @zhalker/gslite with pnpm (pnpm remove -g @zhalker/gslite)? [y/N]"] : []);
+		assert.equal(d.spawned[0]!.env.GSLITE_OWNED_LAUNCHER, undefined);
+	}
+	const migration = migrationFixture();
+	const d = deps({ ownedLauncher: true, migration: migration.migration, resolveBundledHandoff: async () => "/verified/dispatcher.mjs", env: { GSLITE_OWNED_LAUNCHER: "v1" } });
+	assert.equal(await runGslite([], d.value), 7);
+	assert.deepEqual(migration.questions, []); assert.deepEqual(migration.actions, []);
+	assert.equal(d.spawned[0]!.env.GSLITE_OWNED_LAUNCHER, undefined);
 });
 
 // ---- first-run auto-provision of the bundled home (first-run bootstrap T2-T4) ----

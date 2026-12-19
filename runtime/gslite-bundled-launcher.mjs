@@ -164,8 +164,14 @@ import { spawn } from "node:child_process";
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const HOME = ${JSON.stringify(home)};
+// Only new owned wrappers set the dispatcher path. Direct/bootstrap dispatches
+// have no provenance. Consume before any child; a trusted Node prelude supplies
+// home-bound, process-local evidence, NEVER an inheritable environment marker.
+const wrapperEvidence = process.env.GSLITE_OWNED_LAUNCHER === join(HOME, "bin", "gslite-dispatch.mjs");
+delete process.env.GSLITE_OWNED_LAUNCHER;
 const POINTER_SCHEMA_V1 = "gslite.bundled-current/v1";
 const POINTER_SCHEMA_V2 = "gslite.bundled-current/v2";
 const DEV_BINARY_SCHEMA = "gentle-pi.dev-binary/v1";
@@ -364,7 +370,17 @@ function selectedEntry(id) {
 }
 
 function run(entry, args) {
-	const child = spawn(process.execPath, [entry, ...args], { stdio: "inherit" });
+	const env = { ...process.env };
+	// Use our own prelude, not stored code. Preserve argv exactly; -- prevents Node
+	// from interpreting pi flags. The symbol cannot propagate through a bootstrap
+	// hand-off, or leak to children of older entries that do not consume it.
+	// Older selected entries keep their direct-script semantics and opt out.
+	const ownedEntry = wrapperEvidence && readFileSync(entry, "utf8").includes("// GSLite owned-launcher evidence consumer v1.");
+	const prelude = 'globalThis[Symbol.for("gslite.owned-launcher/v1")] = ' + JSON.stringify(HOME)
+		+ '; process.argv = [process.execPath, ' + JSON.stringify(entry) + ', ...process.argv.slice(1)]; process.execArgv = []; await import('
+		+ JSON.stringify(pathToFileURL(entry).href) + ');';
+	const childArgs = ownedEntry ? ["--input-type=module", "--eval", prelude, "--", ...args] : [entry, ...args];
+	const child = spawn(process.execPath, childArgs, { env, stdio: "inherit" });
 	const handlers = [];
 	const listen = (signal, handler) => {
 		try {
@@ -416,7 +432,8 @@ try {
 
 /** POSIX `sh` wrapper running the dispatcher with `node` from PATH. */
 export function posixWrapperSource(dispatcher        )         {
-	return `#!/bin/sh\nexec node '${dispatcher.replaceAll("'", "'\\''")}' "$@"\n`;
+	const quoted = dispatcher.replaceAll("'", "'\\''");
+	return `#!/bin/sh\nGSLITE_OWNED_LAUNCHER='${quoted}' exec node '${quoted}' "$@"\n`;
 }
 
 /** Windows batch wrapper running the dispatcher next to it with `node` from PATH. */
@@ -424,7 +441,7 @@ export function windowsWrapperSource()         {
 	// `EXIT /B` with no argument returns the child's exit code without expanding
 	// `%ERRORLEVEL%`, so an inherited ERRORLEVEL environment variable cannot shadow
 	// the dynamic value node just set.
-	return ["@ECHO OFF", "SETLOCAL DisableDelayedExpansion", `node "%~dp0${DISPATCHER}" %*`, "EXIT /B", ""].join("\r\n");
+	return ["@ECHO OFF", "SETLOCAL DisableDelayedExpansion", `SET "GSLITE_OWNED_LAUNCHER=%~dp0${DISPATCHER}"`, `node "%~dp0${DISPATCHER}" %*`, "EXIT /B", ""].join("\r\n");
 }
 
 
