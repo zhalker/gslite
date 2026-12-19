@@ -14,6 +14,7 @@ import { agentNpmPackageManifestPath, agentSettingsPath, gsliteConfigPath, gslit
 import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
 import { createExecFileRunner } from "../runtime/gslite-bundled-adapter.mjs";
 import { runBundledInstall } from "../runtime/gslite-bundled-command.mjs";
+import { resolveBundledVersion } from "../runtime/gslite-bundled-store.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -437,6 +438,13 @@ async function bundledInstall(home, channel) {
 	};
 }
 
+// The first-run check: the bundled home already selects a version through its
+// store pointer. A missing pointer is no install; an invalid one throws, and the
+// launcher then fails closed instead of reinstalling over it.
+async function hasBundledInstall(home) {
+	return (await resolveBundledVersion(home)) !== undefined;
+}
+
 async function activePiRustVersion() {
 	try {
 		const layout = gsliteLayout(resolveGsliteHome(process.env, homedir()));
@@ -467,6 +475,8 @@ try {
 		ensurePiRust: resolvePiRust,
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),
 		bundledInstall,
+		hasBundledInstall,
+		execPath: process.execPath,
 		spawn: (command, args, options) => spawnPiRustChild(spawn, command, args, options),
 		stdout: process.stdout,
 		stderr: process.stderr,
