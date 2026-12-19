@@ -34,12 +34,11 @@ The first-run install never happens for a linked run (`--link` or a persisted `l
 
 > **Note:** `v0.1.0` and earlier tags predate the owned launcher and have neither
 > the first-run install nor `gslite bundled-install`. The bootstrap must come from a
-> ref that actually provides them — `main` (once this feature has merged) or the
-> next release after `v0.1.0`. Install that ref first, then start `gslite` or run
-> the explicit install into `~/.gslite`:
+> ref that actually provides them — `v0.2.0` (or later) or `main`. Install that ref
+> first, then start `gslite` or run the explicit install into `~/.gslite`:
 
 ```sh
-pnpm add -g "github:zhalker/gslite#main"
+pnpm add -g "github:zhalker/gslite#v0.2.0"
 ```
 
 ```powershell

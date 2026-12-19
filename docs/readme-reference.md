@@ -201,7 +201,7 @@ This installs the current npm release from the `latest` dist-tag. For a reproduc
 
 ### Source checkout
 
-This checkout declares `@zhalker/gslite` `0.1.0` in [`package.json`](../package.json), with a package-local Gentle AI `v5.3.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
+This checkout declares `@zhalker/gslite` `0.2.0` in [`package.json`](../package.json), with a package-local Gentle AI `v5.3.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
 
 ### Pi compatibility
 
