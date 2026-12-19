@@ -1007,6 +1007,8 @@ export function helpText(version: string, piRustVersion: string): string {
 		"  gslite [pi arguments...]   start a session; every argument passes through to pi-rust",
 		"      the first session without a bundled install installs the latest",
 		"      GSLite release into <home>, then starts it there; --link never does",
+		"      when a bundle is selected, bootstrap sessions (including --link), help,",
+		"      version and commands delegate to it; no PATH change or global uninstall",
 		"  gslite --link [pi arguments...]        use your Pi agent home (~/.pi/agent), e.g. --link --session <id-or-path>",
 		"  gslite --isolated [pi arguments...]    use the GSLite agent home <home>/agent (default)",
 		"  gslite --home <dir> [pi arguments...]  use an absolute agent home directory",
@@ -1152,6 +1154,9 @@ interface Writer {
 
 export type PathKind = "file" | "directory" | "other" | "missing";
 
+/** Node arguments produced only by the trusted bootstrap verifier, never by stored dispatcher code. */
+export type GsliteBundledDispatcher = string | { path: string; nodeArgs: readonly string[] };
+
 export interface GsliteDeps {
 	version: string;
 	piRustVersion: string;
@@ -1208,10 +1213,17 @@ export interface GsliteDeps {
 	// GSLite version through its store pointer; it throws when the pointer exists but
 	// cannot be read or validated. A session run without one auto-provisions it.
 	hasBundledInstall(home: string): Promise<boolean>;
-	// The Node executable that runs the owned launcher dispatcher on the first-run
-	// hand-off (process.execPath), like the owned launcher wrappers run it.
+	// Read-only trusted selection/identity check: a verified dispatcher when this
+	// entry must delegate, undefined for no selection or the selected entry itself.
+	// Malformed pointers and unverified launchers throw; no env recursion marker.
+	resolveBundledHandoff(home: string): Promise<GsliteBundledDispatcher | undefined>;
+	// Verify ownership/integrity after a first-run install too; differing owned
+	// generations use trusted bootstrap routing instead of their stored code.
+	verifyBundledDispatcher(home: string): Promise<GsliteBundledDispatcher>;
+	// The Node executable for dispatcher hand-offs (process.execPath); no shell,
+	// .cmd shim or .mjs file association is used.
 	execPath: string;
-	// Starts pi-rust, or the owned launcher dispatcher on the first-run hand-off.
+	// Starts pi-rust, or the verified owned launcher dispatcher.
 	spawn(command: string, args: string[], options: { env: Env; stdio: "inherit" }): ChildLike;
 	stdout: Writer;
 	stderr: Writer;
@@ -1601,24 +1613,22 @@ export const GSLITE_BUNDLED_DISPATCHER = "gslite-dispatch.mjs";
 
 const BUNDLED_LAUNCHER = "the bundled GSLite launcher";
 
-// First-run auto-provision of the bundled home, for a session run only: when the
-// state root has no bundled install, install the latest release there (as
-// `gslite bundled-install` does), then hand the session off to the owned launcher
-// dispatcher with the original arguments, so the first run already runs the
-// bundled version; the agent home and runtime under the state root are shared, so
-// sessions are kept. undefined when a bundled install exists (the launch continues
-// on this bootstrap); otherwise the exit code. A failed check, install or hand-off
-// fails closed and never falls through to the bootstrap pi-rust session. Every
-// notice goes to stderr, because stdout belongs to the session (RPC/JSON modes).
+// First-run auto-provision stays session-only. Existing selections are delegated
+// before parsing any command; only the selected entry itself continues locally.
+// A failed check, install or hand-off never falls through to bootstrap pi-rust.
+// Every first-run notice goes to stderr (stdout belongs to RPC/JSON sessions).
 async function provisionBundledSession(stateRoot: string, argv: readonly string[], deps: GsliteDeps): Promise<number | undefined> {
-	let installed: boolean;
 	try {
-		installed = await deps.hasBundledInstall(stateRoot);
+		if (await deps.hasBundledInstall(stateRoot)) {
+			// A selection may have appeared since the initial preflight. Only the
+			// selected entry itself may keep running locally, not the bootstrap.
+			const dispatcher = await deps.resolveBundledHandoff(stateRoot);
+			return dispatcher === undefined ? undefined : runBundledDispatcher(dispatcher, argv, deps);
+		}
 	} catch (error) {
 		deps.stderr.write(`gslite: could not check the bundled GSLite install in ${stateRoot} (${message(error)}); nothing was installed or started\n`);
 		return 1;
 	}
-	if (installed) return undefined;
 	deps.stderr.write(`gslite: no bundled GSLite install found in ${stateRoot}; installing the latest GSLite release there now (this can take a few minutes on Windows)\n`);
 	let outcome: GsliteBundledInstallOutcome;
 	try {
@@ -1628,11 +1638,25 @@ async function provisionBundledSession(stateRoot: string, argv: readonly string[
 		return 1;
 	}
 	for (const line of bundledInstallReport(outcome, deps.platform)) deps.stderr.write(`gslite: ${line}\n`);
-	const dispatcher = nodePath.join(outcome.binDir, GSLITE_BUNDLED_DISPATCHER);
+	let dispatcher: GsliteBundledDispatcher;
+	try {
+		dispatcher = await deps.verifyBundledDispatcher(stateRoot);
+	} catch (error) {
+		deps.stderr.write(`gslite: ${message(error)}; the bundled session was not started\n`);
+		return 1;
+	}
 	deps.stderr.write("gslite: starting the bundled GSLite session\n");
+	return runBundledDispatcher(dispatcher, argv, deps);
+}
+
+// Both initial and subsequent hand-offs preserve the raw argv and environment.
+// The production spawn adapter supplies shell:false and signal forwarding.
+function runBundledDispatcher(target: GsliteBundledDispatcher, argv: readonly string[], deps: GsliteDeps): Promise<number> | number {
+	const dispatcher = typeof target === "string" ? target : target.path;
+	const nodeArgs = typeof target === "string" ? [target] : target.nodeArgs;
 	let child: ChildLike;
 	try {
-		child = deps.spawn(deps.execPath, [dispatcher, ...argv], { env: { ...deps.env }, stdio: "inherit" });
+		child = deps.spawn(deps.execPath, [...nodeArgs, ...argv], { env: { ...deps.env }, stdio: "inherit" });
 	} catch (error) {
 		deps.stderr.write(`gslite: failed to start ${BUNDLED_LAUNCHER} (${dispatcher}): ${message(error)}\n`);
 		return 1;
@@ -1641,6 +1665,27 @@ async function provisionBundledSession(stateRoot: string, argv: readonly string[
 }
 
 export async function runGslite(argv: readonly string[], deps: GsliteDeps): Promise<number> {
+	// The selected package owns command semantics too, even options this bootstrap
+	// does not know yet. Never read linked settings, prepare a layout, or prompt
+	// before this read-only check. No selection means the previous local behavior.
+	let home: string | undefined;
+	try {
+		home = resolveGsliteHome(deps.env, deps.homeDir);
+	} catch {
+		// An invalid override cannot identify a bundle. Preserve local help/version
+		// and parser errors; commands needing the home report its error below.
+		// Never inspect the filesystem relative to an invalid home.
+	}
+	if (home !== undefined) {
+		let dispatcher: GsliteBundledDispatcher | undefined;
+		try {
+			dispatcher = await deps.resolveBundledHandoff(home);
+		} catch (error) {
+			deps.stderr.write(`gslite: could not check the bundled GSLite install in ${home} (${message(error)}); nothing was installed or started\n`);
+			return 1;
+		}
+		if (dispatcher !== undefined) return runBundledDispatcher(dispatcher, argv, deps);
+	}
 	const command = parseGsliteArgs(argv);
 	if (command.kind === "help") {
 		deps.stdout.write(helpText(deps.version, deps.piRustVersion));

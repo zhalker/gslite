@@ -15,8 +15,10 @@ import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust
 import { createExecFileRunner } from "../runtime/gslite-bundled-adapter.mjs";
 import { runBundledInstall } from "../runtime/gslite-bundled-command.mjs";
 import { resolveBundledVersion } from "../runtime/gslite-bundled-store.mjs";
+import { resolveBundledHandoff, verifyBundledDispatcher } from "../runtime/gslite-bundled-launcher.mjs";
 
-const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+const invokedEntry = fileURLToPath(import.meta.url);
+const packageRoot = dirname(dirname(invokedEntry));
 
 function packageVersion() {
 	return JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version;
@@ -476,6 +478,8 @@ try {
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),
 		bundledInstall,
 		hasBundledInstall,
+		resolveBundledHandoff: (home) => resolveBundledHandoff(home, invokedEntry),
+		verifyBundledDispatcher,
 		execPath: process.execPath,
 		spawn: (command, args, options) => spawnPiRustChild(spawn, command, args, options),
 		stdout: process.stdout,
