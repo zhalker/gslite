@@ -213,7 +213,8 @@ async function verifiedBinary(packageRoot: string, reported: unknown): Promise<s
  * Install, check and provision one GSLite candidate inside `stage`. Steps run in
  * order and stop at the first failure: version pin check, stage check, install,
  * package identity, dependencies, Gentle AI provisioning, identity re-check,
- * Gentle AI verification.
+ * dependency re-check (against the post-provision manifest), Gentle AI
+ * verification.
  */
 export async function prepareBundledCandidate(input: { stage: string; expectedVersion: string; operations: BundledStageOperations }): Promise<PreparedBundledCandidate> {
 	const { operations } = input;
@@ -225,8 +226,12 @@ export async function prepareBundledCandidate(input: { stage: string; expectedVe
 	await verifyDependencies(stage, packageRoot, manifest);
 	await checked("gentle-ai-provision-failed", "package-local Gentle AI provisioning failed", () => operations.provisionGentleAi({ stage, packageRoot }));
 	if (await candidateRoot(stage) !== packageRoot) fail("invalid-package", "GSLite candidate moved during provisioning");
-	const { version } = await verifyIdentity(packageRoot, expectedVersion);
+	const manifestAfter = await verifyIdentity(packageRoot, expectedVersion);
+	// Provisioning could have dropped or replaced a dependency, so the full set is
+	// re-verified against the manifest read after provisioning before the candidate
+	// is trusted or its version is reused for the result.
+	await verifyDependencies(stage, packageRoot, manifestAfter);
 	const reported = await checked("gentle-ai-invalid", "package-local Gentle AI verification failed", () => operations.verifyGentleAi({ stage, packageRoot }));
 	const gentleAiBinary = await verifiedBinary(packageRoot, reported);
-	return { stage, packageRoot, version, gentleAiBinary };
+	return { stage, packageRoot, version: manifestAfter.version, gentleAiBinary };
 }

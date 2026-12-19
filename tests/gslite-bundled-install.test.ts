@@ -125,17 +125,22 @@ test("a failed provisioning leaves an unrelated previous install unchanged", asy
 	});
 });
 
-test("refuses a stage that is relative, missing, linked or already populated before running any operation", async () => {
+test("refuses a stage that is relative, missing, linked or already populated; accepts an empty real directory directly", async () => {
 	await withStage(async (stage, root) => {
 		const calls: string[] = [];
 		await writeFile(join(stage, "existing"), "previous install");
+		const emptyTarget = join(root, "empty-target");
+		await mkdir(emptyTarget);
 		const linked = join(root, "linked");
-		await symlink(stage, linked, "junction");
+		await symlink(emptyTarget, linked, "junction");
 		for (const candidate of ["relative-stage", join(root, "missing"), linked, stage]) {
 			await assert.rejects(prepareBundledCandidate({ stage: candidate, expectedVersion: PIN, operations: fixtureOperations(calls) }), rejectsWith("invalid-stage"));
 		}
 		assert.deepEqual(calls, []);
 		assert.equal(await readFile(join(stage, "existing"), "utf8"), "previous install");
+		// The same empty directory, given directly (not through a link), is accepted.
+		await prepareBundledCandidate({ stage: emptyTarget, expectedVersion: PIN, operations: fixtureOperations(calls) });
+		assert.deepEqual(calls, ["install", "provision", "verify"]);
 	});
 });
 
@@ -190,7 +195,11 @@ test("a candidate linked outside the stage is rejected without loading it", asyn
 	await withStage(async (stage, root) => {
 		const calls: string[] = [];
 		const outside = join(root, "outside-gslite");
+		// A complete valid package (with its bin entry), so the only reason it can be
+		// rejected is that it resolves outside the stage, not a missing bin.
 		await writeJson(join(outside, "package.json"), CANDIDATE);
+		await mkdir(join(outside, "bin"), { recursive: true });
+		await writeFile(join(outside, "bin", "gslite.mjs"), "export {};\n");
 		const operations = fixtureOperations(calls, {
 			installPackage: async ({ stage: target }) => {
 				calls.push("install");
@@ -198,7 +207,11 @@ test("a candidate linked outside the stage is rejected without loading it", asyn
 				await symlink(outside, candidateRoot(target), "junction");
 			},
 		});
-		await assert.rejects(prepareBundledCandidate({ stage, expectedVersion: PIN, operations }), rejectsWith("invalid-package"));
+		await assert.rejects(prepareBundledCandidate({ stage, expectedVersion: PIN, operations }), (error: unknown) => {
+			assert.ok(rejectsWith("invalid-package")(error));
+			assert.match((error as Error).message, /resolves outside the staging directory/);
+			return true;
+		});
 		assert.deepEqual(calls, ["install"]);
 	});
 });
@@ -272,6 +285,22 @@ test("a provisioned candidate whose package identity changed is rejected before 
 			provisionGentleAi: async ({ packageRoot }) => { calls.push("provision"); await writeJson(join(packageRoot, "package.json"), { ...CANDIDATE, name: "@other/gslite" }); },
 		});
 		await assert.rejects(prepareBundledCandidate({ stage, expectedVersion: PIN, operations }), rejectsWith("invalid-package"));
+		assert.deepEqual(calls, ["install", "provision"]);
+	});
+});
+
+test("a provisioned candidate whose dependency was dropped is rejected before verification", async () => {
+	await withStage(async (stage) => {
+		const calls: string[] = [];
+		const operations = fixtureOperations(calls, {
+			provisionGentleAi: async ({ packageRoot, stage: target }) => {
+				calls.push("provision");
+				await mkdir(dirname(binaryPath(packageRoot)), { recursive: true });
+				await writeFile(binaryPath(packageRoot), "binary");
+				await rm(join(target, "node_modules", "dep-a"), { recursive: true });
+			},
+		});
+		await assert.rejects(prepareBundledCandidate({ stage, expectedVersion: PIN, operations }), rejectsWith("invalid-dependency"));
 		assert.deepEqual(calls, ["install", "provision"]);
 	});
 });

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { BundledLauncherError, bundledDispatcherSource, installBundledLauncher, type BundledLauncherErrorCode } from "../lib/gslite-bundled-launcher.ts";
+import { BundledLauncherError, bundledDispatcherSource, installBundledLauncher, windowsWrapperSource, type BundledLauncherErrorCode } from "../lib/gslite-bundled-launcher.ts";
 import { activateBundledVersion } from "../lib/gslite-bundled-store.ts";
 
 const ENTRY = ["payload", "node_modules", "@zhalker", "gslite", "bin", "gslite.mjs"];
@@ -145,7 +145,7 @@ test("install writes only owned launcher files under <home>/bin and the wrappers
 		const posix = await readFile(result.posixWrapper, "utf8");
 		assert.equal(posix, `#!/bin/sh\nexec node '${result.dispatcher.replaceAll("'", "'\\''")}' "$@"\n`);
 		const windows = await readFile(result.windowsWrapper, "utf8");
-		assert.equal(windows, "@ECHO OFF\r\nSETLOCAL DisableDelayedExpansion\r\nnode \"%~dp0gslite-dispatch.mjs\" %*\r\nEXIT /B %ERRORLEVEL%\r\n");
+		assert.equal(windows, "@ECHO OFF\r\nSETLOCAL DisableDelayedExpansion\r\nnode \"%~dp0gslite-dispatch.mjs\" %*\r\nEXIT /B\r\n");
 		assert.equal(await readFile(result.dispatcher, "utf8"), bundledDispatcherSource(home));
 		const marker = JSON.parse(await readFile(result.marker, "utf8"));
 		assert.deepEqual(marker, {
@@ -338,8 +338,11 @@ test("the dispatcher is standalone: Node built-ins only, no repository path, run
 		assert.ok(specifiers.length > 0);
 		for (const specifier of specifiers) assert.match(specifier, /^node:/);
 		assert.doesNotMatch(source, /\brequire\s*\(/);
-		assert.equal(source.includes(REPOSITORY), false);
-		assert.equal(source.includes(REPOSITORY.replaceAll("\\", "\\\\")), false);
+		// The embedded HOME literal is expected in the generated source; the repository-path
+		// check must exclude it so a temp home under the repository does not false-positive.
+		const withoutHome = source.split(JSON.stringify(home)).join("");
+		assert.equal(withoutHome.includes(REPOSITORY), false);
+		assert.equal(withoutHome.includes(REPOSITORY.replaceAll("\\", "\\\\")), false);
 		assert.ok(source.includes(JSON.stringify(home)));
 		await installBundledLauncher({ home });
 		await activateBundledVersion(home, "v2", async () => {});
@@ -360,10 +363,20 @@ test("an unknown existing launcher directory is preserved and nothing is written
 		const before = await ledger(home);
 		await rejectsWith(installBundledLauncher({ home }), "foreign-directory", /not owned/);
 		assert.deepEqual(await ledger(home), before);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
 
-		await rm(join(home, "bin", "gslite"));
-		await rejectsWith(installBundledLauncher({ home }), "foreign-directory", /not owned/);
-		assert.deepEqual(await readdir(join(home, "bin")), []);
+test("an empty unmarked bin left by an interrupted first install is adopted on retry", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		await mkdir(join(home, "bin"));
+		const adopted = await installBundledLauncher({ home });
+		assert.deepEqual(adopted.changed, ["gslite-dispatch.mjs", "gslite", "gslite.cmd"]);
+		assert.equal(await readFile(join(home, "bin", "gslite-dispatch.mjs"), "utf8"), bundledDispatcherSource(home));
+		assert.deepEqual((await readdir(join(home, "bin"))).sort(), [".gslite-launcher.json", "gslite", "gslite-dispatch.mjs", "gslite.cmd"]);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
@@ -542,6 +555,120 @@ test("invalid homes, linked or non-directory bin entries and invalid markers are
 			await rejectsWith(installBundledLauncher({ home }), "invalid-marker");
 			assert.deepEqual(await ledger(home), before);
 		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("the Windows wrapper returns the child exit code without expanding a literal ERRORLEVEL variable", () => {
+	const wrapper = windowsWrapperSource();
+	assert.ok(!wrapper.includes("%ERRORLEVEL%"), "the wrapper must not expand a literal ERRORLEVEL environment variable");
+	assert.match(wrapper, /EXIT \/B\r\n$/);
+	assert.match(wrapper, /node "%~dp0gslite-dispatch\.mjs" %\*/);
+});
+
+test("an unchanged POSIX wrapper that lost its execute bit is repaired, not silently accepted", { skip: process.platform === "win32" ? "POSIX modes only" : false }, async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const installed = await installBundledLauncher({ home });
+		const dispatcherIno = (await lstat(installed.dispatcher)).ino;
+		const windowsIno = (await lstat(installed.windowsWrapper)).ino;
+		await chmod(installed.posixWrapper, 0o644);
+		const again = await installBundledLauncher({ home });
+		assert.deepEqual(again.changed, [], "mode repair rewrites no bytes");
+		assert.equal((await stat(installed.posixWrapper)).mode & 0o777, 0o755);
+		assert.equal((await lstat(installed.dispatcher)).ino, dispatcherIno);
+		assert.equal((await lstat(installed.windowsWrapper)).ino, windowsIno);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a held or stale install lock fails closed with operator guidance and writes nothing", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const lock = join(home, ".gslite-launcher.lock");
+		await writeFile(lock, `${JSON.stringify({ schema: "gslite.bundled-launcher-lock/v1", pid: 424242, token: "stale" })}\n`);
+		const before = await ledger(home);
+		await assert.rejects(installBundledLauncher({ home }), (error: unknown) => {
+			assert.ok(error instanceof BundledLauncherError, String(error));
+			assert.equal(error.code, "install-lock-held");
+			assert.match(error.message, /lock is held/);
+			assert.match(error.message, /Remove that file manually/);
+			return true;
+		});
+		assert.deepEqual(await ledger(home), before);
+		assert.equal(await readFile(lock, "utf8"), `${JSON.stringify({ schema: "gslite.bundled-launcher-lock/v1", pid: 424242, token: "stale" })}\n`);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("the install lock is removed after success and after a rolled-back failure", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const lock = join(home, ".gslite-launcher.lock");
+		await installBundledLauncher({ home });
+		await assert.rejects(lstat(lock), { code: "ENOENT" });
+		await earlierOwnedLauncher(home);
+		await rejectsWith(installBundledLauncher({ home, hooks: { beforeStep: (step) => { if (step === "publish:gslite") throw new Error("injected"); } } }), "publish-failed", /rolled back/);
+		await assert.rejects(lstat(lock), { code: "ENOENT" });
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("an install lock replaced during the install is reported, never silently removed", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const lock = join(home, ".gslite-launcher.lock");
+		const result = await installBundledLauncher({ home, hooks: { beforeStep: async (step) => { if (step === "marker:transitional") await writeFile(lock, "replaced by someone else"); } } });
+		assert.equal(result.cleanupIssues.length, 1);
+		assert.match(result.cleanupIssues[0], /lock was not released/);
+		assert.equal(await readFile(lock, "utf8"), "replaced by someone else");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("the dispatcher forwards SIGINT/SIGBREAK only without a terminal, so terminal Ctrl+C is never double-delivered", () => {
+	const source = bundledDispatcherSource("/home/example");
+	assert.match(source, /process\.stdin\s*&&\s*process\.stdin\.isTTY/);
+	assert.match(source, /child\.kill\(signal\)/);
+});
+
+test("a SIGINT sent to the launcher without a terminal is forwarded to the child", { skip: process.platform === "win32" ? "POSIX signals only" : false }, async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		await installBundledLauncher({ home });
+		const entry = join(home, "gslite", "versions", "v1", ...ENTRY);
+		await writeFile(entry, "process.stdout.write(\"ready\");\nsetInterval(() => {}, 1000);\n");
+		await activateBundledVersion(home, "v1", async () => {});
+		const dispatcher = spawn(process.execPath, [join(home, "bin", "gslite-dispatch.mjs")], { stdio: ["pipe", "pipe", "pipe"], env: isolatedEnv(root) });
+		const outcome = await new Promise<{ code: number | null; signal: string | null }>((resolve, reject) => {
+			let sent = false;
+			let stdout = "";
+			const timer = setTimeout(() => {
+				dispatcher.kill("SIGKILL");
+				reject(new Error("dispatcher did not exit after SIGINT"));
+			}, 10_000);
+			dispatcher.stdout!.setEncoding("utf8");
+			dispatcher.stdout!.on("data", (chunk: string) => {
+				stdout += chunk;
+				if (!sent && stdout.includes("ready")) {
+					sent = true;
+					dispatcher.kill("SIGINT");
+				}
+			});
+			dispatcher.on("error", (error) => { clearTimeout(timer); reject(error); });
+			dispatcher.on("exit", (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
+		});
+		assert.equal(outcome.signal, "SIGINT", "the dispatcher re-raises the child's SIGINT");
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

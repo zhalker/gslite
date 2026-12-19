@@ -257,15 +257,15 @@ test("a candidate linked by absolute path inside the stage does not survive relo
 			installPackage: async ({ stage }) => {
 				const real = join(stage, "node_modules", ".store", "gslite");
 				await installFixture(stage, real);
+				await mkdir(join(stage, "node_modules", "@zhalker"), { recursive: true });
 				await symlink(real, join(stage, "node_modules", "@zhalker", "gslite"), "junction");
 			},
 		});
-		// Depending on the stage checks this fails during preparation or at the final path; never later.
-		await assert.rejects(installBundledVersion({ home, expectedVersion: PIN, operations }), (error: unknown) => {
-			assert.ok(error instanceof BundledTransactionError, String(error));
-			assert.ok(["prepare-failed", "verify-failed"].includes(error.code), error.message);
-			return true;
-		});
+		// The absolute junction breaks on relocation, so the launcher entry policy rejects
+		// the published version with the specific link error, never a generic prepare error.
+		await assert.rejects(installBundledVersion({ home, expectedVersion: PIN, operations }), rejectsWith("verify-failed", (error) => {
+			assert.match(error.message, /link at /);
+		}));
 		await assertUnchanged(home, before);
 	});
 });

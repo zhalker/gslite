@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { test } from "node:test";
@@ -301,14 +301,19 @@ test("commands get a sealed environment: scratch homes, sealed Git, no skip flag
 	await withHome(async ({ stage, scratchRoot }) => {
 		const calls: Recorded[] = [];
 		const seen: string[] = [];
+		const sentinel = Object.assign(new Error("fixture stop"), { code: 1 });
 		const installer: Step = async (step) => {
 			for (const directory of [step.env.HOME!, step.env.APPDATA!, step.env.LOCALAPPDATA!, step.env.TEMP!, join(scratchOf(step), "npm-cache")]) {
 				if ((await stat(directory)).isDirectory()) seen.push(directory);
 			}
 			await assert.rejects(lstat(step.env.PI_CODING_AGENT_DIR!), { code: "ENOENT" }, "the Pi agent home is never created, so no settings are written");
-			throw new Error("fixture stop");
+			throw sentinel;
 		};
-		await assert.rejects(prepare(stage, input(calls, scratchRoot, { installer })), stageError("gentle-ai-provision-failed", "installer-failed"));
+		await assert.rejects(prepare(stage, input(calls, scratchRoot, { installer })), (error: unknown) => {
+			assert.ok(stageError("gentle-ai-provision-failed", "installer-failed")(error));
+			assert.equal(((error as BundledStageError).cause as BundledAdapterError).cause, sentinel, "the deliberate installer failure must be the nested cause");
+			return true;
+		});
 		assert.equal(calls.length, 2);
 		const scratch = scratchOf(calls[0]!);
 		const home = join(scratch, "home");
@@ -458,6 +463,30 @@ test("a scratch that cannot be removed safely fails provisioning before verifica
 	});
 });
 
+test("a scratch renamed away and replaced by a new directory is not removed (identity is checked, not just the path)", async () => {
+	await withHome(async ({ root, stage, scratchRoot }) => {
+		const calls: Recorded[] = [];
+		let scratchPath = "";
+		const installer: Step = async (step) => {
+			await provisionVerifiable(step.cwd);
+			// The command moves the real scratch aside and plants a fresh directory at the
+			// same path; cleanup must refuse to remove the substituted directory.
+			scratchPath = scratchOf(step);
+			await rename(scratchPath, join(root, "moved-scratch"));
+			await mkdir(scratchPath);
+			await writeFile(join(scratchPath, "precious.txt"), "new data");
+		};
+		await assert.rejects(prepare(stage, input(calls, scratchRoot, { installer })), (error: unknown) => {
+			assert.ok(stageError("gentle-ai-provision-failed", "scratch-cleanup-failed")(error));
+			assert.match(((error as BundledStageError).cause as Error).message, /not verified, published or activated/);
+			return true;
+		});
+		assert.equal(await readFile(join(scratchPath, "precious.txt"), "utf8"), "new data");
+		assert.deepEqual(await readdir(scratchPath), ["precious.txt"], "the substituted directory is left untouched");
+		assert.ok((await readdir(join(root, "moved-scratch"))).includes("home"), "the moved original scratch is left in place");
+	});
+});
+
 test("a candidate without a regular in-package installer script is never executed", async () => {
 	await withHome(async ({ root, scratchRoot }) => {
 		for (const [label, npm] of [
@@ -534,6 +563,9 @@ test("the package-manager command must be an absolute executable without shims, 
 			{ file: join(tmpdir(), "npm.cmd"), args: [] },
 			{ file: join(tmpdir(), "npm.bat"), args: [] },
 			{ file: join(tmpdir(), "npm-cli.mjs"), args: [] },
+			{ file: join(tmpdir(), "npm-cli.ts"), args: [] },
+			{ file: join(tmpdir(), "npm-cli.mts"), args: [] },
+			{ file: join(tmpdir(), "npm-cli.cts"), args: [] },
 			{ file: join(tmpdir(), "npm.ps1"), args: [] },
 			{ file: process.execPath, args: ["--require", "x"] },
 			{ file: process.execPath, args: ["relative/npm-cli.js"] },
@@ -571,4 +603,18 @@ test("the execFile runner never uses a shell and forwards the exact command, bou
 	assert.equal(first!.options.timeout, 1234);
 	assert.ok(typeof first!.options.maxBuffer === "number" && first!.options.maxBuffer > 0);
 	assert.ok(isAbsolute(first!.file));
+});
+
+test("the generated runtime still rejects a .ts npm file (the build-script rewrite must not drop the .ts check)", async () => {
+	const runtime = await import("../runtime/gslite-bundled-adapter.mjs");
+	await withHome(async ({ scratchRoot }) => {
+		for (const file of [join(tmpdir(), "npm.ts"), join(tmpdir(), "npm.mts"), join(tmpdir(), "npm.cts")]) {
+			await assert.rejects(runtime.withBundledStageOperations({ spec: SPEC, expectedVersion: PIN, npm: { file, args: [] }, runner: fakeRunner([]), env: SOURCE_ENV, scratchRoot }, async () => {}), (error: unknown) => {
+				assert.equal((error as { code?: string }).code, "invalid-command", `${file}: ${(error as Error).message}`);
+				assert.match((error as Error).message, /shim or script/);
+				return true;
+			});
+		}
+		assert.deepEqual(await readdir(scratchRoot), []);
+	});
 });

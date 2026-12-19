@@ -53,7 +53,17 @@ gslite
 
 The package is not on npm yet; use a release tag or commit instead of a moving branch so an installation stays reproducible. GSLite keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use.
 
-GSLite owns its launcher and versions instead of letting a package manager rewrite a working install. Run the one-time migration to install the owned launcher and the latest release into `~/.gslite`:
+> **Note:** `v0.1.0` predates the owned launcher: it provides the basic global
+> `gslite` command above but has no `gslite bundled-install`. The owned launcher and
+> versioned home are introduced later, so the migration below must be run from a
+> ref that actually provides `gslite bundled-install` — `main` (once this feature
+> has merged) or the next release after `v0.1.0`.
+
+GSLite owns its launcher and versions instead of letting a package manager rewrite a working install. To move to the owned launcher, first install the bootstrap from a ref that provides `gslite bundled-install`, then run the one-time migration to install the owned launcher and the latest release into `~/.gslite`:
+
+```sh
+pnpm add -g "github:zhalker/gslite#main"
+```
 
 ```powershell
 gslite bundled-install

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, extname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { GENTLE_AI_VERSION, gentleAiBinaryPath, resolveGentleAiBinary } from "./gentle-ai-binary.ts";
 import { GSLITE_PACKAGE_NAME, type BundledStageContext, type BundledStageOperations } from "./gslite-bundled-install.ts";
 
@@ -155,7 +155,9 @@ export interface BundledStageOperationsInput {
 export const BUNDLED_SCRATCH_PREFIX = "gslite-adapter-";
 const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const GITHUB_COMMIT_SPEC = /^github:zhalker\/gslite#[0-9a-f]{40}$/;
-const SCRIPT_EXTENSIONS = new Set([".cmd", ".bat", ".ps1", ".vbs", ".wsf", ".sh", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"]);
+// Case-insensitive, anchored; a single regex (not a Set of literals) so the build
+// script's `.ts` -> `.mjs` rewrite cannot drop the `.ts` entry in generated runtime.
+const SCRIPT_EXTENSION = /\.(?:cmd|bat|ps1|vbs|wsf|sh|js|mjs|cjs|ts|mts|cts)$/i;
 const UNSAFE_CHARACTERS = /[\0\r\n]/;
 const DEFAULT_INSTALL_TIMEOUT_MS = 10 * 60_000;
 // The Windows installer may build Gentle AI from source (its go install alone may take 15 minutes).
@@ -187,7 +189,7 @@ function safeAbsolute(value: unknown): value is string {
 function validateNpm(npm: BundledStageOperationsInput["npm"]): { file: string; args: string[] } {
 	const file = npm?.file;
 	if (!safeAbsolute(file)) fail("invalid-command", `the package manager must be an absolute executable path, got ${JSON.stringify(file)}`);
-	if (SCRIPT_EXTENSIONS.has(extname(file).toLowerCase())) fail("invalid-command", `the package manager must be an executable, not a shim or script that needs a shell or interpreter: ${file}`);
+	if (SCRIPT_EXTENSION.test(file)) fail("invalid-command", `the package manager must be an executable, not a shim or script that needs a shell or interpreter: ${file}`);
 	const args = npm.args ?? [];
 	if (!Array.isArray(args) || !args.every((value) => safeAbsolute(value) && !value.startsWith("-"))) fail("invalid-command", "package-manager leading arguments must be absolute paths (for example npm-cli.js), never options");
 	return { file, args: [...args] };
@@ -222,9 +224,22 @@ interface ScratchPaths {
 	userConfig: string;
 	globalConfig: string;
 	piAgent: string;
+	/** dev+ino of the scratch root captured right after mkdtemp, so cleanup refuses a substituted directory. */
+	identity: DirectoryIdentity;
 }
 
-function scratchPaths(root: string): ScratchPaths {
+/** A directory's device and inode as bigint, stable across renames and replacements. */
+interface DirectoryIdentity {
+	dev: bigint;
+	ino: bigint;
+}
+
+async function directoryIdentity(path: string): Promise<DirectoryIdentity> {
+	const details = await lstat(path, { bigint: true });
+	return { dev: details.dev, ino: details.ino };
+}
+
+function scratchPaths(root: string): Omit<ScratchPaths, "identity"> {
 	return {
 		root,
 		home: join(root, "home"),
@@ -262,12 +277,14 @@ async function canonicalScratchRoot(value: unknown): Promise<string> {
 /** A unique private scratch under the root with its subdirectories and two distinct empty npm configs. */
 async function createScratch(root: string): Promise<ScratchPaths> {
 	let created: string;
+	let identity: DirectoryIdentity;
 	try {
 		created = await mkdtemp(join(root, BUNDLED_SCRATCH_PREFIX));
+		identity = await directoryIdentity(created);
 	} catch (error) {
 		return fail("scratch-setup-failed", `could not create a private scratch under ${root}`, error);
 	}
-	const paths = scratchPaths(created);
+	const paths: ScratchPaths = { ...scratchPaths(created), identity };
 	try {
 		for (const directory of [paths.home, join(paths.root, "appdata"), paths.appData, paths.localAppData, paths.temp, paths.cache]) await mkdir(directory, { mode: 0o700 });
 		for (const file of [paths.userConfig, paths.globalConfig]) await writeFile(file, "", { flag: "wx", mode: 0o600 });
@@ -277,21 +294,23 @@ async function createScratch(root: string): Promise<ScratchPaths> {
 		}
 	} catch (error) {
 		const setup = error instanceof BundledAdapterError ? error : new BundledAdapterError("scratch-setup-failed", `could not prepare the private scratch ${paths.root}`, error);
-		await removeScratch(root, paths.root).catch((cleanup: unknown) => { throw cleanupFailure(paths.root, cleanup, setup); });
+		await removeScratch(root, paths.root, paths.identity).catch((cleanup: unknown) => { throw cleanupFailure(paths.root, cleanup, setup); });
 		throw setup;
 	}
 	return paths;
 }
 
-/** Removes only a directory this invocation created, while it is still that real directory directly under its parent. */
-async function removeOwnedDirectory(parent: string, directory: string, prefix: string): Promise<void> {
+/** Removes only a directory this invocation created, while it is still that real directory (same dev+ino) directly under its parent. */
+async function removeOwnedDirectory(parent: string, directory: string, prefix: string, identity: DirectoryIdentity): Promise<void> {
 	if (dirname(directory) !== parent || !basename(directory).startsWith(prefix)) throw new Error(`refusing to remove ${directory}: not a ${prefix}* directory directly under ${parent}`);
 	if (!await realDirectory(directory) || await realpath(directory) !== directory) throw new Error(`refusing to remove ${directory}: it is no longer the real directory this invocation created`);
+	const current = await directoryIdentity(directory);
+	if (current.dev !== identity.dev || current.ino !== identity.ino) throw new Error(`refusing to remove ${directory}: it is no longer the directory this invocation created`);
 	await rm(directory, { recursive: true, maxRetries: 3 });
 }
 
-function removeScratch(root: string, scratch: string): Promise<void> {
-	return removeOwnedDirectory(root, scratch, BUNDLED_SCRATCH_PREFIX);
+function removeScratch(root: string, scratch: string, identity: DirectoryIdentity): Promise<void> {
+	return removeOwnedDirectory(root, scratch, BUNDLED_SCRATCH_PREFIX, identity);
 }
 
 const GIT_DIRECTORY_PREFIX = "git-";
@@ -311,8 +330,10 @@ interface SealedGit {
  */
 async function withSealedGit(scratch: string, run: (git: SealedGit) => Promise<void>): Promise<void> {
 	let directory: string;
+	let identity: DirectoryIdentity;
 	try {
 		directory = await mkdtemp(join(scratch, GIT_DIRECTORY_PREFIX));
+		identity = await directoryIdentity(directory);
 	} catch (error) {
 		return fail("scratch-setup-failed", `could not create a private Git config directory in ${scratch}`, error);
 	}
@@ -337,7 +358,7 @@ async function withSealedGit(scratch: string, run: (git: SealedGit) => Promise<v
 		throw error;
 	} finally {
 		try {
-			await removeOwnedDirectory(scratch, directory, GIT_DIRECTORY_PREFIX);
+			await removeOwnedDirectory(scratch, directory, GIT_DIRECTORY_PREFIX, identity);
 		} catch (cleanup) {
 			// Deliberately replaces success with an explicit, safe outcome.
 			throw cleanupFailure(directory, cleanup, failed ? failure : undefined);
@@ -441,7 +462,7 @@ export async function withBundledStageOperations<T>(input: BundledStageOperation
 		if (released) return;
 		released = true;
 		try {
-			await removeScratch(root, paths.root);
+			await removeScratch(root, paths.root, paths.identity);
 		} catch (cleanup) {
 			throw cleanupFailure(paths.root, cleanup, earlier);
 		}

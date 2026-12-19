@@ -24,7 +24,17 @@ gslite --mode rpc
 
 ### Owned launcher (migration)
 
-The install above still uses the package manager's global shim. GSLite owns its launcher and versions so a broken upgrade can never replace a working install. Run the one-time migration to install the owned launcher and the latest release into `~/.gslite`:
+The install above still uses the package manager's global shim. GSLite owns its launcher and versions so a broken upgrade can never replace a working install.
+
+> **Note:** `v0.1.0` and earlier tags predate the owned launcher and have no
+> `gslite bundled-install`. The bootstrap for the migration below must come from a
+> ref that actually provides that command — `main` (once this feature has merged)
+> or the next release after `v0.1.0`. Install that ref first, then run the one-time
+> migration to install the owned launcher and the latest release into `~/.gslite`:
+
+```sh
+pnpm add -g "github:zhalker/gslite#main"
+```
 
 ```powershell
 gslite bundled-install
