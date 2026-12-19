@@ -769,7 +769,7 @@ test("run reports a synchronous spawn throw and a provisioning failure", async (
 function migrationFixture(failed = false) {
 	const questions: string[] = [], actions: string[] = [];
 	const core: MigrationFlowDeps = {
-		platform: "linux", env: {}, homeDir: userHome, packageRoot, scratch: resolve("/fixture-scratch"),
+		platform: "linux", env: {}, homeDir: userHome, stateHome: join(userHome, ".gslite"), packageRoot, scratch: resolve("/fixture-scratch"),
 		stdinIsTTY: true, stderrIsTTY: true, stderr: { write: () => {} },
 		prompt: async question => { questions.push(question); return "y"; },
 		runCommand: async () => assert.fail("no real commands"),

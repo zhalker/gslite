@@ -30,6 +30,8 @@ import { PATH_ENTRY_MANUAL_MESSAGE } from "./gslite-path-entry.mjs";
 
 
 
+
+
 export const OWNED_LAUNCHER_ENV = "GSLITE_OWNED_LAUNCHER";
 export const OWNED_LAUNCHER_SYMBOL = "gslite.owned-launcher/v1";
 
@@ -78,7 +80,7 @@ export async function runMigrationFlow(input                    , deps          
 	const say = (text        ) => { for (const line of text.split("\n")) deps.stderr.write(`gslite: ${line}\n`); };
 	const manualRemoval = (owner                                       ) => say(`Remove the old global @zhalker/gslite manually with: ${globalRemovalCommand(owner).display}`);
 	const save = (state                        )          => {
-		const result = deps.writeMigrationState(deps.homeDir, state);
+		const result = deps.writeMigrationState(deps.stateHome, state);
 		if (result.status === "failed") { say(`could not save migration state: ${result.reason}`); return false; }
 		return true;
 	};
@@ -103,7 +105,7 @@ export async function runMigrationFlow(input                    , deps          
 	try {
 		if (input.kind === "owned-run") {
 			if (!interactive || !input.ownedLauncher) return true;
-			const stored = deps.readMigrationState(deps.homeDir);
+			const stored = deps.readMigrationState(deps.stateHome);
 			if (stored.reason) say(stored.reason);
 			const pending = stored.status === "found" && !stored.state.removalDeclined ? stored.state.pendingRemoval : undefined;
 			if (pending?.owner !== "pnpm") return true;
@@ -127,7 +129,7 @@ export async function runMigrationFlow(input                    , deps          
 		else if (plan.kind === "registry" || plan.kind === "profile") {
 			const target = plan.kind === "registry" ? `HKCU\\${plan.key}\\${plan.name}` : plan.path;
 			if (parseYesNo(await deps.prompt(`Add ${input.binDir} to your PATH (${target})? [y/N]`))) {
-				const result = deps.applyPathEntry(plan, { home: deps.homeDir });
+				const result = deps.applyPathEntry(plan, { home: deps.stateHome });
 				if (result.status !== "unchanged") say(result.message);
 				pathReady = result.status !== "manual";
 			} else say(manualPath(plan, input, deps));
@@ -147,7 +149,7 @@ export async function runMigrationFlow(input                    , deps          
 		if (owner.status !== "found") return true;
 		const identity = { owner: owner.owner, packageRoot: owner.packageRoot };
 		if (input.kind !== "bundled-install") {
-			const stored = deps.readMigrationState(deps.homeDir);
+			const stored = deps.readMigrationState(deps.stateHome);
 			if (stored.reason) say(stored.reason);
 			if (stored.status === "found" && stored.state.removalDeclined) return true;
 		}

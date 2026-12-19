@@ -1687,7 +1687,7 @@ async function migrate(input: MigrationFlowInput, deps: GsliteDeps): Promise<boo
 	try {
 		return await deps.migration.withScratch(scratch => runMigrationFlow(input, {
 			...deps.migration!, scratch, platform: deps.platform, env: deps.env,
-			homeDir: deps.homeDir, packageRoot: deps.packageRoot, stderr: deps.stderr,
+			homeDir: deps.homeDir, stateHome: resolveGsliteHome(deps.env, deps.homeDir), packageRoot: deps.packageRoot, stderr: deps.stderr,
 		}));
 	} catch (error) {
 		deps.stderr.write(`gslite: could not prepare migration (${message(error)}); no global removal was requested\n`);

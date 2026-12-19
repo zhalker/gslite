@@ -13,7 +13,7 @@ function fixture(options: { plan?: PathEntryPlan; answers?: (string | undefined)
 	let state = options.state;
 	const answers = [...(options.answers ?? ["yes", "yes"])];
 	const deps: MigrationFlowDeps = {
-		platform: "linux", env: options.env ?? { PATH: "/owned/bin:/usr/bin" }, homeDir: "/user", packageRoot: "/global/gslite", scratch: "/scratch",
+		platform: "linux", env: options.env ?? { PATH: "/owned/bin:/usr/bin" }, homeDir: "/user", stateHome: "/user/.gslite", packageRoot: "/global/gslite", scratch: "/scratch",
 		stdinIsTTY: options.tty ?? true, stderrIsTTY: options.tty ?? true,
 		stderr: { write: text => { stderr.push(text); } },
 		prompt: async question => { questions.push(question); return answers.shift(); },
@@ -211,4 +211,15 @@ test("PATH apply failure never offers global removal", async () => {
 	const f = fixture({ plan: profile }); f.deps.applyPathEntry = () => { throw new Error("PATH receipt failed"); };
 	assert.equal(await f.run(), false); assert.deepEqual(f.questions, ["Add /owned/bin to your PATH (/user/.bashrc)? [y/N]"]);
 	assert.ok(!f.calls.includes("owner"));
+});
+
+test("migration state and PATH receipt live under the GSLite state home, never the user home", async () => {
+	const f = fixture({ plan: profile, owner: pnpm, answers: ["yes"] });
+	const homes: string[] = [];
+	f.deps.applyPathEntry = (_plan, options) => { homes.push(`apply:${options.home}`); return { status: "changed", message: PATH_ENTRY_CHANGED_MESSAGE, receipt: { schema: "gslite.path-entry/v1", kind: "profile", path: "/user/.bashrc", line: "x", created: true, identity: { dev: 1, ino: 1 } } }; };
+	f.deps.readMigrationState = home => { homes.push(`read:${home}`); return { status: "absent" }; };
+	f.deps.writeMigrationState = home => { homes.push(`write:${home}`); return { status: "written" }; };
+	await f.run();
+	assert.ok(homes.length > 0, "the flow touched state or receipt");
+	assert.deepEqual(homes.filter(entry => !entry.endsWith(":/user/.gslite")), []);
 });
