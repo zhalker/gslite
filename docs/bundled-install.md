@@ -1,8 +1,20 @@
 # Bundled install
 
-GSLite supports two installation paths: as a Pi package (`pi install`) and as the standalone global `gslite` command powered by pi-rust (see [Standalone GSLite](standalone.md)). The older bundled Gentle Shell that carried its own pinned Node, pnpm, Go, Pi and Engram in a private prefix is retired: its launcher, web and bundled installers, `gentle-shell update`, the main channel and the release distribution assets are gone, and nothing in this package creates a bundled prefix anymore.
+GSLite supports two installation paths: as a Pi package (`pi install`) and as the standalone `gslite` command powered by pi-rust (see [Standalone GSLite](standalone.md)).
 
-What remains is the code that recognizes a prefix such an install left behind, so a gentle-pi running from inside one keeps its state there instead of writing the user's. Outside such a prefix every rule below is off, and everything behaves as in an ordinary pnpm or npm install.
+## GSLite owned launcher
+
+The global npm/pnpm command is a bootstrap: the first non-linked session without a bundle installs and verifies the latest release under `<GSLITE_HOME>` (`~/.gslite` by default), then starts it. `gslite bundled-install` explicitly repeats that install. Once a bundle is selected, the bootstrap always delegates sessions (including `--link`), help, version and commands to it without changing PATH or removing anything just to delegate. `gslite upgrade [--channel release|main]` then upgrades the bundled home, not the global package.
+
+After the first-run install and `bundled-install`, an interactive terminal offers guided PATH configuration and removal of only the verified global `@zhalker/gslite`. Both stdin and stderr must be TTYs; CI, RPC/JSON and `-p/--print` never prompt, change PATH or remove anything, and the post-install flow prints manual instructions and the exact removal command when ownership is verified. Windows prepends the owned bin to the user Path in `HKCU\Environment`, preserving the registry kind; POSIX adds one marked line to the profile chosen from `$SHELL`. Open a new terminal afterward. Receipts and migration state are `<GSLITE_HOME>/gslite/path-entry.json` and `<GSLITE_HOME>/gslite/migration.json`.
+
+Questions use `[y/N]` (EOF/Ctrl+C = No). npm removal runs in the same migration; pnpm removal waits for the next interactive run started through the owned launcher, not the global shim, because deleting pnpm's running Windows `.cmd` shim breaks its exit code. A declined removal is remembered; `bundled-install` offers again. Failed removal keeps the bundled launcher and its PATH entry, prints the manual command and may leave the global package partially removed: `bundled-install` exits 1, but first run warns and still starts the verified session. Like [Gentle Shell](https://redirect.github.com/Gentleman-Programming/gentle-shell), there is no global-package rollback. See [Guided migration](standalone.md#guided-migration) for exact questions, messages and manual fallbacks.
+
+## Legacy Gentle Shell prefix
+
+The older bundled Gentle Shell that carried its own pinned Node, pnpm, Go, Pi and Engram in a private prefix is retired: its launcher, web and bundled installers, `gentle-shell update`, its main channel and release distribution assets are gone. GSLite's owned home above is separate; it does not create that legacy prefix.
+
+What remains is the code that recognizes a prefix such an install left behind, so a gentle-pi running from inside one keeps its state there instead of writing the user's. Outside such a prefix every legacy isolation rule below is off, and everything behaves as in an ordinary pnpm or npm install.
 
 ## Isolation from the user's Gentle AI
 
