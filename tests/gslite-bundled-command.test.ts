@@ -155,7 +155,7 @@ function fixtureVerifier(operations: BundledStageOperations, calls: string[]): B
 interface Trace {
 	order: string[];
 	adapterInputs: BundledStageOperationsInput[];
-	transactionInputs: { home: string; expectedVersion: string }[];
+	transactionInputs: { home: string; expectedVersion: string; kind?: string; gsliteCommit?: string; gentleAiCommit?: string }[];
 	operationCalls: string[];
 }
 
@@ -171,7 +171,7 @@ function traced(trace: Trace, options: { realVerify?: boolean; overrides?: Parti
 		},
 		installVersion: async (input) => {
 			trace.order.push("transaction");
-			trace.transactionInputs.push({ home: input.home, expectedVersion: input.expectedVersion });
+			trace.transactionInputs.push({ home: input.home, expectedVersion: input.expectedVersion, kind: input.kind, gsliteCommit: input.gsliteCommit, gentleAiCommit: input.gentleAiCommit });
 			return installBundledVersion(input);
 		},
 		...options.overrides,
@@ -326,7 +326,7 @@ test("release: resolves first, installs the launcher, then stages and activates 
 		assert.equal(trace.adapterInputs.length, 1);
 		assert.equal(trace.adapterInputs[0].spec, `@zhalker/gslite@${PIN}`);
 		assert.equal(trace.adapterInputs[0].expectedVersion, PIN);
-		assert.deepEqual(trace.transactionInputs, [{ home: fixture.home, expectedVersion: PIN }]);
+		assert.deepEqual(trace.transactionInputs, [{ home: fixture.home, expectedVersion: PIN, kind: "release", gsliteCommit: undefined, gentleAiCommit: undefined }]);
 		assert.deepEqual(trace.operationCalls, ["installPackage", "provisionGentleAi", "verifyGentleAi", "verifyGentleAi"]);
 
 		// The new version is selected; the launcher was already current, so it was not rewritten.
@@ -388,15 +388,15 @@ test("an absent home is created and installed into only after a valid release ta
 	});
 });
 
-test("an absent home is not created when main is refused as incomplete", async () => {
+test("an absent home is not created when the main channel lacks a runCommand", async () => {
 	await withAbsentHome(async (fixture) => {
 		const trace = newTrace();
 		const commands: BundledCommand[] = [];
-		await assert.rejects(runBundledInstall(baseInput(fixture, fakeFetch(mainRoutes()), fakeRunner(commands), traced(trace), "main")), rejectsWith("main-incomplete", (error) => {
+		await assert.rejects(runBundledInstall(baseInput(fixture, fakeFetch(mainRoutes()), fakeRunner(commands), traced(trace), "main")), rejectsWith("invalid-request", (error) => {
 			assert.equal(error.createdHome, undefined);
 			assert.deepEqual(error.leftovers, []);
 		}));
-		assert.deepEqual(trace.order, ["resolve"]);
+		assert.deepEqual(trace.order, []);
 		assert.deepEqual(commands, []);
 		await assert.rejects(lstat(fixture.home), { code: "ENOENT" });
 	});
@@ -498,23 +498,38 @@ test("a release target that fell back to the latest main commit fails closed bef
 	}
 });
 
-test("main is refused as incomplete before a launcher, stage or pointer is created", async () => {
-	for (const old of [true, false]) {
-		await withHome({ old }, async (fixture) => {
-			const before = await snapshot(fixture.home);
-			const trace = newTrace();
-			const commands: BundledCommand[] = [];
-			await assert.rejects(runBundledInstall(baseInput(fixture, fakeFetch(mainRoutes()), fakeRunner(commands), traced(trace), "main")), rejectsWith("main-incomplete", (error) => {
-				assert.match(error.message, /main/);
-				assert.match(error.message, /not (?:been )?installed|nothing was (?:changed|installed)/i);
-				assert.deepEqual(error.leftovers, []);
-			}));
-			assert.deepEqual(trace.order, ["resolve"]);
-			assert.deepEqual(commands, []);
-			assert.deepEqual(await snapshot(fixture.home), before);
-			if (!old) assert.deepEqual(await readdir(fixture.home), []);
+test("main is accepted and threads kind, commits and platform into the stage and transaction", async () => {
+	await withHome({ old: false }, async (fixture) => {
+		const trace = newTrace();
+		const commands: BundledCommand[] = [];
+		const runCommand = async () => ({ code: 0, stdout: "", stderr: "" });
+		const dependencies = traced(trace, {
+			overrides: {
+				withStageOperations: async (input, use) => {
+					trace.order.push("stage");
+					trace.adapterInputs.push(input);
+					return use({ kind: "main", installPackage: async () => {}, provisionGentleAi: async () => {}, buildGentleAiMain: async () => "/built", verifyGentleAi: async () => "/built" });
+				},
+				installVersion: async (input) => {
+					trace.order.push("transaction");
+					trace.transactionInputs.push({ home: input.home, expectedVersion: input.expectedVersion, kind: input.kind, gsliteCommit: input.gsliteCommit, gentleAiCommit: input.gentleAiCommit });
+					return { id: "x", version: PIN, directory: join(fixture.home, "gslite", "versions", "x"), payload: "payload", packageRoot: "packageRoot", gentleAiBinary: "/built", cleanupIssues: [] };
+				},
+			},
 		});
-	}
+		const input = baseInput(fixture, fakeFetch(mainRoutes()), fakeRunner(commands), dependencies, "main");
+		input.runCommand = runCommand;
+		const result = await runBundledInstall(input);
+		assert.equal(result.target.channel, "main");
+		assert.equal(result.target.gentleAiCommit, GENTLE_COMMIT);
+		assert.equal(result.target.gsliteCommit, MAIN_COMMIT);
+		assert.equal(trace.adapterInputs.length, 1);
+		assert.equal(trace.adapterInputs[0].kind, "main");
+		assert.equal(trace.adapterInputs[0].gentleAiCommit, GENTLE_COMMIT);
+		assert.equal(trace.adapterInputs[0].home, fixture.home);
+		assert.equal(trace.adapterInputs[0].runCommand, runCommand);
+		assert.deepEqual(trace.transactionInputs, [{ home: fixture.home, expectedVersion: PIN, kind: "main", gsliteCommit: MAIN_COMMIT, gentleAiCommit: GENTLE_COMMIT }]);
+	});
 });
 
 test("a target marked incomplete is refused even when it claims the release channel", async () => {

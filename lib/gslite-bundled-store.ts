@@ -2,13 +2,67 @@ import { randomBytes } from "node:crypto";
 import { lstat, open, readFile, rename, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
-const POINTER_SCHEMA = "gslite.bundled-current/v1";
+const POINTER_SCHEMA_V1 = "gslite.bundled-current/v1";
+const POINTER_SCHEMA_V2 = "gslite.bundled-current/v2";
 const LOCK_SCHEMA = "gslite.bundled-activation-lock/v1";
 const VERSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const COMMIT = /^[0-9a-f]{40}$/;
 
 function versionId(value: unknown): string {
 	if (typeof value !== "string" || !VERSION_ID.test(value)) throw new Error("invalid bundled version identifier");
 	return value;
+}
+
+/** The pointer a version store selects: v2 records the channel (and the immutable main commits), v1 is implicit release. */
+export type BundledPointerChannel = "release" | "main";
+
+export interface BundledPointer {
+	readonly channel: BundledPointerChannel;
+	readonly version: string;
+	readonly gsliteCommit?: string;
+	readonly gentleAiCommit?: string;
+}
+
+function message(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** The exact pointer JSON record, validated: main requires both commits to be 40-hex. */
+function pointerRecord(pointer: BundledPointer): Record<string, string> {
+	if (pointer.channel === "release") {
+		return { schema: POINTER_SCHEMA_V2, version: pointer.version, channel: "release" };
+	}
+	if (typeof pointer.gsliteCommit !== "string" || !COMMIT.test(pointer.gsliteCommit) || typeof pointer.gentleAiCommit !== "string" || !COMMIT.test(pointer.gentleAiCommit)) {
+		throw new Error("a main bundled pointer must record 40-hex gsliteCommit and gentleAiCommit");
+	}
+	return { schema: POINTER_SCHEMA_V2, version: pointer.version, channel: "main", gsliteCommit: pointer.gsliteCommit, gentleAiCommit: pointer.gentleAiCommit };
+}
+
+/** Accepts v1 (implicit release) and v2 (explicit channel); anything else fails closed. */
+function parsePointer(value: unknown, origin: string): BundledPointer {
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid bundled current pointer");
+	const record = value as Record<string, unknown>;
+	const schema = record.schema;
+	const version = record.version;
+	if (typeof version !== "string") throw new Error(`invalid bundled current pointer: ${origin}`);
+	if (schema === POINTER_SCHEMA_V1) {
+		if (Object.keys(record).sort().join(",") !== "schema,version") throw new Error(`invalid bundled current pointer: ${origin}`);
+		return { channel: "release", version };
+	}
+	if (schema === POINTER_SCHEMA_V2) {
+		if (record.channel === "release" && Object.keys(record).sort().join(",") === "channel,schema,version") {
+			return { channel: "release", version };
+		}
+		if (
+			record.channel === "main"
+			&& Object.keys(record).sort().join(",") === "channel,gentleAiCommit,gsliteCommit,schema,version"
+			&& typeof record.gsliteCommit === "string" && COMMIT.test(record.gsliteCommit)
+			&& typeof record.gentleAiCommit === "string" && COMMIT.test(record.gentleAiCommit)
+		) {
+			return { channel: "main", version, gsliteCommit: record.gsliteCommit, gentleAiCommit: record.gentleAiCommit };
+		}
+	}
+	throw new Error(`invalid bundled current pointer: ${origin}`);
 }
 
 function storePaths(home: string, id: string) {
@@ -55,10 +109,8 @@ export async function resolveBundledVersion(home: string): Promise<string | unde
 	} catch {
 		throw new Error("invalid bundled current pointer");
 	}
-	if (!value || typeof value !== "object" || Array.isArray(value) || (value as Record<string, unknown>).schema !== POINTER_SCHEMA) {
-		throw new Error("invalid bundled current pointer");
-	}
-	return validateVersionPath(home, versionId((value as Record<string, unknown>).version));
+	const parsed = parsePointer(value, pointer);
+	return validateVersionPath(home, versionId(parsed.version));
 }
 
 export interface BundledActivationResult {
@@ -116,12 +168,13 @@ async function removeTemporary(temporary: string): Promise<string | undefined> {
 	}
 }
 
-async function writePointer(paths: ReturnType<typeof storePaths>, id: string): Promise<void> {
+async function writePointer(paths: ReturnType<typeof storePaths>, pointer: BundledPointer): Promise<void> {
 	const temporary = join(paths.store, `.current-${process.pid}-${randomBytes(8).toString("hex")}.tmp`);
+	const record = pointerRecord(pointer);
 	try {
 		const file = await open(temporary, "wx", 0o600);
 		try {
-			await file.writeFile(`${JSON.stringify({ schema: POINTER_SCHEMA, version: id })}\n`, "utf8");
+			await file.writeFile(`${JSON.stringify(record)}\n`, "utf8");
 			await file.sync();
 		} finally {
 			await file.close();
@@ -178,22 +231,41 @@ async function releaseActivationLock(lock: string, content: string): Promise<str
  * switch survives power loss (the directory entry is not synced and platforms differ).
  *
  * Errors: any failure before the rename rejects and leaves the previous pointer selected. Once the
- * rename has succeeded the activation resolves; cleanup problems after that point are returned in
- * `cleanupIssues` instead of being reported as a failed activation.
+ * rename has succeeded the activation resolves; the optional `reconcile` callback and the lock
+ * release run still under the lock, and any problem after the rename is returned in
+ * `cleanupIssues` instead of being reported as a failed activation (pointer-first commit).
  */
+export interface BundledActivationOptions {
+	channel?: BundledPointerChannel;
+	gsliteCommit?: string;
+	gentleAiCommit?: string;
+	/** Runs before the pointer rename, still under the activation lock; a throw aborts the switch and leaves the previous pointer selected. */
+	preflight?: () => Promise<void>;
+	/** Runs after the pointer rename, still under the activation lock; failures are reported, never thrown. */
+	reconcile?: () => Promise<string[] | void>;
+}
+
 export async function activateBundledVersion(
 	home: string,
 	id: string,
 	verify: (directory: string) => Promise<void>,
+	options?: BundledActivationOptions,
 ): Promise<BundledActivationResult> {
 	const paths = storePaths(home, id);
 	await requireDirectory(paths.store);
+	const channel = options?.channel ?? "release";
+	const pointer: BundledPointer = channel === "main"
+		? { channel: "main", version: id, gsliteCommit: options?.gsliteCommit, gentleAiCommit: options?.gentleAiCommit }
+		: { channel: "release", version: id };
+	// Validate the pointer record before the lock is taken, so a malformed main pointer never leaves a lock behind.
+	pointerRecord(pointer);
 	const lockContent = await acquireActivationLock(paths.lock);
 	try {
 		await validateVersionPath(home, id);
 		await verify(paths.version);
 		await validateVersionPath(home, id);
-		await writePointer(paths, id);
+		await options?.preflight?.();
+		await writePointer(paths, pointer);
 	} catch (error) {
 		// The rename was not reached or did not succeed: the previous pointer is still selected.
 		const issue = await releaseActivationLock(paths.lock, lockContent);
@@ -201,6 +273,16 @@ export async function activateBundledVersion(
 		throw error;
 	}
 	// The pointer is switched; from here on problems are reported, never thrown.
+	const cleanupIssues: string[] = [];
+	if (options?.reconcile) {
+		try {
+			const issues = await options.reconcile();
+			if (issues) cleanupIssues.push(...issues);
+		} catch (error) {
+			cleanupIssues.push(`dev-binary reconcile failed after activation: ${message(error)}`);
+		}
+	}
 	const issue = await releaseActivationLock(paths.lock, lockContent);
-	return { directory: paths.version, cleanupIssues: issue ? [issue] : [] };
+	if (issue) cleanupIssues.push(issue);
+	return { directory: paths.version, cleanupIssues };
 }

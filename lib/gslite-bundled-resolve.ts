@@ -49,10 +49,10 @@ import {
  * - GitHub main fallback: the main commit, then package.json at that commit.
  *
  * Main channel: the GSLite and Gentle AI main commits are resolved separately and
- * the GSLite manifest is read at the GSLite commit. The result is explicitly
- * `status: "incomplete"` with `gentleAiBuild: "not-implemented"`: a main upgrade
- * must not be staged or activated from it until the Gentle AI main build is
- * implemented in the bundled path.
+ * the GSLite manifest is read at the GSLite commit. Both commits are immutable
+ * 40-hex SHAs, and `expectedVersion` is the exact package.json version at the
+ * GSLite commit. The result is activatable once the bundled path builds and
+ * verifies Gentle AI main; no release Gentle AI is ever substituted for it.
  *
  * Limits (no stronger claim is made):
  * - No cryptographic authentication of any source. Trust in these answers is the
@@ -123,9 +123,6 @@ export interface BundledMainTarget {
 	readonly expectedVersion: string;
 	readonly gsliteCommit: string;
 	readonly gentleAiCommit: string;
-	/** Never activatable as is: the Gentle AI main build is not implemented in the bundled path. */
-	readonly status: "incomplete";
-	readonly gentleAiBuild: "not-implemented";
 }
 
 export type BundledTarget = BundledReleaseTarget | BundledMainTarget;
@@ -399,7 +396,7 @@ async function mainCommit(session: RequestSession, repository: string): Promise<
 	}
 }
 
-/** Main-channel metadata only; the result is incomplete and must not be activated (see the module comment). */
+/** Main-channel metadata: immutable commits and the exact GSLite manifest version at the GSLite commit. */
 export async function resolveBundledMainTarget(fetch: BundledFetch): Promise<BundledMainTarget> {
 	requireFetch(fetch);
 	const session = new RequestSession(fetch);
@@ -407,7 +404,7 @@ export async function resolveBundledMainTarget(fetch: BundledFetch): Promise<Bun
 	const gentleAiCommit = await mainCommit(session, GENTLE_AI_REPOSITORY);
 	const version = await commitManifestVersion(session, gsliteCommit);
 	const spec = candidateSpec(`github:${GSLITE_REPOSITORY}#${gsliteCommit}`, version);
-	return Object.freeze({ channel: "main", source: "github-main", spec, expectedVersion: version, gsliteCommit, gentleAiCommit, status: "incomplete", gentleAiBuild: "not-implemented" });
+	return Object.freeze({ channel: "main", source: "github-main", spec, expectedVersion: version, gsliteCommit, gentleAiCommit });
 }
 
 export async function resolveBundledTarget(input: { channel: "release" | "main"; fetch: BundledFetch }): Promise<BundledTarget> {

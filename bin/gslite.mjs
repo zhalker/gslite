@@ -369,6 +369,26 @@ async function bundledFetch(url, headers) {
 // timeout enforced by execFile.
 const bundledRunner = createExecFileRunner(promisify(execFile));
 
+// The main channel's Go build needs a stdout/stderr-capturing runner (the bundled
+// runner discards output): resolves { code, stdout, stderr } for a completed run and
+// rejects only when the process could not be spawned.
+function mainRunCommand(command, args, options) {
+	return promisify(execFile)(command, [...args], {
+		cwd: options.cwd,
+		env: options.env,
+		shell: false,
+		windowsHide: true,
+		timeout: options.timeoutMs,
+		maxBuffer: 64 * 1024 * 1024,
+	}).then(
+		({ stdout, stderr }) => ({ code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") }),
+		(error) => {
+			if (typeof error.code === "number") return { code: error.code, stdout: String(error.stdout ?? ""), stderr: String(error.stderr ?? "") };
+			throw error;
+		},
+	);
+}
+
 // npm runs as `node <npm-cli.js>`. It is looked up next to the running Node;
 // when it is absent the install fails closed with a precise message rather than
 // inferring some other npm on the machine.
@@ -399,16 +419,21 @@ async function bundledInstall(home, channel) {
 		npm: { file: process.execPath, args: [resolveNpmCliJs()] },
 		scratchRoot: tmpdir(),
 		env: process.env,
+		platform: process.platform,
+		runCommand: mainRunCommand,
+		log: logProgress,
 	});
 	const launcher = result.launcher;
+	const target = result.target;
 	return {
-		channel: "release",
-		spec: result.target.spec,
-		version: result.target.expectedVersion,
+		channel: target.channel,
+		spec: target.spec,
+		version: target.expectedVersion,
 		binDir: launcher.binDir,
 		launcherPath: process.platform === "win32" ? launcher.windowsWrapper : launcher.posixWrapper,
 		cleanupIssues: result.cleanupIssues,
 		createdHome: result.createdHome,
+		...(target.channel === "main" ? { gsliteCommit: target.gsliteCommit, gentleAiCommit: target.gentleAiCommit } : {}),
 	};
 }
 

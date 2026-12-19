@@ -673,3 +673,97 @@ test("a SIGINT sent to the launcher without a terminal is forwarded to the child
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+const GSLITE_MAIN_COMMIT = "e".repeat(40);
+const GENTLE_AI_MAIN_COMMIT = "f".repeat(40);
+
+async function mainBinary(home: string, commit: string): Promise<string> {
+	const binary = join(home, "main", "gentle-ai", commit, process.platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
+	await mkdir(dirname(binary), { recursive: true });
+	await writeFile(binary, "main binary");
+	if (process.platform !== "win32") await chmod(binary, 0o755);
+	return binary;
+}
+
+function selectMain(home: string): Promise<void> {
+	return writeFile(join(home, "gslite", "current.json"), `${JSON.stringify({ schema: "gslite.bundled-current/v2", version: "v1", channel: "main", gsliteCommit: GSLITE_MAIN_COMMIT, gentleAiCommit: GENTLE_AI_MAIN_COMMIT })}\n`);
+}
+
+test("the dispatcher repairs the main dev-binary registration before launching", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		await installBundledLauncher({ home });
+		const binary = await mainBinary(home, GENTLE_AI_MAIN_COMMIT);
+		await selectMain(home);
+		const result = dispatch(root, home, ["--exit", "0"]);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(JSON.parse(result.stdout).label, "v1");
+		const registration = JSON.parse(await readFile(join(home, "gentle-ai", "dev-binary.json"), "utf8"));
+		assert.deepEqual(registration, { schema: "gentle-pi.dev-binary/v1", path: binary });
+		await assert.rejects(lstat(join(home, "gslite", "activation.lock")), { code: "ENOENT" });
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a main selection whose binary is missing refuses to start without a release fallback", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		await installBundledLauncher({ home });
+		await selectMain(home);
+		assertRefused(dispatch(root, home), /main Gentle AI binary is missing or invalid/);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a main selection with a foreign dev-binary registration refuses to start and never overwrites it", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		await installBundledLauncher({ home });
+		await mainBinary(home, GENTLE_AI_MAIN_COMMIT);
+		await mkdir(join(home, "gentle-ai"), { recursive: true });
+		const foreign = `${JSON.stringify({ schema: "gentle-pi.dev-binary/v1", path: join(home, "user", "gentle-ai") })}\n`;
+		await writeFile(join(home, "gentle-ai", "dev-binary.json"), foreign);
+		await selectMain(home);
+		assertRefused(dispatch(root, home), /not owned by the main channel/);
+		assert.equal(await readFile(join(home, "gentle-ai", "dev-binary.json"), "utf8"), foreign);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a main selection with a malformed dev-binary registration refuses to start and never overwrites it", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		await installBundledLauncher({ home });
+		await mainBinary(home, GENTLE_AI_MAIN_COMMIT);
+		await mkdir(join(home, "gentle-ai"), { recursive: true });
+		const malformed = "not json\n";
+		await writeFile(join(home, "gentle-ai", "dev-binary.json"), malformed);
+		await selectMain(home);
+		assertRefused(dispatch(root, home), /not a valid main-channel registration/);
+		assert.equal(await readFile(join(home, "gentle-ai", "dev-binary.json"), "utf8"), malformed);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a main reconcile fails closed while the activation lock is held", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		await installBundledLauncher({ home });
+		await mainBinary(home, GENTLE_AI_MAIN_COMMIT);
+		await selectMain(home);
+		await writeFile(join(home, "gslite", "activation.lock"), "held by another activation");
+		assertRefused(dispatch(root, home), /activation lock is held/);
+		assert.equal(await readFile(join(home, "gslite", "activation.lock"), "utf8"), "held by another activation");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});

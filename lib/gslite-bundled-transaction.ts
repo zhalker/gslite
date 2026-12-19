@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
-import { lstat, mkdir, readdir, readFile, realpath, rename, rmdir } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
-import { GSLITE_PACKAGE_NAME, prepareBundledCandidate, type BundledStageOperations, type PreparedBundledCandidate } from "./gslite-bundled-install.ts";
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { GSLITE_PACKAGE_NAME, mainGentleAiBinaryPath, prepareBundledCandidate, verifyMainGentleAiBinary, type BundledStageOperations, type PreparedBundledCandidate } from "./gslite-bundled-install.ts";
 import { activateBundledVersion, type BundledActivationResult } from "./gslite-bundled-store.ts";
 
 /**
@@ -101,6 +101,8 @@ export interface BundledTransactionResult {
 
 /** Mirrors the store's version identifier rule so an unusable id fails before any write. */
 const VERSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const COMMIT = /^[0-9a-f]{40}$/;
+const DEV_BINARY_SCHEMA = "gentle-pi.dev-binary/v1";
 const CANDIDATE_ENTRY = ["node_modules", "@zhalker", "gslite"];
 /**
  * The path the stable launcher (lib/gslite-bundled-launcher.ts, `ENTRY`) runs inside
@@ -215,21 +217,132 @@ function assertLauncherEntry(home: string, id: string): void {
 
 function consistentCandidate(prepared: PreparedBundledCandidate, realStage: string, expectedVersion: string): { packagePath: string; binaryPath: string } {
 	const packagePath = relative(realStage, prepared.packageRoot);
+	if (prepared.stage !== realStage || prepared.version !== expectedVersion || !within(prepared.packageRoot, realStage)) {
+		throw new Error("prepared candidate paths or version are inconsistent with this stage");
+	}
+	if (prepared.gentleAiKind === "main-build") return { packagePath, binaryPath: "" };
 	const binaryPath = relative(prepared.packageRoot, prepared.gentleAiBinary);
-	if (prepared.stage !== realStage || prepared.version !== expectedVersion || !within(prepared.packageRoot, realStage) || !within(prepared.gentleAiBinary, prepared.packageRoot)) {
+	if (!within(prepared.gentleAiBinary, prepared.packageRoot)) {
 		throw new Error("prepared candidate paths or version are inconsistent with this stage");
 	}
 	return { packagePath, binaryPath };
+}
+
+function registrationPath(home: string): string {
+	return join(home, "gentle-ai", "dev-binary.json");
+}
+
+function isInsideMain(home: string, path: string): boolean {
+	const root = join(home, "main", "gentle-ai");
+	const value = relative(root, path);
+	return value !== "" && value !== ".." && !value.startsWith(`..${sep}`) && !isAbsolute(value);
+}
+
+async function readRegistration(path: string): Promise<string | undefined> {
+	try {
+		return await readFile(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+/** A valid dev-binary registration, or undefined for a missing/malformed/foreign document. */
+function parseRegistration(text: string): { path: string } | undefined {
+	let value: unknown;
+	try {
+		value = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (Object.keys(record).sort().join(",") !== "path,schema" || record.schema !== DEV_BINARY_SCHEMA) return undefined;
+	if (typeof record.path !== "string" || record.path.length === 0) return undefined;
+	return { path: record.path };
+}
+
+/** Atomic write: a temp file beside the target, synced, then renamed over it. */
+async function writeRegistrationAtomic(path: string, content: string): Promise<void> {
+	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+	const temporary = `${path}.${process.pid}-${randomBytes(8).toString("hex")}.tmp`;
+	try {
+		const file = await open(temporary, "wx", 0o600);
+		try {
+			await file.writeFile(content, "utf8");
+			await file.sync();
+		} finally {
+			await file.close();
+		}
+	} catch (error) {
+		await rm(temporary, { force: true }).catch(() => undefined);
+		throw error;
+	}
+	try {
+		await rename(temporary, path);
+	} catch (error) {
+		await rm(temporary, { force: true }).catch(() => undefined);
+		throw error;
+	}
+}
+
+/** main preflight: refuse before the pointer switches when a foreign/malformed dev-binary registration exists. */
+async function assertMainRegistrationActivatable(home: string): Promise<void> {
+	const path = registrationPath(home);
+	const text = await readRegistration(path);
+	if (text === undefined) return;
+	const registered = parseRegistration(text);
+	if (!registered || !isInsideMain(home, registered.path)) {
+		throw new Error(`a dev-binary registration at ${path} already exists and is not owned by the main channel (points to ${JSON.stringify(registered?.path ?? null)}); remove it or use the release channel. Nothing was changed.`);
+	}
+}
+
+/** main: register the built binary, failing closed on a foreign registration (never overwritten). */
+async function reconcileMain(home: string, binaryPath: string): Promise<string[]> {
+	const path = registrationPath(home);
+	const text = await readRegistration(path);
+	if (text !== undefined) {
+		const registered = parseRegistration(text);
+		if (!registered || !isInsideMain(home, registered.path)) {
+			return [`a dev-binary registration at ${path} already exists and is not owned by the main channel (points to ${JSON.stringify(registered?.path ?? null)}); it was left untouched and not overwritten`];
+		}
+	}
+	try {
+		await writeRegistrationAtomic(path, `${JSON.stringify({ schema: DEV_BINARY_SCHEMA, path: binaryPath })}\n`);
+		return [];
+	} catch (error) {
+		return [`dev-binary registration was not written: ${path}: ${message(error)}`];
+	}
+}
+
+/** release: remove the registration only when it points inside `<home>/main/gentle-ai` (ours). */
+async function reconcileRelease(home: string): Promise<string[]> {
+	const path = registrationPath(home);
+	const text = await readRegistration(path);
+	if (text === undefined) return [];
+	const registered = parseRegistration(text);
+	if (!registered || !isInsideMain(home, registered.path)) return [];
+	try {
+		await unlink(path);
+		return [];
+	} catch (error) {
+		return [`dev-binary registration was not removed: ${path}: ${message(error)}`];
+	}
 }
 
 /**
  * Prepare, publish, verify and activate one GSLite bundled version. See the module
  * documentation for the order, failure guarantees, trust contract and limits.
  */
-export async function installBundledVersion(input: { home: string; expectedVersion: string; operations: BundledStageOperations }): Promise<BundledTransactionResult> {
+export async function installBundledVersion(input: { home: string; expectedVersion: string; operations: BundledStageOperations; kind?: "release" | "main"; gsliteCommit?: string; gentleAiCommit?: string; platform?: string }): Promise<BundledTransactionResult> {
 	const { home, expectedVersion, operations } = input;
+	const kind = input.kind ?? "release";
+	const platform = input.platform ?? process.platform;
 	if (typeof home !== "string" || !isAbsolute(home)) fail("invalid-request", "bundled home must be an absolute path");
 	if (typeof expectedVersion !== "string" || expectedVersion === "") fail("invalid-request", "an exact expected GSLite version is required");
+	if (kind === "main" && (typeof input.gsliteCommit !== "string" || !COMMIT.test(input.gsliteCommit) || typeof input.gentleAiCommit !== "string" || !COMMIT.test(input.gentleAiCommit))) {
+		fail("invalid-request", "the main channel requires 40-hex gsliteCommit and gentleAiCommit");
+	}
 	const id = `${expectedVersion.replaceAll("+", "_")}-${randomBytes(8).toString("hex")}`;
 	if (!VERSION_ID.test(id)) fail("invalid-request", `expected version cannot name a bundled version: ${JSON.stringify(expectedVersion)}`);
 	try {
@@ -287,7 +400,7 @@ export async function installBundledVersion(input: { home: string; expectedVersi
 
 	const realPayload = join(realVersions, id, "payload");
 	const packageRoot = join(realPayload, relativePaths.packagePath);
-	const gentleAiBinary = join(packageRoot, relativePaths.binaryPath);
+	const gentleAiBinary = prepared.gentleAiKind === "main-build" ? prepared.gentleAiBinary : join(packageRoot, relativePaths.binaryPath);
 	let verified = false;
 	const verifyPublished = async (selected: string): Promise<void> => {
 		if (selected !== directory) throw new Error(`activation selected an unexpected directory: ${selected}`);
@@ -316,10 +429,21 @@ export async function installBundledVersion(input: { home: string; expectedVersi
 		const reported = await operations.verifyGentleAi({ stage: realPayload, packageRoot });
 		// Again after the trusted callback, the last step before the store switches the pointer.
 		assertLauncherEntry(home, id);
-		if (typeof reported !== "string" || !isAbsolute(reported) || await realpath(reported) !== gentleAiBinary) {
-			throw new Error(`Gentle AI verification at the published path did not report ${gentleAiBinary}`);
+		if (prepared.gentleAiKind === "main-build") {
+			const expectedMain = mainGentleAiBinaryPath(home, prepared.gentleAiCommit as string, platform);
+			if (typeof reported !== "string" || reported !== expectedMain) {
+				throw new Error(`Gentle AI verification at the published path did not report ${expectedMain}`);
+			}
+			const verifiedMain = await verifyMainGentleAiBinary({ home, commit: prepared.gentleAiCommit as string, platform, packageRoot });
+			if (verifiedMain.sha256 !== prepared.gentleAiBinarySha256) {
+				throw new Error("the published Gentle AI main binary does not match the built sha256");
+			}
+		} else {
+			if (typeof reported !== "string" || !isAbsolute(reported) || await realpath(reported) !== gentleAiBinary) {
+				throw new Error(`Gentle AI verification at the published path did not report ${gentleAiBinary}`);
+			}
+			await confinedRegularFile(packageRoot, relativePaths.binaryPath);
 		}
-		await confinedRegularFile(packageRoot, relativePaths.binaryPath);
 		verified = true;
 	};
 
@@ -329,6 +453,11 @@ export async function installBundledVersion(input: { home: string; expectedVersi
 		activation = await activateBundledVersion(home, id, async (selected) => {
 			verifying = true;
 			await verifyPublished(selected);
+		}, {
+			channel: kind,
+			...(kind === "main" ? { gsliteCommit: input.gsliteCommit, gentleAiCommit: input.gentleAiCommit } : {}),
+			preflight: async () => { if (kind === "main") await assertMainRegistrationActivatable(home); },
+			reconcile: async () => (kind === "main" ? reconcileMain(home, gentleAiBinary) : reconcileRelease(home)),
 		});
 	} catch (error) {
 		const code = verifying && !verified ? "verify-failed" : "activation-failed";

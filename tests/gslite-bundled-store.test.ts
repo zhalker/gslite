@@ -126,3 +126,55 @@ test("invalid version identifiers do not change the active version", async () =>
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+const COMMIT = "c".repeat(40);
+
+test("a main activation writes a v2 pointer with the immutable commits", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gslite-store-test-"));
+	try {
+		await mkdir(join(home, "gslite", "versions", "new"), { recursive: true });
+		await writeFile(join(home, "gslite", "versions", "new", "marker"), "new");
+		const gsliteCommit = COMMIT;
+		const gentleAiCommit = "d".repeat(40);
+		await activateBundledVersion(home, "new", async () => {}, { channel: "main", gsliteCommit, gentleAiCommit });
+		const pointer = JSON.parse(await readFile(join(home, "gslite", "current.json"), "utf8"));
+		assert.deepEqual(pointer, { schema: "gslite.bundled-current/v2", version: "new", channel: "main", gsliteCommit, gentleAiCommit });
+		assert.equal(await resolveBundledVersion(home), join(home, "gslite", "versions", "new"));
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a v1 pointer is accepted as an implicit release selection", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gslite-store-test-"));
+	try {
+		await mkdir(join(home, "gslite", "versions", "old"), { recursive: true });
+		await writeFile(join(home, "gslite", "current.json"), '{"schema":"gslite.bundled-current/v1","version":"old"}\n');
+		assert.equal(await resolveBundledVersion(home), join(home, "gslite", "versions", "old"));
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("the reconcile callback runs under the lock after the pointer switch and its failure is reported", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gslite-store-test-"));
+	try {
+		await mkdir(join(home, "gslite", "versions", "old"), { recursive: true });
+		await mkdir(join(home, "gslite", "versions", "new"), { recursive: true });
+		await activateBundledVersion(home, "old", async () => {});
+		const order: string[] = [];
+		const result = await activateBundledVersion(home, "new", async () => { order.push("verify"); }, {
+			reconcile: async () => {
+				order.push("reconcile");
+				assert.ok(await readFile(lockPath(home)).then(() => true, () => false), "the lock is still held during reconcile");
+				return ["reconcile issue"];
+			},
+		});
+		assert.deepEqual(order, ["verify", "reconcile"]);
+		assert.deepEqual(result.cleanupIssues, ["reconcile issue"]);
+		assert.equal(await resolveBundledVersion(home), join(home, "gslite", "versions", "new"));
+		await assert.rejects(readFile(lockPath(home)), { code: "ENOENT" });
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});

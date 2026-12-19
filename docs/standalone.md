@@ -147,14 +147,14 @@ The launcher resolves the release, downloads the archive for the current platfor
 ```powershell
 gslite upgrade                    # release channel (default)
 gslite upgrade --channel release
-gslite upgrade --channel main     # not supported yet; fails closed
+gslite upgrade --channel main     # GSLite main + Gentle AI main from source (needs Go)
 ```
 
 A failed upgrade never replaces the previously selected version: the whole candidate is installed into a private stage, its package identity, dependencies and package-local Gentle AI are verified against the running installation's trusted resolver, and only then is it published and selected under the store's activation lock. A failure before the selection leaves the previous version and pointer untouched.
 
 **Release channel.** GSLite resolves the latest published version from the npm registry (`@zhalker/gslite`, exact stable `x.y.z` only). When npm is unavailable or has no stable version, it falls back to the latest GitHub release tag (an immutable `github:zhalker/gslite#<commit>`). It never falls back to the `main` branch: when there is no release, the command fails closed without changing anything. The candidate is fetched with the npm-cli.js bundled with the running Node into an isolated stage with empty user/global npm config, sealed Git config and no inherited credentials; the release pin is never substituted for a `main` build.
 
-**Main channel.** `gslite upgrade --channel main` is not supported yet: the bundled path does not implement the Gentle AI `main` build, so the command fails closed with an error that the `main` target is incomplete and nothing was installed or changed, instead of silently installing the release or a `main` build. Run `gslite bundled-install` first (see Install from Git) to move to the owned launcher; until then the old global `gslite upgrade` is unsafe.
+**Main channel.** `gslite upgrade --channel main` installs GSLite `main` at its immutable main commit and builds Gentle AI `main` from source at its own immutable main commit (needs Go 1.25.10 or newer on `PATH`). The built binary is registered as the GSLite-isolated dev binary and the version is selected only after both are verified; there is no release Gentle AI fallback, so a missing Go, a failed build or a verification mismatch leaves the previous version and pointer untouched.
 
 ## Extensions
 

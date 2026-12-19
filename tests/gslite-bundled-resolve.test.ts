@@ -349,8 +349,6 @@ test("main resolves the GSLite and Gentle AI main commits separately and pins th
 		expectedVersion: "0.3.0-dev.1",
 		gsliteCommit: MAIN_COMMIT,
 		gentleAiCommit: GENTLE_COMMIT,
-		status: "incomplete",
-		gentleAiBuild: "not-implemented",
 	});
 	assert.equal(validateCandidateSpec(target.spec, target.expectedVersion), target.spec);
 	assert.ok(Object.isFrozen(target));
