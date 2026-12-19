@@ -1006,6 +1006,8 @@ export function helpText(version        , piRustVersion        )         {
 		"",
 		"Usage:",
 		"  gslite [pi arguments...]   start a session; every argument passes through to pi-rust",
+		"      the first session without a bundled install installs the latest",
+		"      GSLite release into <home>, then starts it there; --link never does",
 		"  gslite --link [pi arguments...]        use your Pi agent home (~/.pi/agent), e.g. --link --session <id-or-path>",
 		"  gslite --isolated [pi arguments...]    use the GSLite agent home <home>/agent (default)",
 		"  gslite --home <dir> [pi arguments...]  use an absolute agent home directory",
@@ -1018,9 +1020,9 @@ export function helpText(version        , piRustVersion        )         {
 		"  gslite update [version]    install the latest (or chosen) pi-rust release",
 		"  gslite extensions ...      list/install/remove/enable/disable extensions",
 		"  gslite update --extensions update installed extensions",
-		"  gslite bundled-install     install the bundled launcher and the latest GSLite",
-		"      release into <home> once, then print the owned launcher and how to put its",
-		"      bin directory before pnpm (nothing is written to PATH)",
+		"  gslite bundled-install     explicitly (re)install the bundled launcher and the latest",
+		"      GSLite release into <home> (a re-run or migration), then print the owned",
+		"      launcher and how to put its bin directory before pnpm (nothing is written to PATH)",
 		"  gslite upgrade [--channel release|main]",
 		"      upgrade GSLite in the bundled home; release reinstalls the latest published",
 		"      GSLite (npm, else the GitHub release); main installs GSLite main and builds",
@@ -1211,11 +1213,19 @@ export function spawnPiRustChild(
 
 
 
+
+
+
+
+
+
+
+
 function message(error         )         {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function waitForChild(child           , command        , stderr        )                  {
+function waitForChild(child           , command        , stderr        , what = "pi-rust")                  {
 	return new Promise((resolve) => {
 		let settled = false;
 		const settle = (code        ) => {
@@ -1224,7 +1234,7 @@ function waitForChild(child           , command        , stderr        )        
 			resolve(code);
 		};
 		child.on("error", (error         ) => {
-			stderr.write(`gslite: failed to start pi-rust (${command}): ${message(error)}\n`);
+			stderr.write(`gslite: failed to start ${what} (${command}): ${message(error)}\n`);
 			settle(1);
 		});
 		child.on("exit", (code               , signal               ) => {
@@ -1585,6 +1595,52 @@ async function injectsPackage(layout              , args                   , dep
 	return !(await confirmsGentlePi(projectDir, project.sources, deps));
 }
 
+// The owned launcher dispatcher `gslite bundled-install` writes into `<home>/bin`
+// (the DISPATCHER file of lib/gslite-bundled-launcher.ts); the first-run hand-off
+// runs it with Node exactly as the owned launcher wrappers do.
+export const GSLITE_BUNDLED_DISPATCHER = "gslite-dispatch.mjs";
+
+const BUNDLED_LAUNCHER = "the bundled GSLite launcher";
+
+// First-run auto-provision of the bundled home, for a session run only: when the
+// state root has no bundled install, install the latest release there (as
+// `gslite bundled-install` does), then hand the session off to the owned launcher
+// dispatcher with the original arguments, so the first run already runs the
+// bundled version; the agent home and runtime under the state root are shared, so
+// sessions are kept. undefined when a bundled install exists (the launch continues
+// on this bootstrap); otherwise the exit code. A failed check, install or hand-off
+// fails closed and never falls through to the bootstrap pi-rust session. Every
+// notice goes to stderr, because stdout belongs to the session (RPC/JSON modes).
+async function provisionBundledSession(stateRoot        , argv                   , deps            )                              {
+	let installed         ;
+	try {
+		installed = await deps.hasBundledInstall(stateRoot);
+	} catch (error) {
+		deps.stderr.write(`gslite: could not check the bundled GSLite install in ${stateRoot} (${message(error)}); nothing was installed or started\n`);
+		return 1;
+	}
+	if (installed) return undefined;
+	deps.stderr.write(`gslite: no bundled GSLite install found in ${stateRoot}; installing the latest GSLite release there now (this can take a few minutes on Windows)\n`);
+	let outcome                             ;
+	try {
+		outcome = await deps.bundledInstall(stateRoot, "release");
+	} catch (error) {
+		deps.stderr.write(`gslite: ${message(error)}\n`);
+		return 1;
+	}
+	for (const line of bundledInstallReport(outcome, deps.platform)) deps.stderr.write(`gslite: ${line}\n`);
+	const dispatcher = nodePath.join(outcome.binDir, GSLITE_BUNDLED_DISPATCHER);
+	deps.stderr.write("gslite: starting the bundled GSLite session\n");
+	let child           ;
+	try {
+		child = deps.spawn(deps.execPath, [dispatcher, ...argv], { env: { ...deps.env }, stdio: "inherit" });
+	} catch (error) {
+		deps.stderr.write(`gslite: failed to start ${BUNDLED_LAUNCHER} (${dispatcher}): ${message(error)}\n`);
+		return 1;
+	}
+	return waitForChild(child, dispatcher, deps.stderr, BUNDLED_LAUNCHER);
+}
+
 export async function runGslite(argv                   , deps            )                  {
 	const command = parseGsliteArgs(argv);
 	if (command.kind === "help") {
@@ -1633,8 +1689,9 @@ export async function runGslite(argv                   , deps            )      
 		}
 	}
 	let layout              ;
+	let stateRoot        ;
 	try {
-		const stateRoot = resolveGsliteHome(deps.env, deps.homeDir);
+		stateRoot = resolveGsliteHome(deps.env, deps.homeDir);
 		let persisted                                 ;
 		if (!command.home) {
 			try {
@@ -1650,6 +1707,19 @@ export async function runGslite(argv                   , deps            )      
 			deps.stdout.write(`${layout.mode} ${layout.agentDir}\n`);
 			return 0;
 		}
+	} catch (error) {
+		deps.stderr.write(`gslite: ${message(error)}\n`);
+		return 1;
+	}
+	// Only a session run on a GSLite-owned agent home auto-provisions: a linked Pi
+	// home (--link or a persisted link) and pi-rust management subcommands
+	// (extensions, install, update --extensions, ...) never do. It runs before the
+	// layout is prepared, so the composition still sees a previously absent home.
+	if (command.kind === "run" && layout.mode !== "link" && !isPiRustSubcommand(command.args)) {
+		const handedOff = await provisionBundledSession(stateRoot, argv, deps);
+		if (handedOff !== undefined) return handedOff;
+	}
+	try {
 		await deps.prepareLayout(layout);
 	} catch (error) {
 		deps.stderr.write(`gslite: ${message(error)}\n`);

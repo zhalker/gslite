@@ -82,6 +82,7 @@ import {
 
 const userHome = resolve("/users/jane");
 const packageRoot = resolve("/opt/gslite");
+const nodeExec = resolve("/usr/local/bin/node");
 const piRustBin = resolve("/users/jane/.gslite/runtime/pi-rust/v0.12.56/pi");
 
 async function tempDir(t: { after(fn: () => Promise<void>): void }): Promise<string> {
@@ -385,6 +386,9 @@ test("help and version texts name GSLite, the home and pi-rust", () => {
 	for (const needle of ["gslite", "setup", "gslite update [version]", "pi-rust release", "gslite upgrade [--channel release|main]", "gslite bundled-install", "upgrade GSLite in the bundled home", "release reinstalls the latest published", "main installs GSLite main", "needs Go on PATH", "before pnpm", "<home>/bin", "<home>/gslite/versions", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
 		assert.ok(help.includes(needle), `help mentions ${needle}`);
 	}
+	for (const needle of ["the first session without a bundled install installs the latest", "GSLite release into <home>, then starts it there; --link never does", "explicitly (re)install the bundled launcher", "re-run or migration"]) {
+		assert.ok(help.includes(needle), `help describes the first-run auto-provision: ${needle}`);
+	}
 	assert.equal(help.includes("gslite upgrade [version]"), false, "upgrade no longer names a pi-rust version");
 	assert.equal(help.includes("<home>/channel.json"), false, "help no longer names the legacy channel file");
 	assert.equal(help.includes("main is not supported yet"), false, "help no longer calls main unsupported");
@@ -458,6 +462,9 @@ function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHo
 		ensurePiRust: async (l) => { calls.push(`ensure:${l.runtimeDir}`); return piRustBin; },
 		upgradePiRust: async (l, version) => { calls.push(`upgrade:${l.runtimeDir}:${version ?? "latest"}`); return { version: (version ?? "0.12.57").replace(/^v/, ""), previousVersion: PI_RUST_VERSION, binaryPath: piRustBin, changed: true }; },
 		bundledInstall: async (home, channel) => { calls.push(`bundled-install:${home}:${channel}`); return { channel, spec: "@zhalker/gslite@0.1.0", version: "0.1.0", binDir: join(home, "bin"), launcherPath: join(home, "bin", "gslite"), cleanupIssues: [], createdHome: false }; },
+		// An existing bundled install: a run keeps the bootstrap pi-rust path.
+		hasBundledInstall: async () => true,
+		execPath: nodeExec,
 		cwd: () => resolve("/work/project"),
 		readAgentSettings: async () => undefined,
 		readAgentPackageManifest: async () => undefined,
@@ -738,6 +745,153 @@ test("run reports a synchronous spawn throw and a provisioning failure", async (
 	assert.equal(await runGslite([], failed.value), 1);
 	assert.equal(failed.err.join(""), "gslite: pi-rust download failed\n");
 });
+
+// ---- first-run auto-provision of the bundled home (first-run bootstrap T2-T4) ----
+
+const stateRoot = join(userHome, ".gslite");
+const dispatcherPath = join(stateRoot, "bin", "gslite-dispatch.mjs");
+const provisionNotice = `gslite: no bundled GSLite install found in ${stateRoot}; installing the latest GSLite release there now (this can take a few minutes on Windows)\n`;
+const handOffNotice = "gslite: starting the bundled GSLite session\n";
+const fakeOutcome = { channel: "release" as const, spec: "@zhalker/gslite@0.1.0", version: "0.1.0", binDir: join(stateRoot, "bin"), launcherPath: join(stateRoot, "bin", "gslite"), cleanupIssues: [], createdHome: false };
+const provisionReport = bundledInstallReport(fakeOutcome, "linux").map((line) => `gslite: ${line}\n`).join("");
+
+// A fake bundled store: `hasBundledInstall` reports whether a pointer exists and
+// the fake `bundledInstall` creates it, like the real composition does.
+function bundledStore(installed = false) {
+	const state = { installed, checked: [] as string[] };
+	return {
+		state,
+		hasBundledInstall: async (home: string) => { state.checked.push(home); return state.installed; },
+	};
+}
+
+test("a first session run auto-provisions the release into the state root and hands off to the bundled dispatcher", async () => {
+	for (const argv of [[], ["-p", "hi there"], ["--mode", "rpc"]]) {
+		const store = bundledStore();
+		const d = deps({ hasBundledInstall: store.hasBundledInstall, prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust });
+		assert.equal(await runGslite(argv, d.value), 7, argv.join(" "));
+		assert.deepEqual(store.state.checked, [stateRoot], argv.join(" "));
+		assert.deepEqual(d.calls, [`bundled-install:${stateRoot}:release`], argv.join(" "));
+		assert.deepEqual(d.spawned.map((s) => [s.command, s.args]), [[nodeExec, [dispatcherPath, ...argv]]], argv.join(" "));
+		assert.deepEqual(d.spawned[0].env, { GENTLE_PI_CONFIG_HOME: "/inherited" }, "the dispatcher inherits the launcher environment unchanged");
+		// stdout belongs to the session (RPC/JSON modes), so every notice goes to stderr.
+		assert.deepEqual(d.out, [], argv.join(" "));
+		assert.equal(d.err.join(""), `${provisionNotice}${provisionReport}${handOffNotice}`, argv.join(" "));
+	}
+});
+
+test("the hand-off forwards a leading --isolated or --home so the bundled session keeps the chosen home", async () => {
+	const chosen = resolve("/work/agent-home");
+	for (const argv of [["--isolated", "-p", "hi"], ["--home", chosen, "-p", "hi"], [`--home=${chosen}`]]) {
+		const store = bundledStore();
+		const d = deps({ hasBundledInstall: store.hasBundledInstall, prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust }, "link");
+		assert.equal(await runGslite(argv, d.value), 7, argv.join(" "));
+		assert.deepEqual(d.calls, [`bundled-install:${stateRoot}:release`], argv.join(" "));
+		assert.deepEqual(d.spawned.map((s) => [s.command, s.args]), [[nodeExec, [dispatcherPath, ...argv]]], argv.join(" "));
+	}
+});
+
+test("a run after the bundled install exists never re-provisions and keeps the bootstrap pi-rust path", async () => {
+	const store = bundledStore();
+	const first = deps({ hasBundledInstall: store.hasBundledInstall, bundledInstall: async (home, channel) => { store.state.installed = true; return { ...fakeOutcome, binDir: join(home, "bin"), channel }; } });
+	assert.equal(await runGslite([], first.value), 7);
+	assert.deepEqual(first.spawned.map((s) => s.command), [nodeExec]);
+	const second = deps({ hasBundledInstall: store.hasBundledInstall, bundledInstall: forbidden.bundledInstall });
+	assert.equal(await runGslite(["-p", "hi"], second.value), 7);
+	assert.deepEqual(store.state.checked, [stateRoot, stateRoot]);
+	assert.deepEqual(second.calls, [`prepare:${layout.home}`, `ensure:${layout.runtimeDir}`]);
+	assert.deepEqual(second.spawned.map((s) => [s.command, s.args]), [[piRustBin, ["--extension", packageRoot, "-p", "hi"]]]);
+	assert.deepEqual(second.err, []);
+});
+
+test("a linked run, a persisted link and every non-session command never auto-provision", async () => {
+	const cases: [string[], GslitePersistedHome | undefined, string[]][] = [
+		[["--link"], undefined, []],
+		[["--link", "-p", "hi"], undefined, []],
+		[["--link", "--session", "abc123"], undefined, []],
+		[[], "link", []],
+		[["-p", "hi"], "link", []],
+		[["--help"], undefined, []],
+		[["-h"], undefined, []],
+		[["--version"], undefined, []],
+		[["-v"], undefined, []],
+		[["home"], undefined, []],
+		[["home", "link"], undefined, []],
+		[["home", "isolated"], undefined, []],
+		[["setup"], undefined, []],
+		[["update"], undefined, []],
+		[["update", "v0.12.57"], undefined, []],
+		[["update", "--extensions"], undefined, []],
+		[["extensions", "list"], undefined, []],
+		[["install", "npm:foo"], undefined, []],
+		[["upgrade"], undefined, [`bundled-install:${stateRoot}:release`]],
+		[["upgrade", "--channel", "main"], undefined, [`bundled-install:${stateRoot}:main`]],
+		[["bundled-install"], undefined, [`bundled-install:${stateRoot}:release`]],
+	];
+	for (const [argv, persisted, installs] of cases) {
+		const store = bundledStore();
+		const d = deps({ hasBundledInstall: store.hasBundledInstall }, persisted);
+		await runGslite(argv, d.value);
+		const label = `${argv.join(" ")} (persisted ${persisted ?? "none"})`;
+		assert.deepEqual(store.state.checked, [], label);
+		assert.deepEqual(d.calls.filter((call) => call.startsWith("bundled-install:")), installs, label);
+		assert.equal(d.spawned.some((s) => s.command === nodeExec), false, label);
+		assert.equal(d.err.join("").includes("no bundled GSLite install found"), false, label);
+	}
+});
+
+test("the explicit bundled-install and upgrade --channel main keep printing their report on stdout", async () => {
+	for (const [argv, channel] of [[["bundled-install"], "release"], [["upgrade", "--channel", "main"], "main"]] as const) {
+		const d = deps({ hasBundledInstall: async () => assert.fail("must not check the bundled install"), prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, spawn: forbidden.spawn });
+		assert.equal(await runGslite([...argv], d.value), 0, argv.join(" "));
+		assert.deepEqual(d.calls, [`bundled-install:${stateRoot}:${channel}`]);
+		assert.equal(d.out.join(""), bundledInstallReport({ ...fakeOutcome, channel }, "linux").map((line) => `gslite: ${line}\n`).join(""));
+		assert.deepEqual(d.err, []);
+	}
+});
+
+test("a failed auto-provision exits 1 and never falls through to the bootstrap pi-rust path", async () => {
+	const failure = "npm-cli.js was not found next to the running Node; Nothing was installed or changed.";
+	const store = bundledStore();
+	const d = deps({ ...noLaunchExceptInstall(), hasBundledInstall: store.hasBundledInstall, bundledInstall: async (home, channel) => { d.calls.push(`bundled-install:${home}:${channel}`); throw new Error(failure); } });
+	assert.equal(await runGslite(["-p", "hi"], d.value), 1);
+	assert.deepEqual(d.calls, [`bundled-install:${stateRoot}:release`]);
+	assert.deepEqual(d.spawned, []);
+	assert.deepEqual(d.out, []);
+	assert.equal(d.err.join(""), `${provisionNotice}gslite: ${failure}\n`);
+});
+
+test("an unreadable bundled pointer fails closed before installing, preparing or spawning", async () => {
+	const d = deps({ ...noLaunchExceptInstall(), bundledInstall: forbidden.bundledInstall, hasBundledInstall: async () => { throw new Error("invalid bundled current pointer"); } });
+	assert.equal(await runGslite([], d.value), 1);
+	assert.deepEqual(d.out, []);
+	assert.equal(d.err.join(""), `gslite: could not check the bundled GSLite install in ${stateRoot} (invalid bundled current pointer); nothing was installed or started\n`);
+});
+
+test("a hand-off that cannot start the dispatcher exits 1 and names it", async () => {
+	const thrown = deps({ hasBundledInstall: async () => false, prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, spawn: () => { throw new Error("EACCES"); } });
+	assert.equal(await runGslite([], thrown.value), 1);
+	assert.equal(thrown.err.join(""), `${provisionNotice}${provisionReport}${handOffNotice}gslite: failed to start the bundled GSLite launcher (${dispatcherPath}): EACCES\n`);
+	const failed = deps({
+		hasBundledInstall: async () => false,
+		prepareLayout: forbidden.prepareLayout,
+		ensurePiRust: forbidden.ensurePiRust,
+		spawn: () => { const child = fakeChild(); queueMicrotask(() => child.emit("error", new Error("ENOENT boom"))); return child; },
+	});
+	assert.equal(await runGslite([], failed.value), 1);
+	assert.equal(failed.err.join(""), `${provisionNotice}${provisionReport}${handOffNotice}gslite: failed to start the bundled GSLite launcher (${dispatcherPath}): ENOENT boom\n`);
+	const signalled = deps({
+		hasBundledInstall: async () => false,
+		prepareLayout: forbidden.prepareLayout,
+		ensurePiRust: forbidden.ensurePiRust,
+		spawn: () => { const child = fakeChild(); queueMicrotask(() => child.emit("exit", null, "SIGTERM")); return child; },
+	});
+	assert.equal(await runGslite([], signalled.value), 143);
+});
+
+function noLaunchExceptInstall() {
+	return { prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, spawn: forbidden.spawn };
+}
 
 // ---- home subcommand and persisted precedence (T2, S2) ----
 
@@ -2533,6 +2687,48 @@ test("bin/gslite.mjs --link setup creates GSLite state but never the linked Pi h
 	const conflict = spawnSync(process.execPath, [bin, "--link", "--isolated"], { env, encoding: "utf8" });
 	assert.equal(conflict.status, 1);
 	assert.equal(conflict.stderr, "gslite: use only one of --link, --isolated or --home <dir>\n");
+});
+
+// The real bin wiring of the first-run check: an existing bundled pointer keeps
+// the bootstrap pi-rust path (Node stands in for pi-rust and rejects the injected
+// `--extension`), and an unreadable pointer fails closed before any install. A
+// missing pointer is never exercised here, because it would run the real install.
+test("bin/gslite.mjs checks the real bundled pointer before a session and fails closed on an invalid one", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const home = join(dir, "gslite-home");
+	const user = join(dir, "user");
+	const temp = join(dir, "tmp");
+	for (const path of [join(home, "gslite", "versions", "0.1.0"), join(user, "AppData", "Roaming"), join(user, "AppData", "Local"), temp]) await mkdir(path, { recursive: true });
+	const env: Record<string, string | undefined> = {
+		GSLITE_HOME: home,
+		GSLITE_PI_RUST_BIN: process.execPath,
+		HOME: user,
+		USERPROFILE: user,
+		APPDATA: join(user, "AppData", "Roaming"),
+		LOCALAPPDATA: join(user, "AppData", "Local"),
+		TEMP: temp,
+		TMP: temp,
+		TMPDIR: temp,
+	};
+	for (const key of ["SystemRoot", "SYSTEMROOT", "windir"]) if (process.env[key]) env[key] = process.env[key];
+	const pointer = join(home, "gslite", "current.json");
+	const run = () => spawnSync(process.execPath, [bin, "-p", "hi"], { env, encoding: "utf8", cwd: dir, timeout: 20_000, windowsHide: true });
+	await writeFile(pointer, "not json");
+	const invalid = run();
+	assert.equal(invalid.error, undefined);
+	assert.equal(invalid.status, 1, invalid.stderr);
+	assert.equal(invalid.stdout, "");
+	assert.equal(invalid.stderr, `gslite: could not check the bundled GSLite install in ${home} (invalid bundled current pointer); nothing was installed or started\n`);
+	await assert.rejects(stat(join(home, "agent")), "a failed check prepares no agent home");
+	await assert.rejects(stat(join(home, "bin")), "a failed check installs no launcher");
+	await writeFile(pointer, `${JSON.stringify({ schema: "gslite.bundled-current/v1", version: "0.1.0" })}\n`);
+	const installed = run();
+	assert.equal(installed.error, undefined);
+	assert.match(installed.stderr, /bad option: --extension/, "the bootstrap pi-rust path ran");
+	assert.doesNotMatch(installed.stderr, /no bundled GSLite install found/);
+	assert.ok((await stat(join(home, "agent"))).isDirectory(), "the bootstrap path prepared the isolated home");
+	await assert.rejects(stat(join(home, "bin")), "an existing install is never re-provisioned");
 });
 
 // Node stands in for pi-rust: it runs the probe only when the launcher passes

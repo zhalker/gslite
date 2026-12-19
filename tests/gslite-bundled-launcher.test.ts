@@ -7,7 +7,8 @@ import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BundledLauncherError, bundledDispatcherSource, installBundledLauncher, windowsWrapperSource, type BundledLauncherErrorCode } from "../lib/gslite-bundled-launcher.ts";
-import { activateBundledVersion } from "../lib/gslite-bundled-store.ts";
+import { activateBundledVersion, resolveBundledVersion } from "../lib/gslite-bundled-store.ts";
+import { GSLITE_BUNDLED_DISPATCHER, runGslite, type GsliteDeps, type PathKind } from "../lib/gslite-launcher.ts";
 
 const ENTRY = ["payload", "node_modules", "@zhalker", "gslite", "bin", "gslite.mjs"];
 const REPOSITORY = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -198,6 +199,89 @@ test("the dispatcher forwards arguments, stdin, stdout, stderr, environment and 
 		assert.equal(result.stderr, "stderr-v1");
 		const success = dispatch(root, home, ["--exit", "0"]);
 		assert.equal(success.status, 0, success.stderr);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+// The first-run hand-off end to end: runGslite, with no bundled pointer, runs a
+// local stand-in for the bundled composition (the real launcher install plus a
+// fixture version activation, no network), then starts the real dispatcher with
+// Node, which runs the selected version with the original arguments and
+// environment; the next run finds the pointer and never provisions again.
+test("a first gslite run hands off to the installed dispatcher, which runs the selected version", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const env = { ...isolatedEnv(root), GSLITE_HOME: home };
+		const installs: string[] = [];
+		const err: string[] = [];
+		const out: string[] = [];
+		let output: Promise<string> = Promise.resolve("");
+		const stop = (what: string) => async (): Promise<never> => { throw new Error(`stop: ${what}`); };
+		const deps: GsliteDeps = {
+			version: "0.1.0",
+			piRustVersion: "0.12.56",
+			packageRoot: REPOSITORY,
+			env,
+			homeDir: join(root, "user"),
+			platform: process.platform,
+			readHomePreference: async () => undefined,
+			writeHomePreference: stop("writeHomePreference"),
+			importFs: { canonicalPath: (p) => p, entryKind: () => "missing", readFile: () => "", checkReadable: () => {}, copyFile: () => {}, writeFileAtomic: () => {} },
+			readAgentSettings: async () => undefined,
+			readAgentPackageManifest: async () => undefined,
+			readPackageResource: async () => ({ kind: "missing" }),
+			readTextFile: async () => undefined,
+			pathExists: async () => false,
+			pathKind: async (): Promise<PathKind> => "missing",
+			cwd: () => root,
+			prepareLayout: async () => {},
+			ensurePiRust: stop("ensurePiRust"),
+			upgradePiRust: stop("upgradePiRust"),
+			hasBundledInstall: async (state) => (await resolveBundledVersion(state)) !== undefined,
+			bundledInstall: async (state, channel) => {
+				installs.push(`${state}:${channel}`);
+				const launcher = await installBundledLauncher({ home: state });
+				await activateBundledVersion(state, "v2", async () => {});
+				return { channel, spec: "@zhalker/gslite@0.1.0", version: "v2", binDir: launcher.binDir, launcherPath: launcher.posixWrapper, cleanupIssues: [], createdHome: false };
+			},
+			execPath: process.execPath,
+			// The real hand-off spawns with inherited stdio; the test pipes it to read the fixture's report.
+			spawn: (command, args, options) => {
+				const child = spawn(command, args, { env: options.env, cwd: root, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+				child.stdin.end();
+				let text = "";
+				child.stdout.setEncoding("utf8").on("data", (chunk: string) => { text += chunk; });
+				output = new Promise((settle) => child.on("close", () => settle(text)));
+				return child;
+			},
+			stdout: { write: (text) => { out.push(text); } },
+			stderr: { write: (text) => { err.push(text); } },
+		};
+		const args = ["--exit", "5", "with space", "quote\"d"];
+		assert.equal(await runGslite(args, deps), 5, err.join(""));
+		assert.deepEqual(installs, [`${home}:release`]);
+		assert.deepEqual(JSON.parse(await output), { label: "v2", args, input: "", sentinel: "forwarded" });
+		assert.deepEqual(out, []);
+		assert.match(err.join(""), /^gslite: no bundled GSLite install found in .*; installing the latest GSLite release there now/);
+		assert.match(err.join(""), /gslite: starting the bundled GSLite session\n$/);
+
+		err.length = 0;
+		assert.equal(await runGslite(["-p", "hi"], deps), 1);
+		assert.deepEqual(installs, [`${home}:release`], "the second run never provisions again");
+		assert.equal(err.join(""), "gslite: stop: ensurePiRust\n", "the second run takes the bootstrap pi-rust path");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("the first-run hand-off targets the dispatcher file the launcher install writes", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const result = await installBundledLauncher({ home });
+		assert.equal(join(result.binDir, GSLITE_BUNDLED_DISPATCHER), result.dispatcher);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

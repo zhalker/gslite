@@ -59,23 +59,26 @@ The package is not on npm yet; use a release tag or commit instead of a moving b
 > ref that actually provides `gslite bundled-install` — `main` (once this feature
 > has merged) or the next release after `v0.1.0`.
 
-GSLite owns its launcher and versions instead of letting a package manager rewrite a working install. To move to the owned launcher, first install the bootstrap from a ref that provides `gslite bundled-install`, then run the one-time migration to install the owned launcher and the latest release into `~/.gslite`:
+GSLite owns its launcher and versions instead of letting a package manager rewrite a working install. With a bootstrap from a ref that provides the owned launcher, the first `gslite` session run sets it up on its own: when `~/.gslite` has no bundled install yet, it installs the owned launcher and the latest GSLite release there without a prompt (progress goes to stderr; on Windows this can take a few minutes, because Gentle AI is built from source with Go there), then starts that bundled session with the same arguments. Your agent home, sessions and pi-rust runtime in `~/.gslite` are kept. A `--link` run and the non-session commands (`--help`, `--version`, `home`, `setup`, `update`, `upgrade`, `bundled-install` and the extension subcommands) never trigger it, and a failed install exits non-zero without starting the bootstrap session.
 
 ```sh
 pnpm add -g "github:zhalker/gslite#main"
+gslite
 ```
+
+`gslite bundled-install` stays the explicit command to re-run that install or migrate an existing setup:
 
 ```powershell
 gslite bundled-install
 ```
 
-It prints the owned launcher path and a `PATH` instruction. It never writes `PATH` itself and never removes the old global install; a failed install leaves the previous version selected. To make the owned launcher win over the package-manager shim, put its `bin` directory before pnpm on `PATH` (PowerShell, current user), then open a new terminal:
+Both print the owned launcher path and a `PATH` instruction. Neither writes `PATH` itself or removes the old global install; a failed install leaves the previous version selected. To make the owned launcher win over the package-manager shim, put its `bin` directory before pnpm on `PATH` (PowerShell, current user), then open a new terminal:
 
 ```powershell
 [Environment]::SetEnvironmentVariable('Path', "${env:USERPROFILE}\.gslite\bin;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
 ```
 
-After that, `gslite upgrade` upgrades the bundled home: the release channel reinstalls the latest published release (npm first, then the GitHub release tag; it never falls back to `main`), and `gslite upgrade --channel main` installs GSLite `main` and builds Gentle AI `main` from source (needs Go 1.25.10 or newer on `PATH`), failing closed on a missing Go, a failed build or a verification mismatch. The previously selected version stays active, but launcher files and a newly created bundled home can remain. Until you run `bundled-install` and move the owned launcher first on `PATH`, the already-installed global `gslite upgrade` is still the old, unsafe path.
+After that, `gslite upgrade` upgrades the bundled home: the release channel reinstalls the latest published release (npm first, then the GitHub release tag; it never falls back to `main`), and `gslite upgrade --channel main` installs GSLite `main` and builds Gentle AI `main` from source (needs Go 1.25.10 or newer on `PATH`), failing closed on a missing Go, a failed build or a verification mismatch. The previously selected version stays active, but launcher files and a newly created bundled home can remain. Until the owned launcher is installed (by the first run or `bundled-install`) and first on `PATH`, the already-installed global `gslite upgrade` is still the old, unsafe path.
 
 `gslite update [version]` installs a published pi-rust release. `gslite extensions ...` / `gslite update --extensions` manage extensions installed in the selected home. `gslite --link` (or `gslite --link --session <id>`) reuses an existing Pi home (a home that already declares and installs `npm:gentle-pi` runs that package instead of injecting GSLite), `gslite home link|isolated` persists the choice, and `gslite home import-pi` copies Pi credentials/settings into the isolated home. See [`docs/standalone.md`](docs/standalone.md) for the `.gslite` layout, home modes, update, upgrade and extension commands, RPC mode and isolation rules.
 

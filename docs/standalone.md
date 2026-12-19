@@ -22,15 +22,21 @@ The same command accepts every pi-rust argument unchanged, including RPC mode:
 gslite --mode rpc
 ```
 
-### Owned launcher (migration)
+### Owned launcher (first run and migration)
 
 The install above still uses the package manager's global shim. GSLite owns its launcher and versions so a broken upgrade can never replace a working install.
 
-> **Note:** `v0.1.0` and earlier tags predate the owned launcher and have no
-> `gslite bundled-install`. The bootstrap for the migration below must come from a
-> ref that actually provides that command — `main` (once this feature has merged)
-> or the next release after `v0.1.0`. Install that ref first, then run the one-time
-> migration to install the owned launcher and the latest release into `~/.gslite`:
+**First run.** A bootstrap that provides the owned launcher provisions it on its own: the first `gslite` session run (`gslite`, `gslite --mode rpc`, `gslite -p ...`, also with `--isolated` or `--home <dir>`) that finds no bundled install in `<GSLITE_HOME>` (no `gslite/current.json` store pointer) installs the owned launcher and the latest GSLite release there through the same release-channel composition as `gslite bundled-install`, without a prompt. Progress, the install report and the hand-off notice go to stderr, so stdout stays the session's (RPC/JSON modes). On macOS and Linux the release's Gentle AI is a prebuilt binary; on Windows it is built from source with Go, so the first run can take a few minutes there, as in gentle-shell. The launcher then hands the session off to the owned launcher dispatcher (`<GSLITE_HOME>/bin/gslite-dispatch.mjs`, run with the same Node) with the original arguments, so the first run already runs the bundled version. It shares `<GSLITE_HOME>/agent` and `<GSLITE_HOME>/runtime`, so sessions and the pi-rust runtime are kept. Later runs find the pointer and never provision again.
+
+The first-run install never happens for a linked run (`--link` or a persisted `link` home mode, which reuse an existing Pi home) or for the non-session commands: `--help`, `--version`, `home`, `setup`, `update`, `upgrade`, `bundled-install` and the pi-rust management subcommands such as `extensions` or `update --extensions`. It fails closed: a store pointer that exists but cannot be validated, a failed install or a dispatcher that cannot start exits non-zero and never falls through to the bootstrap pi-rust session.
+
+**Migration and re-run.** `gslite bundled-install` stays the explicit command to run the release install again or to migrate an existing global install; the main channel stays `gslite upgrade --channel main`.
+
+> **Note:** `v0.1.0` and earlier tags predate the owned launcher and have neither
+> the first-run install nor `gslite bundled-install`. The bootstrap must come from a
+> ref that actually provides them — `main` (once this feature has merged) or the
+> next release after `v0.1.0`. Install that ref first, then start `gslite` or run
+> the explicit install into `~/.gslite`:
 
 ```sh
 pnpm add -g "github:zhalker/gslite#main"
@@ -40,13 +46,13 @@ pnpm add -g "github:zhalker/gslite#main"
 gslite bundled-install
 ```
 
-It prints the owned launcher path and a `PATH` instruction. It never writes `PATH` itself and never removes the old global install; a failed install leaves the previous version selected. On Windows, put its `bin` directory before pnpm on `PATH` (PowerShell, current user), then open a new terminal:
+Both print the owned launcher path and a `PATH` instruction. Neither writes `PATH` itself or removes the old global install; a failed install leaves the previous version selected. On Windows, put its `bin` directory before pnpm on `PATH` (PowerShell, current user), then open a new terminal:
 
 ```powershell
 [Environment]::SetEnvironmentVariable('Path', "${env:USERPROFILE}\.gslite\bin;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
 ```
 
-Until that migration is done, the already-installed global `gslite upgrade` is still the old, unsafe path (it reinstalls the global package with `pnpm add -g` / `npm install -g`).
+Until the owned launcher is installed and first on `PATH`, the already-installed global `gslite upgrade` is still the old, unsafe path (it reinstalls the global package with `pnpm add -g` / `npm install -g`).
 
 ## Home and runtime
 
@@ -59,8 +65,8 @@ GSLite keeps its own state in `~/.gslite` (override with an absolute `GSLITE_HOM
 | `~/.gslite/config.json` | Saved default home mode (`link` or `isolated`) |
 | `~/.gslite/runtime/pi-rust/v0.12.56/` | The pinned pi-rust binary provisioned on first use |
 | `~/.gslite/runtime/pi-rust/current.json` | The active pi-rust version chosen by `gslite update` |
-| `~/.gslite/bin/` | The owned `gslite` launcher written by `gslite bundled-install` |
-| `~/.gslite/gslite/versions/<id>/` | GSLite versions installed by `gslite bundled-install` / `gslite upgrade` |
+| `~/.gslite/bin/` | The owned `gslite` launcher written by the first session run or `gslite bundled-install` |
+| `~/.gslite/gslite/versions/<id>/` | GSLite versions installed by the first session run, `gslite bundled-install` or `gslite upgrade` |
 | `~/.gslite/gslite/current.json` | The selected bundled GSLite version (the store pointer) |
 
 By default the launcher does not use `~/.pi` as its own home and removes inherited `GENTLE_PI_CONFIG_HOME` and `GENTLE_SHELL_PREFIX` overrides for the process it starts. Explicit `--link` mode opts into reusing the user's Pi agent home as described below.
