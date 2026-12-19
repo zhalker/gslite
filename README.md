@@ -51,7 +51,7 @@ pnpm add -g "github:zhalker/gslite#v0.2.0"
 gslite
 ```
 
-The package is not on npm yet; use a release tag or commit instead of a moving branch so an installation stays reproducible. GSLite keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use.
+The package is not on npm yet; pin the bootstrap to a release tag or commit instead of a moving branch. The tag pins only the bootstrap command: the first run installs the latest published release into `~/.gslite` (not necessarily the tagged version). GSLite keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use.
 
 > **Note:** `v0.1.0` predates the owned launcher: it provides the basic global
 > `gslite` command above but has no `gslite bundled-install`. The owned launcher and

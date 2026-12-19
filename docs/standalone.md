@@ -10,7 +10,7 @@ Until the package is published on npm, install the global command from the repos
 pnpm add -g "github:zhalker/gslite#<tag-or-commit>"
 ```
 
-Use a tag or commit instead of a moving branch so an installation stays reproducible. After installation, start GSLite with:
+Use a tag or commit instead of a moving branch so the bootstrap is reproducible. The tag pins only the bootstrap command; the first run installs the latest published release into `~/.gslite`, not necessarily the tagged version. After installation, start GSLite with:
 
 ```sh
 gslite
