@@ -2,7 +2,7 @@
 
 A minimal, independently maintained derivative of [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell), released under the MIT license. It starts from the gentle-shell codebase and keeps only what a small, focused Pi harness needs: sessions, jobs, profiles, usage, permissions and the ODD workflow with subagents and native review.
 
-> **Status: 0.1.0 — first GitHub release.** GSLite is distributed as `@zhalker/gslite` from [GitHub releases](https://github.com/zhalker/gslite/releases/tag/v0.1.0). It keeps the parts of gentle-shell a small, focused Pi harness needs and drops the rest; the current surface is what this README documents.
+> **Status: 0.2.0 — second GitHub release.** GSLite is distributed as `@zhalker/gslite` from [GitHub releases](https://github.com/zhalker/gslite/releases/tag/v0.2.0). It keeps the parts of gentle-shell a small, focused Pi harness needs and drops the rest; the current surface is what this README documents.
 
 ## What it is
 
@@ -44,20 +44,19 @@ If you want the fuller harness, with everything gentle-shell ships, use [gentle-
 
 ### Standalone global command (pi-rust)
 
-The first release is [`v0.1.0`](https://github.com/zhalker/gslite/releases/tag/v0.1.0). Install the `gslite` command globally from that tag:
+The latest release is [`v0.2.0`](https://github.com/zhalker/gslite/releases/tag/v0.2.0). Install the `gslite` command globally from that tag:
 
 ```sh
-pnpm add -g "github:zhalker/gslite#v0.1.0"
+pnpm add -g "github:zhalker/gslite#v0.2.0"
 gslite
 ```
 
-The package is not on npm yet; use a release tag or commit instead of a moving branch so an installation stays reproducible. GSLite keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use.
+The package is not on npm yet; pin the bootstrap to a release tag or commit instead of a moving branch. The tag pins only the bootstrap command: the first run installs the latest published release into `~/.gslite` (not necessarily the tagged version). GSLite keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use.
 
 > **Note:** `v0.1.0` predates the owned launcher: it provides the basic global
 > `gslite` command above but has no `gslite bundled-install`. The owned launcher and
-> versioned home are introduced later, so the migration below must be run from a
-> ref that actually provides `gslite bundled-install` — `main` (once this feature
-> has merged) or the next release after `v0.1.0`.
+> versioned home are introduced in `v0.2.0`, so the migration below must be run from
+> `v0.2.0` (or later) or `main`.
 
 GSLite owns its launcher and versions instead of letting a package manager rewrite a working install. With a bootstrap from a ref that provides the owned launcher, the first `gslite` session run sets it up on its own: when `~/.gslite` has no bundled install yet, it installs the owned launcher and the latest GSLite release there without a prompt (progress goes to stderr; on Windows this can take a few minutes, because Gentle AI is built from source with Go there), then starts that bundled session with the same arguments. Your agent home, sessions and pi-rust runtime in `~/.gslite` are kept. A `--link` run and the non-session commands (`--help`, `--version`, `home`, `setup`, `update`, `upgrade`, `bundled-install` and the extension subcommands) never trigger it, and a failed install exits non-zero without starting the bootstrap session.
 
