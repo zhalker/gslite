@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { lstat, readdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { GENTLE_AI_DEV_BINARY_ENV, resolveGentleAiBinary } from "./gentle-ai-binary.ts";
 
@@ -296,6 +296,7 @@ export async function reuseMainGentleAiBinary(home: string, commit: string, plat
 	}
 	if (!/^[0-9a-f]{64}$/.test(recorded)) throw new Error("the main Gentle AI sha256 sidecar is invalid");
 	await assertMainBinaryConfined(home, path);
+	if (platform !== "win32" && ((await lstat(path)).mode & 0o111) === 0) throw new Error("the main Gentle AI binary is not a POSIX executable");
 	if (await sha256File(path) !== recorded) throw new Error("the main Gentle AI binary does not match its recorded sha256");
 	return path;
 }
@@ -303,7 +304,22 @@ export async function reuseMainGentleAiBinary(home: string, commit: string, plat
 /** Records the built binary's sha256 so a later reuse is bound to the commit's content. */
 export async function writeMainGentleAiSha256(home: string, commit: string, platform: string): Promise<void> {
 	const sidecar = mainGentleAiSha256Path(home, commit, platform);
-	await writeFile(sidecar, `${await sha256File(mainGentleAiBinaryPath(home, commit, platform))}\n`, "utf8");
+	const digest = await sha256File(mainGentleAiBinaryPath(home, commit, platform));
+	await mkdir(dirname(sidecar), { recursive: true, mode: 0o700 });
+	const temporary = `${sidecar}.${process.pid}-${randomUUID()}.tmp`;
+	const file = await open(temporary, "wx", 0o600);
+	try {
+		await file.writeFile(`${digest}\n`, "utf8");
+		await file.sync();
+	} finally {
+		await file.close();
+	}
+	try {
+		await rename(temporary, sidecar);
+	} catch (error) {
+		await rm(temporary, { force: true }).catch(() => undefined);
+		throw error;
+	}
 }
 
 /**

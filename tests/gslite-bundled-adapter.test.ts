@@ -671,6 +671,25 @@ test("main rebuilds instead of reusing a binary whose bytes differ from its reco
 	});
 });
 
+test("main rebuilds instead of reusing a cached binary that lost its POSIX execute bits", { skip: process.platform === "win32" ? "POSIX modes only" : false }, async () => {
+	await withHome(async ({ root, stage, scratchRoot }) => {
+		const noGo = join(root, "no-go");
+		await mkdir(noGo);
+		const home = join(root, "main-home");
+		await mkdir(home, { recursive: true });
+		const binary = join(home, "main", "gentle-ai", MAIN_COMMIT, "gentle-ai");
+		await writeFixture(binary, "main binary");
+		// A correct digest, but no execute bits: reuse must fall through to the build.
+		await writeFile(binary + ".sha256", createHash("sha256").update("main binary").digest("hex") + "\n");
+		const calls: Recorded[] = [];
+		const runCommand = async () => ({ code: 0, stdout: "", stderr: "" });
+		await assert.rejects(
+			withBundledStageOperations(mainInput(calls, scratchRoot, home, runCommand, { env: { Path: noGo, PATHEXT: ".EXE" } }), (operations) => prepareBundledCandidate({ stage, expectedVersion: PIN, operations })),
+			stageError("gentle-ai-build-failed", "go-toolchain-unavailable"),
+		);
+	});
+});
+
 test("main fails closed when Go is missing from PATH", async () => {
 	await withHome(async ({ root, stage, scratchRoot }) => {
 		const noGo = join(root, "no-go");

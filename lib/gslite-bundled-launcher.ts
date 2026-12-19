@@ -307,7 +307,7 @@ function reconcileMain(selected) {
 		// while the pointer still selects this main version and commit.
 		const current = selectedVersion();
 		if (current.channel !== "main" || current.version !== selected.version || current.gentleAiCommit !== selected.gentleAiCommit) {
-			return;
+			throw new Refusal("the selected version changed during activation (the pointer no longer selects main " + selected.gentleAiCommit + "); refusing to start a stale selection");
 		}
 		let text;
 		let exists = false;
