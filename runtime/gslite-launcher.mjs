@@ -2,7 +2,7 @@
 import nodePath from "node:path";
 import { constants } from "node:os";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "./child-package-injection.mjs";
-import { OWNED_LAUNCHER_ENV, runMigrationFlow,                                                 } from "./gslite-migration-flow.mjs";
+import { OWNED_LAUNCHER_ARG, OWNED_LAUNCHER_ENV, runMigrationFlow,                                                 } from "./gslite-migration-flow.mjs";
 
 // The standalone `gslite` command (see docs/standalone.md): an isolated
 // `.gslite` home, a pinned pi-rust host and the GSLite package injected as its
@@ -1668,14 +1668,17 @@ async function provisionBundledSession(stateRoot        , argv                  
 	return runBundledDispatcher(dispatcher, argv, deps);
 }
 
-// Both initial and subsequent hand-offs preserve the raw argv and environment.
+// Preserve session argv/environment, except the private wrapper protocol: a
+// user-typed sentinel via a global shim must never become owned-run evidence.
 // The production spawn adapter supplies shell:false and signal forwarding.
 function runBundledDispatcher(target                         , argv                   , deps            )                           {
 	const dispatcher = typeof target === "string" ? target : target.path;
 	const nodeArgs = typeof target === "string" ? [target] : target.nodeArgs;
 	let child           ;
 	try {
-		child = deps.spawn(deps.execPath, [...nodeArgs, ...argv], { env: { ...deps.env }, stdio: "inherit" });
+		const env = { ...deps.env };
+		delete env[OWNED_LAUNCHER_ENV];
+		child = deps.spawn(deps.execPath, [...nodeArgs, ...argv.filter(arg => arg !== OWNED_LAUNCHER_ARG)], { env, stdio: "inherit" });
 	} catch (error) {
 		deps.stderr.write(`gslite: failed to start ${BUNDLED_LAUNCHER} (${dispatcher}): ${message(error)}\n`);
 		return 1;

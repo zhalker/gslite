@@ -120,6 +120,7 @@ try {
 
 
 
+
 function envValue(env     , name        , windows         )         {
 	const key = windows ? Object.keys(env).find(key => key.toLowerCase() === name.toLowerCase()) : name;
 	return (key && env[key]) || "";
@@ -260,9 +261,10 @@ export function applyPathEntry(plan               , deps                        
 		try {
 			const stat = io.fstatSync(fd);
 			if (!stat.isFile() || (before && !sameFile(stat, before))) throw new Error("Profile changed before append");
-			receipt = { schema: PATH_ENTRY_SCHEMA, kind: "profile", path: plan.path, line: plan.line, created: plan.create, identity: identity(stat) };
 			const previous = before ? readRegular(io, plan.path, stat) : "";
-			io.writeFileSync(fd, (previous && !previous.endsWith("\n") ? "\n" : "") + plan.line + "\n");
+			const separator = previous && !previous.endsWith("\n") ? "\n" : "";
+			receipt = { schema: PATH_ENTRY_SCHEMA, kind: "profile", path: plan.path, line: plan.line, created: plan.create, separator, identity: identity(stat) };
+			io.writeFileSync(fd, separator + plan.line + "\n");
 		} finally { io.closeSync(fd); }
 	}
 	try { persistReceipt(receipt, deps.home, io); }
@@ -301,9 +303,17 @@ export function revertPathEntry(receipt                  , deps               ) 
 	if (!regular(stat) || !sameFile(stat, receipt.identity)) return { status: "kept", reason: "Profile missing, linked, or replaced" };
 	const before = readRegular(io, receipt.path, stat);
 	if (exactLines(before, receipt.line) !== 1) return { status: "kept", reason: "Exact profile line missing, edited, or ambiguous" };
-	// Remove only a full exact line, retaining every unrelated byte/newline.
+	if (receipt.separator !== undefined && receipt.separator !== "" && receipt.separator !== "\n") throw new Error("Invalid profile receipt separator");
+	// Remove only the exact line and the separator this apply owned. In particular,
+	// a pre-existing final CR belongs to the original file, not to our added LF.
 	const parts           = before.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-	const after = parts.filter(part => part.replace(/\r?\n$/, "") !== receipt.line).join("");
+	const index = parts.findIndex(part => part.replace(/\r?\n$/, "") === receipt.line);
+	let prefix = parts.slice(0, index).join("");
+	if (receipt.separator) {
+		if (!prefix.endsWith(receipt.separator)) return { status: "kept", reason: "Profile separator missing or edited" };
+		prefix = prefix.slice(0, -receipt.separator.length);
+	}
+	const after = prefix + parts.slice(index + 1).join("");
 	const check = () => {
 		const current = lstat(io, receipt.path);
 		if (!regular(current) || !sameFile(current, stat) || readRegular(io, receipt.path, current) !== before) throw new Error("Concurrent profile edit; rollback refused");

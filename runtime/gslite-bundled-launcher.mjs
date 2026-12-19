@@ -4,6 +4,7 @@ import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rmdir, 
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { resolveBundledVersion } from "./gslite-bundled-store.mjs";
 
+import { OWNED_LAUNCHER_ARG } from "./gslite-migration-flow.mjs";
 
 /**
  * Bundled launcher generator (T5-T6): writes the stable entry points of a bundled
@@ -36,10 +37,13 @@ import { resolveBundledVersion } from "./gslite-bundled-store.mjs";
  *     terminal Ctrl+C already reaches the child through the foreground process
  *     group, so forwarding there would deliver it twice). Any refusal exits 1 with
  *     `gslite launcher: <reason>`.
- *   - `gslite`: a POSIX `sh` wrapper, `exec node '<home>/bin/gslite-dispatch.mjs' "$@"`.
- *   - `gslite.cmd`: a Windows wrapper, `node "%~dp0gslite-dispatch.mjs" %*`.
- *   Both wrappers run `node` found on PATH explicitly (the npm/pnpm shim convention)
- *   and never depend on a `.mjs` file association.
+ *   - `gslite`: a POSIX `sh` wrapper, using `exec node` and forwarding `"$@"`.
+ *   - `gslite.cmd`: a Windows wrapper, using `node` and forwarding `%*`.
+ *   Both pass the private `--gslite-owned-launcher-v1` first dispatcher argument;
+ *   it is consumed, never a selected-entry option or inheritable env marker.
+ *   Old wrappers without it keep working but opt out of deferred removal offers.
+ *   Both run `node` found on PATH explicitly (the npm/pnpm shim convention) and
+ *   never depend on a `.mjs` file association.
  *
  * Ownership: `<home>` must be an absolute real directory. `<home>/bin` is created
  * (non-recursively) when absent; when present it must be a real directory resolving
@@ -167,10 +171,12 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const HOME = ${JSON.stringify(home)};
-// Only new owned wrappers set the dispatcher path. Direct/bootstrap dispatches
-// have no provenance. Consume before any child; a trusted Node prelude supplies
-// home-bound, process-local evidence, NEVER an inheritable environment marker.
-const wrapperEvidence = process.env.GSLITE_OWNED_LAUNCHER === join(HOME, "bin", "gslite-dispatch.mjs");
+// Only new owned wrappers supply this first-argument sentinel. Consume it before
+// forwarding argv; an inherited environment can NEVER establish provenance.
+// This is prompt provenance, not authentication against same-user code that can
+// invoke the dispatcher directly with the sentinel (or edit trusted files).
+const wrapperEvidence = process.argv[2] === ${JSON.stringify(OWNED_LAUNCHER_ARG)};
+if (wrapperEvidence) process.argv.splice(2, 1);
 delete process.env.GSLITE_OWNED_LAUNCHER;
 const POINTER_SCHEMA_V1 = "gslite.bundled-current/v1";
 const POINTER_SCHEMA_V2 = "gslite.bundled-current/v2";
@@ -433,7 +439,7 @@ try {
 /** POSIX `sh` wrapper running the dispatcher with `node` from PATH. */
 export function posixWrapperSource(dispatcher        )         {
 	const quoted = dispatcher.replaceAll("'", "'\\''");
-	return `#!/bin/sh\nGSLITE_OWNED_LAUNCHER='${quoted}' exec node '${quoted}' "$@"\n`;
+	return `#!/bin/sh\nexec node '${quoted}' ${OWNED_LAUNCHER_ARG} "$@"\n`;
 }
 
 /** Windows batch wrapper running the dispatcher next to it with `node` from PATH. */
@@ -441,7 +447,7 @@ export function windowsWrapperSource()         {
 	// `EXIT /B` with no argument returns the child's exit code without expanding
 	// `%ERRORLEVEL%`, so an inherited ERRORLEVEL environment variable cannot shadow
 	// the dynamic value node just set.
-	return ["@ECHO OFF", "SETLOCAL DisableDelayedExpansion", `SET "GSLITE_OWNED_LAUNCHER=%~dp0${DISPATCHER}"`, `node "%~dp0${DISPATCHER}" %*`, "EXIT /B", ""].join("\r\n");
+	return ["@ECHO OFF", "SETLOCAL DisableDelayedExpansion", `node "%~dp0${DISPATCHER}" ${OWNED_LAUNCHER_ARG} %*`, "EXIT /B", ""].join("\r\n");
 }
 
 
@@ -528,7 +534,9 @@ export async function verifyBundledDispatcher(home        )                     
 	if (file.bytes.equals(Buffer.from(knownSource))) return dispatcher;
 	// --eval leaves argv[1] as the first user argument. Supply the script slot
 	// expected by the same trusted standalone source; stdin stays the RPC stream.
-	return { path: dispatcher, nodeArgs: ["--input-type=module", "--eval", `process.argv.splice(1, 0, ${JSON.stringify(dispatcher)});\n${knownSource}`, "--"] };
+	// This routing is a bootstrap, never a wrapper. Strip the private sentinel even
+	// when this verified target is used without runBundledDispatcher.
+	return { path: dispatcher, nodeArgs: ["--input-type=module", "--eval", `process.argv = [process.argv[0], ${JSON.stringify(dispatcher)}, ...process.argv.slice(1).filter(arg => arg !== ${JSON.stringify(OWNED_LAUNCHER_ARG)})];\n${knownSource}`, "--"] };
 }
 
 /**

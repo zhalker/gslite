@@ -137,9 +137,23 @@ test("append preserves existing bytes and mode; existing exact line is a no-op; 
 	assert.equal(planPathEntry(f.input).kind, "none");
 	fs.appendFileSync(target, "# concurrent\n");
 	assert.deepEqual(revertPathEntry(result.receipt, {}), { status: "removed" });
-	assert.equal(fs.readFileSync(target, "utf8"), "# previous, no newline\n# concurrent\n");
+	// Both added newlines belonged to our append; the two unrelated byte ranges survive.
+	assert.equal(fs.readFileSync(target, "utf8"), "# previous, no newline# concurrent\n");
 	assert.equal(fs.statSync(target).mode & 0o777, mode);
 	assert.equal(revertPathEntry(result.receipt, {}).status, "kept");
+});
+
+test("legacy receipts never guess ownership of an unrecorded separator", (t) => {
+	const f = fixture(t);
+	const target = path.join(f.home, ".bashrc");
+	fs.writeFileSync(target, "# previous, no newline");
+	const plan = profilePlan(f.input);
+	const { receipt } = changed(applyPathEntry(plan, { home: f.home }));
+	assert.equal(receipt.kind, "profile");
+	if (receipt.kind !== "profile") assert.fail("expected profile receipt");
+	const { separator: _separator, ...legacy } = receipt;
+	assert.equal(revertPathEntry(legacy, {}).status, "removed");
+	assert.equal(fs.readFileSync(target, "utf8"), "# previous, no newline\n");
 });
 
 test("rollback keeps an edited line and an independently replaced profile", (t) => {

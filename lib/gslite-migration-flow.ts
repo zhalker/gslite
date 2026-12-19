@@ -31,10 +31,12 @@ export interface MigrationFlowInput {
 	ownedLauncher?: boolean;
 	verifyLauncher(): Promise<unknown>;
 }
+// Legacy marker is always scrubbed, never accepted as evidence.
 export const OWNED_LAUNCHER_ENV = "GSLITE_OWNED_LAUNCHER";
+export const OWNED_LAUNCHER_ARG = "--gslite-owned-launcher-v1";
 export const OWNED_LAUNCHER_SYMBOL = "gslite.owned-launcher/v1";
 
-/** The dispatcher consumes the wrapper environment marker, then its trusted
+/** The dispatcher consumes the first-argument wrapper sentinel, then its trusted
  * Node --eval prelude supplies a process-local symbol to the selected entry.
  * Nothing is inherited by children, even when the selected version is old.
  * This is prompt provenance, not authentication against same-user code. */

@@ -878,6 +878,30 @@ test("a first session run auto-provisions the release into the state root and ha
 	}
 });
 
+test("initial and subsequent bootstrap hand-offs cannot forward user-typed wrapper evidence", async () => {
+	const sentinel = "--gslite-owned-launcher-v1";
+	for (const initial of [false, true]) {
+		for (const target of [dispatcherPath, { path: dispatcherPath, nodeArgs: ["--input-type=module", "--eval", "trusted routing", "--"] }]) {
+			const env = { GSLITE_OWNED_LAUNCHER: dispatcherPath, KEEP: "yes" };
+			const d = deps({
+				env,
+				hasBundledInstall: async () => false,
+				resolveBundledHandoff: async () => initial ? undefined : target,
+				verifyBundledDispatcher: async () => target,
+				prepareLayout: forbidden.prepareLayout,
+				ensurePiRust: forbidden.ensurePiRust,
+			});
+			assert.equal(await runGslite([sentinel, sentinel, "--link", "-p", "message", sentinel], d.value), 7);
+			assert.deepEqual(d.spawned.map(s => [s.command, s.args, s.env]), [[nodeExec, [
+				...(typeof target === "string" ? [target] : target.nodeArgs), "--link", "-p", "message",
+			], { KEEP: "yes" }]]);
+			assert.deepEqual(env, { GSLITE_OWNED_LAUNCHER: dispatcherPath, KEEP: "yes" }, "do not mutate the caller's environment");
+			assert.deepEqual(d.out, []);
+			if (!initial) assert.deepEqual(d.err, []);
+		}
+	}
+});
+
 test("the hand-off forwards a leading --isolated or --home so the bundled session keeps the chosen home", async () => {
 	const chosen = resolve("/work/agent-home");
 	for (const argv of [["--isolated", "-p", "hi"], ["--home", chosen, "-p", "hi"], [`--home=${chosen}`]]) {
