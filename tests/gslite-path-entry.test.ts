@@ -376,3 +376,39 @@ test("receipt failure preserves a concurrent profile append", (t) => {
 	assert.throws(() => applyPathEntry(plan, { home, fs: io }), /receipt failure/);
 	assert.equal(fs.readFileSync(profile, "utf8"), "original\nuser edit\n");
 });
+
+test("revert keeps adversarial profile edits: edited owned line, CRLF content, a line inserted before ours", (t) => {
+	// An edited owned line is never removed and the file is left byte for byte.
+	{
+		const f = fixture(t);
+		const target = path.join(f.home, ".bashrc");
+		fs.writeFileSync(target, "# before\n");
+		const plan = profilePlan(f.input);
+		const result = changed(applyPathEntry(plan, { home: f.home }));
+		const edited = fs.readFileSync(target, "utf8").replace(plan.line, `${plan.line} # user edit`);
+		fs.writeFileSync(target, edited);
+		assert.equal(revertPathEntry(result.receipt, {}).status, "kept");
+		assert.equal(fs.readFileSync(target, "utf8"), edited);
+	}
+	// CRLF content and a later appended line survive; only our line goes.
+	{
+		const f = fixture(t);
+		const target = path.join(f.home, ".bashrc");
+		fs.writeFileSync(target, "first\r\nsecond\r\n");
+		const result = changed(applyPathEntry(profilePlan(f.input), { home: f.home }));
+		fs.appendFileSync(target, "later\n");
+		assert.deepEqual(revertPathEntry(result.receipt, {}), { status: "removed" });
+		assert.equal(fs.readFileSync(target, "utf8"), "first\r\nsecond\r\nlater\n");
+	}
+	// A line inserted before ours (same file) survives; our line goes.
+	{
+		const f = fixture(t);
+		const target = path.join(f.home, ".bashrc");
+		fs.writeFileSync(target, "first\n");
+		const plan = profilePlan(f.input);
+		const result = changed(applyPathEntry(plan, { home: f.home }));
+		fs.writeFileSync(target, `first\ninserted\n${plan.line}\n`);
+		assert.deepEqual(revertPathEntry(result.receipt, {}), { status: "removed" });
+		assert.equal(fs.readFileSync(target, "utf8"), "first\ninserted\n");
+	}
+});
