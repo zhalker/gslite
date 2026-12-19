@@ -163,7 +163,7 @@ export function readGsliteChannelState(home        )                     {
 }
 
 // Temp file beside the target, then rename.
-function writeFileAtomic(path        , text        )       {
+export function writeFileAtomic(path        , text        )       {
 	mkdirSync(nodePath.dirname(path), { recursive: true, mode: 0o700 });
 	const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	let fd                    ;
