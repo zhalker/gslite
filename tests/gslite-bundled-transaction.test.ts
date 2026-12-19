@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { test } from "node:test";
@@ -481,5 +481,84 @@ test("a malformed version pin is refused by preparation and its empty stage remo
 		assert.deepEqual(calls, []);
 		await assertUnchanged(home, before);
 		assert.deepEqual(await stagingEntries(home), []);
+	});
+});
+
+const MAIN_COMMIT = "c".repeat(40);
+const GENTLE_COMMIT = "b".repeat(40);
+
+function mainBinary(home: string, commit: string): string {
+	return join(home, "main", "gentle-ai", commit, process.platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
+}
+
+function mainOperations(home: string, calls: Call[] = [], overrides: Partial<BundledStageOperations> = {}): BundledStageOperations {
+	const built = mainBinary(home, GENTLE_COMMIT);
+	return {
+		kind: "main",
+		home,
+		gentleAiCommit: GENTLE_COMMIT,
+		platform: process.platform,
+		installPackage: async ({ stage }) => { calls.push({ step: "install", stage }); await installFixture(stage); },
+		provisionGentleAi: async ({ stage }) => { calls.push({ step: "provision", stage }); },
+		buildGentleAiMain: async ({ stage }) => {
+			calls.push({ step: "build", stage });
+			await mkdir(dirname(built), { recursive: true });
+			await writeFile(built, "main binary");
+			if (process.platform !== "win32") await chmod(built, 0o755);
+			return built;
+		},
+		verifyGentleAi: async ({ stage, packageRoot }) => { calls.push({ step: "verify", stage, packageRoot }); return built; },
+		...overrides,
+	};
+}
+
+const registrationPath = (home: string) => join(home, "gentle-ai", "dev-binary.json");
+
+test("a main candidate publishes the built binary outside the payload and registers it atomically", async () => {
+	await withOldInstall(async (home) => {
+		const calls: Call[] = [];
+		const result = await installBundledVersion({ home, expectedVersion: PIN, operations: mainOperations(home, calls), kind: "main", gsliteCommit: MAIN_COMMIT, gentleAiCommit: GENTLE_COMMIT, platform: process.platform });
+		const pointer = JSON.parse(await readFile(join(home, "gslite", "current.json"), "utf8"));
+		assert.deepEqual(pointer, { schema: "gslite.bundled-current/v2", version: result.id, channel: "main", gsliteCommit: MAIN_COMMIT, gentleAiCommit: GENTLE_COMMIT });
+		const registration = JSON.parse(await readFile(registrationPath(home), "utf8"));
+		assert.deepEqual(registration, { schema: "gentle-pi.dev-binary/v1", path: mainBinary(home, GENTLE_COMMIT) });
+		assert.equal(result.gentleAiBinary, mainBinary(home, GENTLE_COMMIT));
+		assert.deepEqual(result.cleanupIssues, []);
+		assert.equal(await resolveBundledVersion(home), result.directory);
+		assert.deepEqual(calls.map((call) => call.step), ["install", "build", "verify", "verify"]);
+	});
+});
+
+test("a foreign dev-binary registration on main activation fails closed and leaves everything untouched", async () => {
+	await withOldInstall(async (home) => {
+		const before = await snapshot(home);
+		await mkdir(dirname(registrationPath(home)), { recursive: true });
+		const foreign = `${JSON.stringify({ schema: "gentle-pi.dev-binary/v1", path: join(home, "user", "gentle-ai") })}\n`;
+		await writeFile(registrationPath(home), foreign);
+		await assert.rejects(installBundledVersion({ home, expectedVersion: PIN, operations: mainOperations(home), kind: "main", gsliteCommit: MAIN_COMMIT, gentleAiCommit: GENTLE_COMMIT, platform: process.platform }), rejectsWith("activation-failed", (error) => {
+			assert.match(error.message, /not owned by the main channel/);
+		}));
+		assert.equal(await readFile(registrationPath(home), "utf8"), foreign, "the foreign registration was overwritten");
+		// The pointer must not have switched: the previous release selection stays reachable.
+		await assertUnchanged(home, before);
+	});
+});
+
+test("a main binary that changes after the build is rejected before the pointer switch", async () => {
+	await withOldInstall(async (home) => {
+		const before = await snapshot(home);
+		let verifications = 0;
+		const built = mainBinary(home, GENTLE_COMMIT);
+		const operations = mainOperations(home, [], {
+			verifyGentleAi: async () => {
+				verifications += 1;
+				if (verifications === 2) await writeFile(built, "tampered");
+				return built;
+			},
+		});
+		await assert.rejects(installBundledVersion({ home, expectedVersion: PIN, operations, kind: "main", gsliteCommit: MAIN_COMMIT, gentleAiCommit: GENTLE_COMMIT, platform: process.platform }), rejectsWith("verify-failed", (error) => {
+			assert.match(error.message, /does not match the built sha256/);
+		}));
+		await assertUnchanged(home, before);
 	});
 });

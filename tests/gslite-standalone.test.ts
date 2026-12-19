@@ -382,13 +382,12 @@ test("only leading launcher flags, setup, update, upgrade and deferred self-upda
 
 test("help and version texts name GSLite, the home and pi-rust", () => {
 	const help = helpText("0.1.0", PI_RUST_VERSION);
-	for (const needle of ["gslite", "setup", "gslite update [version]", "pi-rust release", "gslite upgrade [--channel release|main]", "gslite bundled-install", "upgrade GSLite in the bundled home", "release reinstalls the latest published", "main is not supported yet", "before pnpm", "<home>/bin", "<home>/gslite/versions", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
+	for (const needle of ["gslite", "setup", "gslite update [version]", "pi-rust release", "gslite upgrade [--channel release|main]", "gslite bundled-install", "upgrade GSLite in the bundled home", "release reinstalls the latest published", "main installs GSLite main", "needs Go on PATH", "before pnpm", "<home>/bin", "<home>/gslite/versions", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
 		assert.ok(help.includes(needle), `help mentions ${needle}`);
 	}
 	assert.equal(help.includes("gslite upgrade [version]"), false, "upgrade no longer names a pi-rust version");
 	assert.equal(help.includes("<home>/channel.json"), false, "help no longer names the legacy channel file");
-	assert.equal(help.includes("main installs GSLite main"), false, "help no longer advertises main support");
-	assert.equal(help.includes("Go "), false, "help no longer advertises a Go build for main");
+	assert.equal(help.includes("main is not supported yet"), false, "help no longer calls main unsupported");
 	assert.equal(versionText("0.1.0", PI_RUST_VERSION), "gslite 0.1.0 (pi-rust 0.12.56)\n");
 });
 
@@ -686,6 +685,12 @@ test("bundled-install report notes a freshly created home", () => {
 	assert.equal(lines[1], "created the bundled home (it did not exist before this command)");
 });
 
+test("bundled-install report names the built Gentle AI main commit for the main channel", () => {
+	const lines = bundledInstallReport({ channel: "main", spec: "github:zhalker/gslite#abc", version: "0.3.0-dev.1", binDir: "/home/jane/.gslite/bin", launcherPath: "/home/jane/.gslite/bin/gslite", cleanupIssues: [], createdHome: false, gsliteCommit: "a".repeat(40), gentleAiCommit: "b".repeat(40) }, "linux");
+	assert.equal(lines[0], "installed GSLite 0.3.0-dev.1 (main channel, github:zhalker/gslite#abc) into the bundled home");
+	assert.equal(lines[1], `built Gentle AI main at commit ${'b'.repeat(40)}`);
+});
+
 test("bundled-install and release upgrade run the bundled install on the state root without preparing the home", async () => {
 	for (const argv of [["bundled-install"], ["upgrade"], ["upgrade", "--channel=release"]] as const) {
 		const d = deps({ prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, spawn: forbidden.spawn });
@@ -699,10 +704,10 @@ test("bundled-install and release upgrade run the bundled install on the state r
 	}
 });
 
-test("upgrade --channel main fails closed before any home, launcher, stage or pointer change", async () => {
-	const d = deps({ ...forbidden, bundledInstall: async () => { throw new Error("the main channel target (github:zhalker/gslite#abc) is incomplete: the Gentle AI main build is not implemented in the bundled path, so it is refused and the release Gentle AI pin is not substituted; nothing was installed or changed"); } });
+test("upgrade --channel main reports a composition failure and exits 1 without preparing", async () => {
+	const d = deps({ ...forbidden, bundledInstall: async () => { throw new Error("the main channel builds Gentle AI from source and needs Go 1.25 or newer on PATH; install Go and rerun 'gslite upgrade --channel main'. Nothing was changed."); } });
 	assert.equal(await runGslite(["upgrade", "--channel", "main"], d.value), 1);
-	assert.match(d.err.join(""), /main channel target .* is incomplete: the Gentle AI main build is not implemented/);
+	assert.match(d.err.join(""), /needs Go .* on PATH/);
 	assert.deepEqual(d.out, []);
 	assert.deepEqual(d.calls, []);
 });

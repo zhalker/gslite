@@ -1,5 +1,8 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { GENTLE_AI_DEV_BINARY_ENV, resolveGentleAiBinary } from "./gentle-ai-binary.ts";
 
 /**
  * Stage preparation for a GSLite bundled candidate (T5). It installs and checks
@@ -30,7 +33,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 export const GSLITE_PACKAGE_NAME = "@zhalker/gslite";
 
-export type BundledStageErrorCode = "invalid-expected-version" | "invalid-stage" | "install-failed" | "invalid-package" | "invalid-dependency" | "gentle-ai-provision-failed" | "gentle-ai-invalid";
+export type BundledStageErrorCode = "invalid-expected-version" | "invalid-stage" | "install-failed" | "invalid-package" | "invalid-dependency" | "gentle-ai-provision-failed" | "gentle-ai-build-failed" | "gentle-ai-invalid";
 
 export class BundledStageError extends Error {
 	readonly code: BundledStageErrorCode;
@@ -46,12 +49,24 @@ export interface BundledStageContext {
 	stage: string;
 }
 
+/** "release" provisions the package-local Gentle AI; "main" builds Gentle AI main from source. */
+export type BundledKind = "release" | "main";
+
 export interface BundledStageOperations {
+	readonly kind?: BundledKind;
+	/** main only: the resolved immutable Gentle AI commit the build pins. */
+	readonly gentleAiCommit?: string;
+	/** main only: the bundled home (build output root `<home>/main/gentle-ai`). */
+	readonly home?: string;
+	/** main only: the platform to build for ("win32", "linux", ...). */
+	readonly platform?: string;
 	/** Install the candidate under `<stage>/node_modules/@zhalker/gslite`, isolated from any global prefix and user config. */
 	installPackage(context: BundledStageContext): Promise<void>;
-	/** Explicitly provision the candidate's package-local Gentle AI; lifecycle scripts the package manager may have skipped are not relied on. */
+	/** Explicitly provision the candidate's package-local Gentle AI; lifecycle scripts the package manager may have skipped are not relied on. Release only. */
 	provisionGentleAi(context: BundledStageContext & { packageRoot: string }): Promise<void>;
-	/** Trusted verification of the provisioned binary; returns its path. See the integrity limit above. */
+	/** main only: build Gentle AI main at `gentleAiCommit` and return the built binary's absolute path. */
+	buildGentleAiMain?(context: BundledStageContext & { packageRoot: string }): Promise<string>;
+	/** Trusted verification of the provisioned or built binary; returns its path. See the integrity limit above. */
 	verifyGentleAi(context: BundledStageContext & { packageRoot: string }): Promise<string>;
 }
 
@@ -60,6 +75,12 @@ export interface PreparedBundledCandidate {
 	packageRoot: string;
 	version: string;
 	gentleAiBinary: string;
+	/** "package-local": the release pin inside `.gentle-ai`; "main-build": the built binary under `<home>/main/gentle-ai`. */
+	gentleAiKind: "package-local" | "main-build";
+	/** main only: the immutable Gentle AI commit the built binary pins. */
+	gentleAiCommit?: string;
+	/** sha256 of the verified binary, captured at build/provision time. */
+	gentleAiBinarySha256: string;
 }
 
 type Manifest = Record<string, unknown>;
@@ -67,6 +88,7 @@ type Manifest = Record<string, unknown>;
 const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const RELEASE = /^(\d+)\.(\d+)\.(\d+)$/;
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+const COMMIT = /^[0-9a-f]{40}$/;
 
 function fail(code: BundledStageErrorCode, message: string, cause?: unknown): never {
 	throw new BundledStageError(code, message, cause);
@@ -209,11 +231,56 @@ async function verifiedBinary(packageRoot: string, reported: unknown): Promise<s
 	});
 }
 
+/** The built Gentle AI main binary for a commit: `<home>/main/gentle-ai/<commit>/<gentle-ai|gentle-ai.exe>`. */
+export function mainGentleAiBinaryPath(home: string, commit: string, platform: string): string {
+	return join(home, "main", "gentle-ai", commit, platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
+}
+
+/** Every segment from `home` to the binary must be a real directory (the last a regular file) with no link at any segment. */
+async function assertMainBinaryConfined(home: string, path: string): Promise<void> {
+	if (!within(path, home)) throw new Error(`main Gentle AI binary escapes the home: ${path}`);
+	const segments = relative(home, path).split(sep);
+	let current = home;
+	for (const [index, segment] of segments.entries()) {
+		current = join(current, segment);
+		const details = await lstat(current);
+		const last = index === segments.length - 1;
+		if (details.isSymbolicLink() || (last ? !details.isFile() : !details.isDirectory())) {
+			throw new Error(`main Gentle AI binary is not a confined regular file: ${path}`);
+		}
+	}
+}
+
+function sha256File(path: string): Promise<string> {
+	return readFile(path).then((bytes) => createHash("sha256").update(bytes).digest("hex"));
+}
+
 /**
- * Install, check and provision one GSLite candidate inside `stage`. Steps run in
- * order and stop at the first failure: version pin check, stage check, install,
- * package identity, dependencies, Gentle AI provisioning, identity re-check,
- * dependency re-check (against the post-provision manifest), Gentle AI
+ * The trusted validation of a built Gentle AI main binary, independent of the running
+ * pin: real non-link directories, a regular non-symlink file, POSIX executable, and
+ * the running installation's `resolveGentleAiBinary` with a dev-binary override at the
+ * expected path plus a random nonexistent home (so no registration can be honored).
+ * Returns the path and the binary's sha256.
+ */
+export async function verifyMainGentleAiBinary(input: { home: string; commit: string; platform: string; packageRoot?: string }): Promise<{ path: string; sha256: string }> {
+	const { home, commit, platform } = input;
+	if (!COMMIT.test(commit)) throw new Error(`invalid Gentle AI commit ${JSON.stringify(commit)}`);
+	const path = mainGentleAiBinaryPath(home, commit, platform);
+	await assertMainBinaryConfined(home, path);
+	const details = await lstat(path);
+	if (platform !== "win32" && (details.mode & 0o111) === 0) throw new Error(`main Gentle AI binary is not a POSIX executable: ${path}`);
+	const randomHome = join(home, `.gentle-ai-main-verify-${randomUUID()}`);
+	const resolved = resolveGentleAiBinary(input.packageRoot ?? home, platform as NodeJS.Platform, readFileSync, { env: { [GENTLE_AI_DEV_BINARY_ENV]: path }, home: randomHome });
+	if (resolved !== path) throw new Error(`Gentle AI main binary resolved to ${resolved}, expected ${path}`);
+	return { path, sha256: await sha256File(path) };
+}
+
+/**
+ * Install, check and provision (or build) one GSLite candidate inside `stage`.
+ * Steps run in order and stop at the first failure: version pin check, stage
+ * check, install, package identity, dependencies, then for release Gentle AI
+ * provisioning and for main the Gentle AI main build, then identity re-check,
+ * dependency re-check (against the post-provision/build manifest), and Gentle AI
  * verification.
  */
 export async function prepareBundledCandidate(input: { stage: string; expectedVersion: string; operations: BundledStageOperations }): Promise<PreparedBundledCandidate> {
@@ -224,14 +291,34 @@ export async function prepareBundledCandidate(input: { stage: string; expectedVe
 	const packageRoot = await candidateRoot(stage);
 	const manifest = await verifyIdentity(packageRoot, expectedVersion);
 	await verifyDependencies(stage, packageRoot, manifest);
-	await checked("gentle-ai-provision-failed", "package-local Gentle AI provisioning failed", () => operations.provisionGentleAi({ stage, packageRoot }));
-	if (await candidateRoot(stage) !== packageRoot) fail("invalid-package", "GSLite candidate moved during provisioning");
+	const kind = operations.kind ?? "release";
+	if (kind === "release") {
+		await checked("gentle-ai-provision-failed", "package-local Gentle AI provisioning failed", () => operations.provisionGentleAi({ stage, packageRoot }));
+		if (await candidateRoot(stage) !== packageRoot) fail("invalid-package", "GSLite candidate moved during provisioning");
+		const manifestAfter = await verifyIdentity(packageRoot, expectedVersion);
+		// Provisioning could have dropped or replaced a dependency, so the full set is
+		// re-verified against the manifest read after provisioning before the candidate
+		// is trusted or its version is reused for the result.
+		await verifyDependencies(stage, packageRoot, manifestAfter);
+		const reported = await checked("gentle-ai-invalid", "package-local Gentle AI verification failed", () => operations.verifyGentleAi({ stage, packageRoot }));
+		const gentleAiBinary = await verifiedBinary(packageRoot, reported);
+		return { stage, packageRoot, version: manifestAfter.version, gentleAiBinary, gentleAiKind: "package-local", gentleAiBinarySha256: await sha256File(gentleAiBinary) };
+	}
+	if (kind !== "main") fail("invalid-stage", `unknown stage kind ${JSON.stringify(kind)}`);
+	const { home, gentleAiCommit, platform } = operations;
+	if (typeof home !== "string" || typeof gentleAiCommit !== "string" || typeof platform !== "string") {
+		fail("gentle-ai-build-failed", "the main channel operations must carry home, gentleAiCommit and platform");
+	}
+	if (typeof operations.buildGentleAiMain !== "function") fail("gentle-ai-build-failed", "the main channel operations must provide buildGentleAiMain");
+	const built = await checked("gentle-ai-build-failed", "Gentle AI main build failed", () => operations.buildGentleAiMain!({ stage, packageRoot }));
+	const expectedBinary = mainGentleAiBinaryPath(home, gentleAiCommit, platform);
+	if (built !== expectedBinary) fail("gentle-ai-build-failed", `Gentle AI main build reported ${built}, expected ${expectedBinary}`);
+	if (await candidateRoot(stage) !== packageRoot) fail("invalid-package", "GSLite candidate moved during the Gentle AI main build");
 	const manifestAfter = await verifyIdentity(packageRoot, expectedVersion);
-	// Provisioning could have dropped or replaced a dependency, so the full set is
-	// re-verified against the manifest read after provisioning before the candidate
-	// is trusted or its version is reused for the result.
+	// The build runs the candidate's own toolchain but must not have dropped or
+	// replaced a dependency, so the full set is re-verified afterwards.
 	await verifyDependencies(stage, packageRoot, manifestAfter);
-	const reported = await checked("gentle-ai-invalid", "package-local Gentle AI verification failed", () => operations.verifyGentleAi({ stage, packageRoot }));
-	const gentleAiBinary = await verifiedBinary(packageRoot, reported);
-	return { stage, packageRoot, version: manifestAfter.version, gentleAiBinary };
+	const reported = await checked("gentle-ai-invalid", "Gentle AI main verification failed", () => operations.verifyGentleAi({ stage, packageRoot }));
+	if (reported !== expectedBinary) fail("gentle-ai-invalid", `Gentle AI main verification reported ${reported}, expected ${expectedBinary}`);
+	return { stage, packageRoot, version: manifestAfter.version, gentleAiBinary: expectedBinary, gentleAiKind: "main-build", gentleAiCommit, gentleAiBinarySha256: await sha256File(expectedBinary) };
 }

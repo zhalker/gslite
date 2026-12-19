@@ -2,8 +2,19 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { isGentleAiWindowsGoVersionSupported } from "../scripts/gentle-ai-installer.mjs";
 import { GENTLE_AI_VERSION, gentleAiBinaryPath, resolveGentleAiBinary } from "./gentle-ai-binary.ts";
-import { GSLITE_PACKAGE_NAME, type BundledStageContext, type BundledStageOperations } from "./gslite-bundled-install.ts";
+import { GSLITE_PACKAGE_NAME, mainGentleAiBinaryPath, verifyMainGentleAiBinary, type BundledStageContext, type BundledStageOperations } from "./gslite-bundled-install.ts";
+import {
+	buildGentleAiMain,
+	findExecutableOnPath,
+	GENTLE_AI_MAIN_MINIMUM_GO_VERSION,
+	parseGoVersionOutput,
+	sealedGoEnvironment,
+	type UpgradeCommandOptions,
+	type UpgradeCommandResult,
+	type UpgradeRunCommand,
+} from "./gslite-upgrade.ts";
 
 /**
  * Production operations for prepareBundledCandidate (lib/gslite-bundled-install.ts):
@@ -104,7 +115,9 @@ export type BundledAdapterErrorCode =
 	| "installer-missing"
 	| "installer-failed"
 	| "gentle-ai-version-skew"
-	| "gentle-ai-unverified";
+	| "gentle-ai-unverified"
+	| "go-toolchain-unavailable"
+	| "gentle-ai-build-failed";
 
 export class BundledAdapterError extends Error {
 	readonly code: BundledAdapterErrorCode;
@@ -150,6 +163,18 @@ export interface BundledStageOperationsInput {
 	/** Source of the inherited OS variables only; default process.env. Read once, never modified. */
 	env?: Record<string, string | undefined>;
 	timeouts?: { installMs?: number; provisionMs?: number };
+	/** "release" (default) provisions the package-local Gentle AI; "main" builds Gentle AI main. */
+	kind?: "release" | "main";
+	/** main only: the bundled home (build output root `<home>/main/gentle-ai`). */
+	home?: string;
+	/** main only: the resolved immutable Gentle AI commit. */
+	gentleAiCommit?: string;
+	/** main only: the platform to build for; default process.platform. */
+	platform?: string;
+	/** main only: stdout/stderr-capturing runner for the Go build (unlike `runner`, its output is returned). */
+	runCommand?: UpgradeRunCommand;
+	/** main only: optional progress log. */
+	log?: (message: string) => void;
 }
 
 export const BUNDLED_SCRATCH_PREFIX = "gslite-adapter-";
@@ -162,6 +187,9 @@ const UNSAFE_CHARACTERS = /[\0\r\n]/;
 const DEFAULT_INSTALL_TIMEOUT_MS = 10 * 60_000;
 // The Windows installer may build Gentle AI from source (its go install alone may take 15 minutes).
 const DEFAULT_PROVISION_TIMEOUT_MS = 30 * 60_000;
+const PROBE_TIMEOUT_MS = 2 * 60_000;
+const OUTPUT_TAIL_LINES = 15;
+const OUTPUT_TAIL_CHARS = 2000;
 
 /** Upper-cased names of the only variables copied from the caller's environment. */
 export const INHERITED_VARIABLES: ReadonlySet<string> = new Set([
@@ -173,6 +201,45 @@ export const INHERITED_VARIABLES: ReadonlySet<string> = new Set([
 
 function fail(code: BundledAdapterErrorCode, message: string, cause?: unknown): never {
 	throw new BundledAdapterError(code, message, cause);
+}
+
+function message(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function outputTail(result: UpgradeCommandResult): string {
+	const text = (result.stderr.trim() || result.stdout.trim() || "no output").split(/\r?\n/).slice(-OUTPUT_TAIL_LINES).join("\n");
+	return text.length > OUTPUT_TAIL_CHARS ? text.slice(-OUTPUT_TAIL_CHARS) : text;
+}
+
+async function runChecked(run: UpgradeRunCommand, command: string, args: readonly string[], options: UpgradeCommandOptions, label: string): Promise<UpgradeCommandResult> {
+	let result: UpgradeCommandResult;
+	try {
+		result = await run(command, args, options);
+	} catch (error) {
+		throw new Error(`${label} could not run: ${message(error)}`);
+	}
+	if (result.code !== 0) throw new Error(`${label} failed (${result.code === null ? "terminated" : `exit ${result.code}`}):\n${outputTail(result)}`);
+	return result;
+}
+
+/** Mirrors the established resolver: an absolute Go toolchain whose reported version is supported. */
+async function resolveGoToolchain(env: Record<string, string | undefined>, platform: string, runCommand: UpgradeRunCommand, scratch: string): Promise<string> {
+	const requirement = `the main channel builds Gentle AI from source and needs Go ${GENTLE_AI_MAIN_MINIMUM_GO_VERSION} or newer on PATH`;
+	const goPath = findExecutableOnPath("go", env, platform);
+	if (!goPath) fail("go-toolchain-unavailable", `${requirement}; install Go and rerun 'gslite upgrade --channel main'. Nothing was changed.`);
+	let output: string;
+	try {
+		const result = await runChecked(runCommand, goPath, ["version"], { cwd: scratch, env: sealedGoEnvironment(goPath, scratch, platform, env), timeoutMs: PROBE_TIMEOUT_MS, shell: false }, `${goPath} version`);
+		output = result.stdout.trim();
+	} catch (error) {
+		fail("go-toolchain-unavailable", `${requirement}; ${message(error)}. Nothing was changed.`, error);
+	}
+	const version = parseGoVersionOutput(output);
+	if (!version || !isGentleAiWindowsGoVersionSupported(version)) {
+		fail("go-toolchain-unavailable", `${requirement}; found ${JSON.stringify(output || "no version")} at ${goPath}. Nothing was changed.`);
+	}
+	return goPath;
 }
 
 /** The spec unchanged when it is an explicit, option-free GSLite candidate; throws invalid-candidate-spec otherwise. */
@@ -454,7 +521,16 @@ export async function withBundledStageOperations<T>(input: BundledStageOperation
 	if (typeof runner !== "function") fail("invalid-configuration", "a command runner is required");
 	const installMs = positive(input.timeouts?.installMs, DEFAULT_INSTALL_TIMEOUT_MS);
 	const provisionMs = positive(input.timeouts?.provisionMs, DEFAULT_PROVISION_TIMEOUT_MS);
-	const inherited = inheritedEnvironment(input.env ?? process.env);
+	const kind = input.kind ?? "release";
+	const platform = input.platform ?? process.platform;
+	const mainHome = input.home;
+	const mainCommit = input.gentleAiCommit;
+	const mainRun = input.runCommand;
+	const parentEnv = input.env ?? process.env;
+	if (kind === "main" && (typeof mainHome !== "string" || typeof mainCommit !== "string" || typeof mainRun !== "function")) {
+		fail("invalid-configuration", "the main channel needs home, gentleAiCommit and a stdout-capturing runCommand");
+	}
+	const inherited = inheritedEnvironment(parentEnv);
 	const root = await canonicalScratchRoot(input.scratchRoot);
 	const paths = await createScratch(root);
 	let released = false;
@@ -472,6 +548,8 @@ export async function withBundledStageOperations<T>(input: BundledStageOperation
 	};
 
 	const operations: BundledStageOperations = {
+		kind,
+		...(kind === "main" ? { gentleAiCommit: mainCommit, home: mainHome, platform } : {}),
 		async installPackage({ stage }: BundledStageContext) {
 			const args = [
 				...npm.args, "install",
@@ -511,7 +589,27 @@ export async function withBundledStageOperations<T>(input: BundledStageOperation
 				await release(failure);
 			}
 		},
+		async buildGentleAiMain({ packageRoot }) {
+			// reuse-if-valid: an existing binary at this commit that already validates is
+			// reused, so a published, currently-registered binary is never rebuilt over.
+			try {
+				await verifyMainGentleAiBinary({ home: mainHome as string, commit: mainCommit as string, platform, packageRoot });
+				return mainGentleAiBinaryPath(mainHome as string, mainCommit as string, platform);
+			} catch {
+				// Missing or invalid: build from source below.
+			}
+			const goPath = await resolveGoToolchain(parentEnv, platform, mainRun as UpgradeRunCommand, paths.root);
+			try {
+				const built = await buildGentleAiMain({ home: mainHome as string, commit: mainCommit as string, goPath, platform, env: parentEnv, runCommand: mainRun as UpgradeRunCommand, log: input.log });
+				return built.binaryPath;
+			} catch (error) {
+				fail("gentle-ai-build-failed", `Gentle AI main build failed at commit ${mainCommit}: ${message(error)}`, error);
+			}
+		},
 		async verifyGentleAi({ packageRoot }) {
+			if (kind === "main") {
+				return (await verifyMainGentleAiBinary({ home: mainHome as string, commit: mainCommit as string, platform, packageRoot })).path;
+			}
 			return verifyWithRunningResolver(root, packageRoot);
 		},
 	};

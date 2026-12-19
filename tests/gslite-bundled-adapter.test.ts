@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { test } from "node:test";
@@ -248,7 +248,14 @@ async function snapshot(directory: string): Promise<Record<string, string>> {
 		const prepared = await prepare(stage, input(calls, scratchRoot));
 		const realStage = await realpath(stage);
 		const packageRoot = join(realStage, "node_modules", "@zhalker", "gslite");
-		assert.deepEqual(prepared, { stage: realStage, packageRoot, version: PIN, gentleAiBinary: join(packageRoot, ".gentle-ai", RUNTIME, "gentle-ai.exe") });
+		assert.deepEqual(prepared, {
+			stage: realStage,
+			packageRoot,
+			version: PIN,
+			gentleAiBinary: join(packageRoot, ".gentle-ai", RUNTIME, "gentle-ai.exe"),
+			gentleAiKind: "package-local",
+			gentleAiBinarySha256: createHash("sha256").update("fixture Windows source build").digest("hex"),
+		});
 		assert.equal(calls.length, 2);
 		const [npm, installer] = calls as [Recorded, Recorded];
 		const scratch = scratchOf(npm);
@@ -616,5 +623,43 @@ test("the generated runtime still rejects a .ts npm file (the build-script rewri
 			});
 		}
 		assert.deepEqual(await readdir(scratchRoot), []);
+	});
+});
+
+const MAIN_COMMIT = "a".repeat(40);
+
+function mainInput(calls: Recorded[], scratchRoot: string, home: string, runCommand: (command: string, args: readonly string[], options: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number; shell: boolean }) => Promise<{ code: number | null; stdout: string; stderr: string }>, extra: Record<string, unknown> = {}): BundledStageOperationsInput {
+	return { ...input(calls, scratchRoot), kind: "main", home, gentleAiCommit: MAIN_COMMIT, platform: process.platform, runCommand, ...extra };
+}
+
+test("main reuses an existing valid built binary without invoking Go", async () => {
+	await withHome(async ({ root, stage, scratchRoot }) => {
+		const home = join(root, "main-home");
+		await mkdir(home, { recursive: true });
+		const binary = join(home, "main", "gentle-ai", MAIN_COMMIT, process.platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
+		await writeFixture(binary, "main binary");
+		if (process.platform !== "win32") await chmod(binary, 0o755);
+		const calls: Recorded[] = [];
+		let ranGo = false;
+		const runCommand = async () => { ranGo = true; return { code: 0, stdout: "", stderr: "" }; };
+		const prepared = await withBundledStageOperations(mainInput(calls, scratchRoot, home, runCommand), (operations) => prepareBundledCandidate({ stage, expectedVersion: PIN, operations }));
+		assert.equal(prepared.gentleAiKind, "main-build");
+		assert.equal(prepared.gentleAiBinary, binary);
+		assert.equal(ranGo, false, "the Go toolchain was probed instead of reusing the valid binary");
+	});
+});
+
+test("main fails closed when Go is missing from PATH", async () => {
+	await withHome(async ({ root, stage, scratchRoot }) => {
+		const noGo = join(root, "no-go");
+		await mkdir(noGo);
+		const home = join(root, "main-home");
+		await mkdir(home, { recursive: true });
+		const calls: Recorded[] = [];
+		const runCommand = async () => ({ code: 0, stdout: "", stderr: "" });
+		await assert.rejects(
+			withBundledStageOperations(mainInput(calls, scratchRoot, home, runCommand, { env: { Path: noGo, PATHEXT: ".EXE" } }), (operations) => prepareBundledCandidate({ stage, expectedVersion: PIN, operations })),
+			stageError("gentle-ai-build-failed", "go-toolchain-unavailable"),
+		);
 	});
 });

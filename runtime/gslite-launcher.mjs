@@ -887,6 +887,10 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 
 
 
+
+
+
+
 const UPDATE_USAGE = "Usage: gslite update [version]";
 const UPGRADE_USAGE = "Usage: gslite upgrade [--channel release|main]";
 const BUNDLED_INSTALL_USAGE = "Usage: gslite bundled-install";
@@ -1019,8 +1023,8 @@ export function helpText(version        , piRustVersion        )         {
 		"      bin directory before pnpm (nothing is written to PATH)",
 		"  gslite upgrade [--channel release|main]",
 		"      upgrade GSLite in the bundled home; release reinstalls the latest published",
-		"      GSLite (npm, else the GitHub release); main is not supported yet and fails",
-		"      closed without changing anything",
+		"      GSLite (npm, else the GitHub release); main installs GSLite main and builds",
+		"      Gentle AI main from source (needs Go on PATH), failing closed on any failure",
 		"  gslite --help | -h         show this help",
 		"  gslite --version | -v      show the GSLite and pi-rust versions",
 		"",
@@ -1060,6 +1064,7 @@ export function bundledInstallReport(outcome                             , platf
 	const lines = [
 		`installed GSLite ${outcome.version} (${outcome.channel} channel, ${outcome.spec}) into the bundled home`,
 	];
+	if (outcome.channel === "main" && outcome.gentleAiCommit) lines.push(`built Gentle AI main at commit ${outcome.gentleAiCommit}`);
 	if (outcome.createdHome) lines.push("created the bundled home (it did not exist before this command)");
 	lines.push(`owned launcher: ${outcome.launcherPath}`);
 	lines.push("no PATH or shell profile was changed, and the previous global gslite was left unchanged");

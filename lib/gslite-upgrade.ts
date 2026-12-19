@@ -602,9 +602,30 @@ export async function buildGentleAiMain(input: GentleAiMainBuildInput): Promise<
 		const reported = (await runChecked(input.runCommand, staged, ["version"], { cwd: buildDirectory, env: environment, timeoutMs: PROBE_TIMEOUT_MS, shell: false }, `${executable} version`)).stdout;
 		if (!new RegExp(`^${escapeRegExp(expected)}\\r?\\n?$`).test(reported)) throw new Error(`the built binary reported ${JSON.stringify(reported.trim())}; expected ${JSON.stringify(expected)}`);
 		const published = nodePath.join(binariesRoot, commit);
-		rmSync(published, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-		renameSync(staging, published);
-		staging = undefined;
+		// Never delete a published binary before its replacement is in place: move any
+		// previous build aside, rename the verified staging into place, then drop the aside.
+		const aside = nodePath.join(binariesRoot, `.${commit}.aside-${process.pid}-${randomBytes(8).toString("hex")}`);
+		let previousMoved = false;
+		try {
+			renameSync(published, aside);
+			previousMoved = true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		try {
+			renameSync(staging, published);
+			staging = undefined;
+		} catch (error) {
+			if (previousMoved) {
+				try {
+					renameSync(aside, published);
+				} catch {
+					// Best effort: leave the aside; the build failed closed.
+				}
+			}
+			throw error;
+		}
+		if (previousMoved) rmSync(aside, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 		return { binaryPath: nodePath.join(published, executable), version };
 	} finally {
 		if (staging !== undefined) rmSync(staging, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

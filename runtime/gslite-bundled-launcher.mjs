@@ -15,18 +15,24 @@ import { isAbsolute, join } from "node:path";
  * switches through the store pointer never rewrite them:
  *   - `gslite-dispatch.mjs`: a standalone ES module importing Node built-ins only.
  *     It reads `<home>/gslite/current.json` strictly (regular non-link file of at
- *     most 4 KiB holding exactly `{schema: "gslite.bundled-current/v1", version}`,
- *     with the store's version identifier rule), requires every segment of
+ *     most 4 KiB holding a v1 `{schema:"gslite.bundled-current/v1", version}`
+ *     (implicit release) or a v2 `{schema:"gslite.bundled-current/v2", version,
+ *     channel, ...}` with the store's version identifier rule and, for main,
+ *     40-hex `gsliteCommit`/`gentleAiCommit`), requires every segment of
  *     `<home>/gslite/versions/<id>/payload/node_modules/@zhalker/gslite/bin/gslite.mjs`
  *     to be a real directory or regular file reached without links or junctions
  *     (so a package-manager layout that links the package directory, as pnpm does,
  *     fails closed), checks that the real path equals that expected path, and runs
  *     it as a separate process with its own Node (`process.execPath`), forwarding
  *     arguments, environment, stdio and the exit code; a signal that ends the child
- *     is re-raised. SIGTERM and SIGHUP are forwarded to the child; SIGINT/SIGBREAK
- *     are forwarded only when the dispatcher has no terminal (a terminal Ctrl+C
- *     already reaches the child through the foreground process group, so forwarding
- *     there would deliver it twice). Any refusal exits 1 with
+ *     is re-raised. For a `main` pointer it derives the expected dev-binary
+ *     registration (`<home>/gentle-ai/dev-binary.json`) and repairs it atomically
+ *     under the activation lock (fail closed if the lock is held or a foreign
+ *     registration exists); a missing or invalid main binary refuses to start with
+ *     no silent release fallback. SIGTERM and SIGHUP are forwarded to the child;
+ *     SIGINT/SIGBREAK are forwarded only when the dispatcher has no terminal (a
+ *     terminal Ctrl+C already reaches the child through the foreground process
+ *     group, so forwarding there would deliver it twice). Any refusal exits 1 with
  *     `gslite launcher: <reason>`.
  *   - `gslite`: a POSIX `sh` wrapper, `exec node '<home>/bin/gslite-dispatch.mjs' "$@"`.
  *   - `gslite.cmd`: a Windows wrapper, `node "%~dp0gslite-dispatch.mjs" %*`.
@@ -151,14 +157,19 @@ export function bundledDispatcherSource(home        )         {
 	return `// GSLite bundled launcher dispatcher (generated, ${BUNDLED_LAUNCHER_MARKER_SCHEMA}).
 // Standalone: imports Node built-ins only and runs the version selected by the
 // store pointer as a separate Node process. Do not edit; reinstall the launcher.
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 const HOME = ${JSON.stringify(home)};
-const POINTER_SCHEMA = "gslite.bundled-current/v1";
+const POINTER_SCHEMA_V1 = "gslite.bundled-current/v1";
+const POINTER_SCHEMA_V2 = "gslite.bundled-current/v2";
+const DEV_BINARY_SCHEMA = "gentle-pi.dev-binary/v1";
+const LOCK_SCHEMA = "gslite.bundled-activation-lock/v1";
 const VERSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const COMMIT = /^[0-9a-f]{40}$/;
 const MAX_POINTER_BYTES = 4096;
 const ENTRY = ["payload", "node_modules", "@zhalker", "gslite", "bin", "gslite.mjs"];
 
@@ -196,12 +207,124 @@ function selectedVersion() {
 		throw new Refusal("invalid current pointer: " + pointer);
 	}
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Refusal("invalid current pointer: " + pointer);
-	const keys = Object.keys(value).sort();
-	if (keys.length !== 2 || keys[0] !== "schema" || keys[1] !== "version" || value.schema !== POINTER_SCHEMA) {
-		throw new Refusal("invalid current pointer: " + pointer);
-	}
 	if (typeof value.version !== "string" || !VERSION_ID.test(value.version)) throw new Refusal("invalid version selected in " + pointer);
-	return value.version;
+	if (value.schema === POINTER_SCHEMA_V1) {
+		if (Object.keys(value).sort().join(",") !== "schema,version") throw new Refusal("invalid current pointer: " + pointer);
+		return { version: value.version, channel: "release" };
+	}
+	if (value.schema === POINTER_SCHEMA_V2) {
+		if (value.channel === "release" && Object.keys(value).sort().join(",") === "channel,schema,version") {
+			return { version: value.version, channel: "release" };
+		}
+		if (value.channel === "main" && Object.keys(value).sort().join(",") === "channel,gentleAiCommit,gsliteCommit,schema,version"
+			&& typeof value.gsliteCommit === "string" && COMMIT.test(value.gsliteCommit)
+			&& typeof value.gentleAiCommit === "string" && COMMIT.test(value.gentleAiCommit)) {
+			return { version: value.version, channel: "main", gsliteCommit: value.gsliteCommit, gentleAiCommit: value.gentleAiCommit };
+		}
+	}
+	throw new Refusal("invalid current pointer: " + pointer);
+}
+
+function isInsideMain(path) {
+	const root = join(HOME, "main", "gentle-ai");
+	const rel = relative(root, path);
+	return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+}
+
+function writeAtomic(path, text) {
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+	const temp = path + "." + process.pid + "." + randomBytes(8).toString("hex") + ".tmp";
+	let fd;
+	try {
+		fd = openSync(temp, "wx", 0o600);
+		writeFileSync(fd, text);
+		fsyncSync(fd);
+		closeSync(fd);
+		fd = undefined;
+		renameSync(temp, path);
+	} catch (error) {
+		if (fd !== undefined) { try { closeSync(fd); } catch {} }
+		try { unlinkSync(temp); } catch {}
+		throw error;
+	}
+}
+
+function withActivationLock(fn) {
+	const lock = join(HOME, "gslite", "activation.lock");
+	const content = JSON.stringify({ schema: LOCK_SCHEMA, pid: process.pid, token: randomBytes(16).toString("hex") }) + "\\n";
+	let fd;
+	try {
+		fd = openSync(lock, "wx", 0o600);
+	} catch (error) {
+		if (error.code === "EEXIST") throw new Refusal("the GSLite activation lock is held: " + lock + ". Another activation may be running; remove it manually only after confirming no gslite activation is running.");
+		throw new Refusal("could not acquire the GSLite activation lock: " + lock + ": " + error.message);
+	}
+	try {
+		writeFileSync(fd, content);
+	} catch (error) {
+		try { closeSync(fd); } catch {}
+		try { unlinkSync(lock); } catch {}
+		throw new Refusal("could not write the GSLite activation lock: " + lock + ": " + error.message);
+	}
+	const release = () => {
+		try { closeSync(fd); } catch {}
+		try {
+			const details = lstatSync(lock);
+			if (details.isFile() && !details.isSymbolicLink() && readFileSync(lock, "utf8") === content) unlinkSync(lock);
+		} catch {}
+	};
+	try {
+		return fn();
+	} finally {
+		release();
+	}
+}
+
+function reconcileMain(selected) {
+	const expected = join(HOME, "main", "gentle-ai", selected.gentleAiCommit, process.platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
+	const segments = relative(HOME, expected).split(sep);
+	let current = HOME;
+	for (let index = 0; index < segments.length; index += 1) {
+		current = join(current, segments[index]);
+		let details;
+		try {
+			details = lstatSync(current);
+		} catch {
+			throw new Refusal("the main Gentle AI binary is missing or invalid: " + expected);
+		}
+		const last = index === segments.length - 1;
+		if (details.isSymbolicLink() || (last ? !details.isFile() : !details.isDirectory())) {
+			throw new Refusal("the main Gentle AI binary is missing or invalid: " + expected);
+		}
+	}
+	if (process.platform !== "win32" && (lstatSync(expected).mode & 0o111) === 0) {
+		throw new Refusal("the main Gentle AI binary is not executable: " + expected);
+	}
+	const registration = join(HOME, "gentle-ai", "dev-binary.json");
+	const expectedText = JSON.stringify({ schema: DEV_BINARY_SCHEMA, path: expected }) + "\\n";
+	withActivationLock(() => {
+		let currentPath;
+		try {
+			const text = readFileSync(registration, "utf8");
+			let parsed;
+			try { parsed = JSON.parse(text); } catch { parsed = undefined; }
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const keys = Object.keys(parsed).sort();
+				if (keys.length === 2 && keys[0] === "path" && keys[1] === "schema" && parsed.schema === DEV_BINARY_SCHEMA && typeof parsed.path === "string" && parsed.path.length > 0) {
+					currentPath = parsed.path;
+				}
+			}
+		} catch (error) {
+			if (!missing(error)) throw new Refusal("could not read the dev-binary registration: " + registration + ": " + error.message);
+		}
+		if (currentPath !== undefined) {
+			if (currentPath === expected) return;
+			if (!isInsideMain(currentPath)) {
+				throw new Refusal("a dev-binary registration at " + registration + " is not owned by the main channel (points to " + JSON.stringify(currentPath) + "); refusing to overwrite it");
+			}
+		}
+		writeAtomic(registration, expectedText);
+	});
 }
 
 function selectedEntry(id) {
@@ -265,7 +388,9 @@ function run(entry, args) {
 }
 
 try {
-	run(selectedEntry(selectedVersion()), process.argv.slice(2));
+	const selected = selectedVersion();
+	if (selected.channel === "main") reconcileMain(selected);
+	run(selectedEntry(selected.version), process.argv.slice(2));
 } catch (error) {
 	const reason = error instanceof Refusal ? error.message : "unexpected error: " + (error && error.message);
 	process.stderr.write("gslite launcher: " + reason + "\\n");

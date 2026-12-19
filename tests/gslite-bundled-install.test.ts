@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -77,7 +78,14 @@ test("prepares a verified candidate inside the stage after explicit Gentle AI pr
 		const calls: string[] = [];
 		const prepared = await prepareBundledCandidate({ stage, expectedVersion: PIN, operations: fixtureOperations(calls) });
 		const packageRoot = await realpath(candidateRoot(stage));
-		assert.deepEqual(prepared, { stage: await realpath(stage), packageRoot, version: "0.2.0", gentleAiBinary: binaryPath(packageRoot) });
+		assert.deepEqual(prepared, {
+			stage: await realpath(stage),
+			packageRoot,
+			version: "0.2.0",
+			gentleAiBinary: binaryPath(packageRoot),
+			gentleAiKind: "package-local",
+			gentleAiBinarySha256: createHash("sha256").update("binary").digest("hex"),
+		});
 		assert.deepEqual(calls, ["install", "provision", "verify"]);
 		assert.deepEqual(await readdir(root), ["stage"]);
 	});
@@ -302,6 +310,36 @@ test("a provisioned candidate whose dependency was dropped is rejected before ve
 		});
 		await assert.rejects(prepareBundledCandidate({ stage, expectedVersion: PIN, operations }), rejectsWith("invalid-dependency"));
 		assert.deepEqual(calls, ["install", "provision"]);
+	});
+});
+
+test("main prepares a candidate by building Gentle AI main instead of provisioning the release", async () => {
+	await withStage(async (stage, root) => {
+		const calls: string[] = [];
+		const home = join(root, "home");
+		await mkdir(home, { recursive: true });
+		const commit = "a".repeat(40);
+		const built = join(home, "main", "gentle-ai", commit, process.platform === "win32" ? "gentle-ai.exe" : "gentle-ai");
+		await mkdir(dirname(built), { recursive: true });
+		await writeFile(built, "main binary");
+		if (process.platform !== "win32") await chmod(built, 0o755);
+		const operations: BundledStageOperations = {
+			kind: "main",
+			home,
+			gentleAiCommit: commit,
+			platform: process.platform,
+			installPackage: async ({ stage: target }: { stage: string }) => { calls.push("install"); await installFixture(target); },
+			provisionGentleAi: async () => { calls.push("provision"); },
+			buildGentleAiMain: async () => { calls.push("build"); return built; },
+			verifyGentleAi: async () => { calls.push("verify"); return built; },
+		};
+		const prepared = await prepareBundledCandidate({ stage, expectedVersion: PIN, operations });
+		const packageRoot = await realpath(candidateRoot(stage));
+		assert.deepEqual(calls, ["install", "build", "verify"]);
+		assert.equal(prepared.gentleAiKind, "main-build");
+		assert.equal(prepared.gentleAiCommit, commit);
+		assert.equal(prepared.gentleAiBinary, built);
+		assert.equal(prepared.gentleAiBinarySha256, createHash("sha256").update("main binary").digest("hex"));
 	});
 });
 
