@@ -3,14 +3,17 @@
 // `.gslite` home. All logic lives in runtime/gslite-launcher.mjs; this file only
 // wires the real filesystem, provisioning and process spawn into it.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { agentNpmPackageManifestPath, agentSettingsPath, gsliteConfigPath, gsliteConfigText, gsliteLayout, gsliteOwnedDirs, parseGsliteConfig, resolveGsliteHome, resolvePiRustOverride, resolveUserPiHome, runGslite, spawnPiRustChild } from "../runtime/gslite-launcher.mjs";
 import { ensureActivePiRust, PI_RUST_VERSION, selectPiRustRuntime, upgradePiRust } from "../runtime/gslite-pi-rust.mjs";
+import { createExecFileRunner } from "../runtime/gslite-bundled-adapter.mjs";
+import { runBundledInstall } from "../runtime/gslite-bundled-command.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -329,47 +332,84 @@ function logProgress(message) {
 	process.stderr.write(`gslite: ${message}\n`);
 }
 
-// ---- gslite upgrade: real network and processes for runtime/gslite-upgrade.mjs ----
+// ---- gslite bundled-install / gslite upgrade: the owned-home bundled composition ----
 
 const FETCH_TIMEOUT_MS = 30_000;
-const OUTPUT_LIMIT = 1024 * 1024;
+const MAX_BODY_CHARS = 1024 * 1024;
 
-async function fetchText(url, headers) {
-	const response = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-	if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
-	return response.text();
-}
-
-// cmd.exe quoting for the npm/pnpm shims; the specs are validated plain tokens.
-function shellCommandLine(command, args) {
-	return [command, ...args].map((part) => (/^[A-Za-z0-9_@%+=:,./#-]+$/.test(part) ? part : `"${part.replace(/"/g, '\\"')}"`)).join(" ");
-}
-
-function runCommand(command, args, options) {
-	return new Promise((resolvePromise, reject) => {
-		const spawnOptions = { cwd: options.cwd, env: options.env, windowsHide: true, timeout: options.timeoutMs, stdio: ["ignore", "pipe", "pipe"] };
-		let child;
+// Bounded HTTPS fetch for the bundled resolver: redirects are never followed and
+// the whole request is bounded by FETCH_TIMEOUT_MS and the body by MAX_BODY_CHARS.
+// The resolver itself rejects a non-200, redirected or oversized answer; this
+// adapter only shapes the envelope.
+async function bundledFetch(url, headers) {
+	const response = await fetch(url, { headers, redirect: "manual", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+	let body = "";
+	if (response.body) {
+		const reader = response.body.getReader();
+		const decoder = new TextDecoder();
 		try {
-			child = options.shell ? spawn(shellCommandLine(command, args), { ...spawnOptions, shell: true }) : spawn(command, args, { ...spawnOptions, shell: false });
-		} catch (error) {
-			reject(error);
-			return;
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				body += decoder.decode(value, { stream: true });
+				if (body.length > MAX_BODY_CHARS) {
+					await reader.cancel().catch(() => {});
+					break;
+				}
+			}
+		} finally {
+			reader.releaseLock();
 		}
-		const output = { stdout: "", stderr: "" };
-		for (const name of ["stdout", "stderr"]) {
-			child[name].setEncoding("utf8");
-			child[name].on("data", (chunk) => {
-				output[name] = (output[name] + chunk).slice(-OUTPUT_LIMIT);
-			});
-		}
-		child.on("error", reject);
-		child.on("close", (code) => resolvePromise({ code, stdout: output.stdout, stderr: output.stderr }));
-	});
+	}
+	return { url: response.url, status: response.status, redirected: response.redirected, body };
 }
 
-async function upgradeGslite(layout, channel) {
-	const { upgradeGslite: upgrade } = await import("../runtime/gslite-upgrade.mjs");
-	return upgrade({ layout, channel, packageRoot, env: process.env, homeDir: homedir(), platform: process.platform, fetchText, runCommand, log: logProgress });
+// A headless runner over promisified execFile: shell: false (never a .cmd/.mjs
+// shim through a file association), windowsHide, bounded output and a per-command
+// timeout enforced by execFile.
+const bundledRunner = createExecFileRunner(promisify(execFile));
+
+// npm runs as `node <npm-cli.js>`. It is looked up next to the running Node;
+// when it is absent the install fails closed with a precise message rather than
+// inferring some other npm on the machine.
+function resolveNpmCliJs() {
+	const nodeDir = dirname(process.execPath);
+	const candidates = [join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js")];
+	if (process.platform !== "win32") candidates.push(join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"));
+	for (const candidate of candidates) {
+		if (isRegularFile(candidate)) return candidate;
+	}
+	throw new Error(
+		`npm-cli.js was not found next to the running Node (checked ${candidates.join(", ")}); ` +
+			"gslite bundled-install and gslite upgrade need npm bundled with Node to fetch the GSLite candidate. " +
+			"Install a Node distribution that ships npm, then retry. Nothing was installed or changed.",
+	);
+}
+
+// Install or upgrade GSLite inside the bundled home (`home` is the GSLite state
+// root) through the bundled composition. It never runs a global pnpm/npm add or
+// remove, never writes PATH or a shell profile and never touches a legacy global
+// GSLite. The composition creates only the home leaf after a valid release target.
+async function bundledInstall(home, channel) {
+	const result = await runBundledInstall({
+		home,
+		channel,
+		fetch: bundledFetch,
+		runner: bundledRunner,
+		npm: { file: process.execPath, args: [resolveNpmCliJs()] },
+		scratchRoot: tmpdir(),
+		env: process.env,
+	});
+	const launcher = result.launcher;
+	return {
+		channel: "release",
+		spec: result.target.spec,
+		version: result.target.expectedVersion,
+		binDir: launcher.binDir,
+		launcherPath: process.platform === "win32" ? launcher.windowsWrapper : launcher.posixWrapper,
+		cleanupIssues: result.cleanupIssues,
+		createdHome: result.createdHome,
+	};
 }
 
 async function activePiRustVersion() {
@@ -401,10 +441,11 @@ try {
 		prepareLayout,
 		ensurePiRust: resolvePiRust,
 		upgradePiRust: (layout, version) => upgradePiRust({ runtimeDir: layout.runtimeDir, version, log: logProgress }),
-		upgradeGslite,
+		bundledInstall,
 		spawn: (command, args, options) => spawnPiRustChild(spawn, command, args, options),
 		stdout: process.stdout,
 		stderr: process.stderr,
+		platform: process.platform,
 	});
 } catch (error) {
 	process.stderr.write(`gslite: ${error instanceof Error ? error.message : String(error)}\n`);

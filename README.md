@@ -51,7 +51,33 @@ pnpm add -g "github:zhalker/gslite#v0.1.0"
 gslite
 ```
 
-The package is not on npm yet; use a release tag or commit instead of a moving branch so an installation stays reproducible. GSLite then keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use. `gslite update [version]` installs a published pi-rust release, `gslite upgrade` reinstalls the latest GSLite release (npm first, GitHub release tag as fallback, then `main`) and `gslite upgrade --channel main` follows GSLite and Gentle AI `main` (it builds Gentle AI and needs Go 1.25.10 or newer). `gslite extensions ...` / `gslite update --extensions` manage extensions installed in the selected home. `gslite --link` (or `gslite --link --session <id>`) reuses an existing Pi home (a home that already declares and installs `npm:gentle-pi` runs that package instead of injecting GSLite), `gslite home link|isolated` persists the choice, and `gslite home import-pi` copies Pi credentials/settings into the isolated home. See [`docs/standalone.md`](docs/standalone.md) for the `.gslite` layout, home modes, update, upgrade and extension commands, RPC mode and isolation rules.
+The package is not on npm yet; use a release tag or commit instead of a moving branch so an installation stays reproducible. GSLite keeps its state in `~/.gslite` and provisions the pinned pi-rust runtime there on first use.
+
+> **Note:** `v0.1.0` predates the owned launcher: it provides the basic global
+> `gslite` command above but has no `gslite bundled-install`. The owned launcher and
+> versioned home are introduced later, so the migration below must be run from a
+> ref that actually provides `gslite bundled-install` — `main` (once this feature
+> has merged) or the next release after `v0.1.0`.
+
+GSLite owns its launcher and versions instead of letting a package manager rewrite a working install. To move to the owned launcher, first install the bootstrap from a ref that provides `gslite bundled-install`, then run the one-time migration to install the owned launcher and the latest release into `~/.gslite`:
+
+```sh
+pnpm add -g "github:zhalker/gslite#main"
+```
+
+```powershell
+gslite bundled-install
+```
+
+It prints the owned launcher path and a `PATH` instruction. It never writes `PATH` itself and never removes the old global install; a failed install leaves the previous version selected. To make the owned launcher win over the package-manager shim, put its `bin` directory before pnpm on `PATH` (PowerShell, current user), then open a new terminal:
+
+```powershell
+[Environment]::SetEnvironmentVariable('Path', "${env:USERPROFILE}\.gslite\bin;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
+```
+
+After that, `gslite upgrade` upgrades the bundled home: the release channel reinstalls the latest published release (npm first, then the GitHub release tag; it never falls back to `main`), and `gslite upgrade --channel main` is not supported yet and fails closed without changing anything. Until you run `bundled-install` and move the owned launcher first on `PATH`, the already-installed global `gslite upgrade` is still the old, unsafe path.
+
+`gslite update [version]` installs a published pi-rust release. `gslite extensions ...` / `gslite update --extensions` manage extensions installed in the selected home. `gslite --link` (or `gslite --link --session <id>`) reuses an existing Pi home (a home that already declares and installs `npm:gentle-pi` runs that package instead of injecting GSLite), `gslite home link|isolated` persists the choice, and `gslite home import-pi` copies Pi credentials/settings into the isolated home. See [`docs/standalone.md`](docs/standalone.md) for the `.gslite` layout, home modes, update, upgrade and extension commands, RPC mode and isolation rules.
 
 ### As a Pi package
 
