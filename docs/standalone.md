@@ -22,6 +22,22 @@ The same command accepts every pi-rust argument unchanged, including RPC mode:
 gslite --mode rpc
 ```
 
+### Owned launcher (migration)
+
+The install above still uses the package manager's global shim. GSLite owns its launcher and versions so a broken upgrade can never replace a working install. Run the one-time migration to install the owned launcher and the latest release into `~/.gslite`:
+
+```powershell
+gslite bundled-install
+```
+
+It prints the owned launcher path and a `PATH` instruction. It never writes `PATH` itself and never removes the old global install; a failed install leaves the previous version selected. On Windows, put its `bin` directory before pnpm on `PATH` (PowerShell, current user), then open a new terminal:
+
+```powershell
+[Environment]::SetEnvironmentVariable('Path', "${env:USERPROFILE}\.gslite\bin;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
+```
+
+Until that migration is done, the already-installed global `gslite upgrade` is still the old, unsafe path (it reinstalls the global package with `pnpm add -g` / `npm install -g`).
+
 ## Home and runtime
 
 GSLite keeps its own state in `~/.gslite` (override with an absolute `GSLITE_HOME`):
@@ -33,9 +49,9 @@ GSLite keeps its own state in `~/.gslite` (override with an absolute `GSLITE_HOM
 | `~/.gslite/config.json` | Saved default home mode (`link` or `isolated`) |
 | `~/.gslite/runtime/pi-rust/v0.12.56/` | The pinned pi-rust binary provisioned on first use |
 | `~/.gslite/runtime/pi-rust/current.json` | The active pi-rust version chosen by `gslite update` |
-| `~/.gslite/channel.json` | The GSLite upgrade channel recorded by `gslite upgrade` (missing means `release`) |
-| `~/.gslite/main/gentle-ai/<commit>/` | Gentle AI binaries built by `gslite upgrade --channel main` |
-| `~/.gslite/gentle-ai/dev-binary.json` | The GSLite-only Gentle AI dev-binary registration of the main channel |
+| `~/.gslite/bin/` | The owned `gslite` launcher written by `gslite bundled-install` |
+| `~/.gslite/gslite/versions/<id>/` | GSLite versions installed by `gslite bundled-install` / `gslite upgrade` |
+| `~/.gslite/gslite/current.json` | The selected bundled GSLite version (the store pointer) |
 
 By default the launcher does not use `~/.pi` as its own home and removes inherited `GENTLE_PI_CONFIG_HOME` and `GENTLE_SHELL_PREFIX` overrides for the process it starts. Explicit `--link` mode opts into reusing the user's Pi agent home as described below.
 
@@ -116,21 +132,19 @@ The launcher resolves the release, downloads the archive for the current platfor
 
 ## Upgrade GSLite
 
-`gslite upgrade` updates the GSLite package itself along a channel:
+`gslite upgrade` upgrades GSLite inside the owned, versioned bundled home under `<GSLITE_HOME>` (`~/.gslite` by default). It never runs a global `pnpm add -g` / `npm install -g`, never writes `PATH` or a shell profile, and never touches the old global install.
 
-```sh
+```powershell
 gslite upgrade                    # release channel (default)
 gslite upgrade --channel release
-gslite upgrade --channel main
+gslite upgrade --channel main     # not supported yet; fails closed
 ```
 
-It reinstalls GSLite globally with the package manager that owns the running installation: pnpm when the package lives under the pnpm home (`PNPM_HOME`, else pnpm's platform default), npm when it is `$(npm root -g)/@zhalker/gslite`. A linked source checkout or an installation whose package manager is not on `PATH` is refused without changing anything. The install runs from a private temporary directory (so a project's `packageManager` pin never applies); pnpm runs `pnpm add -g <spec> --allow-build=@zhalker/gslite` so the package postinstall runs, npm runs `npm install -g <spec>`. A failed install reports the tail of the package manager's output and records nothing.
+A failed upgrade never replaces the previously selected version: the whole candidate is installed into a private stage, its package identity, dependencies and package-local Gentle AI are verified against the running installation's trusted resolver, and only then is it published and selected under the store's activation lock. A failure before the selection leaves the previous version and pointer untouched.
 
-**Release channel.** GSLite resolves the latest published version from the npm registry (`@zhalker/gslite`, exact stable `x.y.z` only). When npm is unavailable or has no stable version, it falls back to the latest GitHub release tag (`github:zhalker/gslite#<tag>`), and when there is no release, to the latest `main` commit (`github:zhalker/gslite#<sha>`). The new package's postinstall installs and verifies its pinned Gentle AI; where the installed package can be located (npm), `gslite upgrade` checks that the pinned binary is present and fails with recovery guidance otherwise. Switching back to release removes the main channel's dev-binary registration only when it names a binary under `<GSLITE_HOME>/main/gentle-ai/`; any other registration is left untouched. It then records `{"schema":"gslite.channel/v1","channel":"release"}` in `<GSLITE_HOME>/channel.json`.
+**Release channel.** GSLite resolves the latest published version from the npm registry (`@zhalker/gslite`, exact stable `x.y.z` only). When npm is unavailable or has no stable version, it falls back to the latest GitHub release tag (an immutable `github:zhalker/gslite#<commit>`). It never falls back to the `main` branch: when there is no release, the command fails closed without changing anything. The candidate is fetched with the npm-cli.js bundled with the running Node into an isolated stage with empty user/global npm config, sealed Git config and no inherited credentials; the release pin is never substituted for a `main` build.
 
-**Main channel.** GSLite resolves the latest `main` commits of `zhalker/gslite` and `Gentleman-Programming/gentle-ai`. `channel.json` belongs to a GSLite home while the package install is global, so GSLite main is reinstalled even when the saved commits match; a malformed `channel.json` fails closed with instructions to fix or delete it. Gentle AI is rebuilt when its commit changed or when this home's dev-binary registration does not point at the existing built binary for the resolved commit. It installs `github:zhalker/gslite#<commit>` and, when needed, builds Gentle AI from `<commit>` with `go install github.com/gentleman-programming/gentle-ai/v5/cmd/gentle-ai@<commit>` through the Go module proxy and checksum database (SumDB). The build runs in a sealed environment under `<GSLITE_HOME>/main/.build` (`GOTOOLCHAIN=local`, `CGO_ENABLED=0`, no user `GOFLAGS`/`GOPROXY`/`GONOSUMDB`), which is always removed. The binary is published to `<GSLITE_HOME>/main/gentle-ai/<commit>/` only after `go list -m` confirms the module origin is that commit, `go version -m` confirms the embedded module version, and the binary reports the same version. It is then registered as the Gentle AI dev binary in `<GSLITE_HOME>/gentle-ai/dev-binary.json`, never in the user's Pi configuration, and `channel.json` records both commits.
-
-The main channel requires a local Go toolchain **1.25.10 or newer on `PATH`**; GSLite does not download Go and stops before installing anything when Go is missing or older. If GSLite main installs but the Gentle AI build fails, the command exits non-zero saying GSLite was updated but Gentle AI was not, records no channel and registers nothing; rerun `gslite upgrade --channel main` to retry.
+**Main channel.** `gslite upgrade --channel main` is not supported yet: the bundled path does not implement the Gentle AI `main` build, so the command fails closed with an error that the `main` target is incomplete and nothing was installed or changed, instead of silently installing the release or a `main` build. Run `gslite bundled-install` first (see Install from Git) to move to the owned launcher; until then the old global `gslite upgrade` is unsafe.
 
 ## Extensions
 

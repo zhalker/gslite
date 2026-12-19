@@ -10,6 +10,7 @@ import { CHILD_PACKAGE_INJECTION_ENV, parseChildPackageInjection } from "../lib/
 import {
 	attachChildSignalForwarding,
 	buildGsliteEnv,
+	bundledInstallReport,
 	GSLITE_HOME_ENV,
 	GSLITE_CONFIG_FILE,
 	gsliteConfigPath,
@@ -381,10 +382,13 @@ test("only leading launcher flags, setup, update, upgrade and deferred self-upda
 
 test("help and version texts name GSLite, the home and pi-rust", () => {
 	const help = helpText("0.1.0", PI_RUST_VERSION);
-	for (const needle of ["gslite", "setup", "gslite update [version]", "pi-rust release", "gslite upgrade [--channel release|main]", "upgrade GSLite itself", "release (default)", "main installs GSLite main", `Go ${GENTLE_AI_MAIN_MINIMUM_GO_VERSION} or newer`, "<home>/channel.json", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
+	for (const needle of ["gslite", "setup", "gslite update [version]", "pi-rust release", "gslite upgrade [--channel release|main]", "gslite bundled-install", "upgrade GSLite in the bundled home", "release reinstalls the latest published", "main is not supported yet", "before pnpm", "<home>/bin", "<home>/gslite/versions", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
 		assert.ok(help.includes(needle), `help mentions ${needle}`);
 	}
 	assert.equal(help.includes("gslite upgrade [version]"), false, "upgrade no longer names a pi-rust version");
+	assert.equal(help.includes("<home>/channel.json"), false, "help no longer names the legacy channel file");
+	assert.equal(help.includes("main installs GSLite main"), false, "help no longer advertises main support");
+	assert.equal(help.includes("Go "), false, "help no longer advertises a Go build for main");
 	assert.equal(versionText("0.1.0", PI_RUST_VERSION), "gslite 0.1.0 (pi-rust 0.12.56)\n");
 });
 
@@ -447,13 +451,14 @@ function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHo
 		packageRoot,
 		env: { GENTLE_PI_CONFIG_HOME: "/inherited" },
 		homeDir: userHome,
+		platform: "linux",
 		readHomePreference: async (root) => { reads.push(root); return persisted; },
 		writeHomePreference: async (root, mode) => { calls.push(`write:${root}:${mode}`); },
 		importFs: memoryFs().fs,
 		prepareLayout: async (l) => { calls.push(`prepare:${l.home}`); },
 		ensurePiRust: async (l) => { calls.push(`ensure:${l.runtimeDir}`); return piRustBin; },
 		upgradePiRust: async (l, version) => { calls.push(`upgrade:${l.runtimeDir}:${version ?? "latest"}`); return { version: (version ?? "0.12.57").replace(/^v/, ""), previousVersion: PI_RUST_VERSION, binaryPath: piRustBin, changed: true }; },
-		upgradeGslite: async (l, channel) => { calls.push(`upgrade-gslite:${l.home}:${channel}`); return { channel, lines: [`GSLite upgraded (${channel})`, "second line"] }; },
+		bundledInstall: async (home, channel) => { calls.push(`bundled-install:${home}:${channel}`); return { channel, spec: "@zhalker/gslite@0.1.0", version: "0.1.0", binDir: join(home, "bin"), launcherPath: join(home, "bin", "gslite"), cleanupIssues: [], createdHome: false }; },
 		cwd: () => resolve("/work/project"),
 		readAgentSettings: async () => undefined,
 		readAgentPackageManifest: async () => undefined,
@@ -481,7 +486,7 @@ const forbidden = {
 	prepareLayout: async () => { assert.fail("must not prepare the home"); },
 	ensurePiRust: async (): Promise<string> => { assert.fail("must not provision pi-rust"); },
 	upgradePiRust: async (): Promise<never> => { assert.fail("must not upgrade pi-rust"); },
-	upgradeGslite: async (): Promise<never> => { assert.fail("must not upgrade GSLite"); },
+	bundledInstall: async (): Promise<never> => { assert.fail("must not run a bundled install"); },
 	readAgentSettings: async (): Promise<never> => { assert.fail("must not read agent settings"); },
 	readAgentPackageManifest: async (): Promise<never> => { assert.fail("must not read an agent package manifest"); },
 	readPackageResource: async (): Promise<never> => { assert.fail("must not check package resources"); },
@@ -588,18 +593,18 @@ test("--link --help and --link --version print without provisioning or spawning"
 });
 
 test("update provisions the chosen pi-rust release and reports the result", async () => {
-	const d = deps({ spawn: forbidden.spawn, ensurePiRust: forbidden.ensurePiRust, upgradeGslite: forbidden.upgradeGslite });
+	const d = deps({ spawn: forbidden.spawn, ensurePiRust: forbidden.ensurePiRust, bundledInstall: forbidden.bundledInstall });
 	assert.equal(await runGslite(["update", "v0.12.57"], d.value), 0);
 	assert.deepEqual(d.calls, [`prepare:${layout.home}`, `upgrade:${layout.runtimeDir}:v0.12.57`]);
 	assert.equal(d.out.join(""), `gslite: pi-rust 0.12.57 is now active at ${piRustBin}\n`);
 	assert.deepEqual(d.err, []);
-	const latest = deps({ spawn: forbidden.spawn, upgradeGslite: forbidden.upgradeGslite });
+	const latest = deps({ spawn: forbidden.spawn, bundledInstall: forbidden.bundledInstall });
 	assert.equal(await runGslite(["update"], latest.value), 0);
 	assert.deepEqual(latest.calls, [`prepare:${layout.home}`, `upgrade:${layout.runtimeDir}:latest`]);
 });
 
 test("update reports pi-rust failures and exits 1", async () => {
-	const d = deps({ upgradePiRust: async () => { throw new Error("release unavailable"); }, spawn: forbidden.spawn, upgradeGslite: forbidden.upgradeGslite });
+	const d = deps({ upgradePiRust: async () => { throw new Error("release unavailable"); }, spawn: forbidden.spawn, bundledInstall: forbidden.bundledInstall });
 	assert.equal(await runGslite(["update"], d.value), 1);
 	assert.equal(d.err.join(""), "gslite: release unavailable\n");
 	assert.deepEqual(d.out, []);
@@ -607,7 +612,7 @@ test("update reports pi-rust failures and exits 1", async () => {
 
 test("update --extensions and update <package> still pass through to pi-rust", async () => {
 	for (const argv of [["update", "--extensions"], ["update", "--extension", "npm:foo"], ["update", "npm:foo"]]) {
-		const d = deps({ upgradePiRust: forbidden.upgradePiRust, upgradeGslite: forbidden.upgradeGslite });
+		const d = deps({ upgradePiRust: forbidden.upgradePiRust, bundledInstall: forbidden.bundledInstall });
 		assert.equal(await runGslite(argv, d.value), 7, argv.join(" "));
 		assert.deepEqual(d.spawned.map((s) => [s.command, s.args]), [[piRustBin, argv]]);
 	}
@@ -640,21 +645,76 @@ test("upgrade and update --help print the help without preparing or upgrading", 
 	}
 });
 
-test("upgrade runs the GSLite upgrade on the chosen channel without provisioning pi-rust", async () => {
-	for (const [argv, channel] of [[["upgrade"], "release"], [["upgrade", "--channel", "main"], "main"], [["upgrade", "--channel=release"], "release"]] as const) {
-		const d = deps({ ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, spawn: forbidden.spawn });
-		assert.equal(await runGslite([...argv], d.value), 0, argv.join(" "));
-		assert.deepEqual(d.calls, [`prepare:${layout.home}`, `upgrade-gslite:${layout.home}:${channel}`]);
-		assert.equal(d.out.join(""), `gslite: GSLite upgraded (${channel})\ngslite: second line\n`);
-		assert.deepEqual(d.err, []);
+test("bundled-install parses as a release-only command and rejects extra arguments", () => {
+	assert.deepEqual(parseGsliteArgs(["bundled-install"]), { kind: "bundled-install" });
+	assert.deepEqual(parseGsliteArgs(["bundled-install", "--help"]), { kind: "help" });
+	assert.deepEqual(parseGsliteArgs(["bundled-install", "-h"]), { kind: "help" });
+	assert.deepEqual(parseGsliteArgs(["--link", "bundled-install"]), { kind: "bundled-install", home: { mode: "link" } });
+	for (const argv of [["bundled-install", "extra"], ["bundled-install", "--channel", "release"], ["bundled-install", "--channel=main"]]) {
+		assert.deepEqual(parseGsliteArgs(argv), { kind: "usage-error", message: "Usage: gslite bundled-install" }, argv.join(" "));
 	}
 });
 
-test("upgrade reports GSLite upgrade failures on stderr and exits 1", async () => {
-	const d = deps({ ensurePiRust: forbidden.ensurePiRust, spawn: forbidden.spawn, upgradeGslite: async () => { throw new Error("pnpm add -g failed"); } });
-	assert.equal(await runGslite(["upgrade"], d.value), 1);
-	assert.equal(d.err.join(""), "gslite: pnpm add -g failed\n");
+test("bundled-install report quotes spaces, apostrophes and dollar signs in the PowerShell PATH instruction", () => {
+	const binDir = "C:\\Users\\Jane O'Brien\\My$Apps\\.gslite\\bin";
+	const lines = bundledInstallReport({ channel: "release", spec: "@zhalker/gslite@0.1.0", version: "0.1.0", binDir, launcherPath: `${binDir}\\gslite.cmd`, cleanupIssues: [], createdHome: false }, "win32");
+	assert.deepEqual(lines, [
+		"installed GSLite 0.1.0 (release channel, @zhalker/gslite@0.1.0) into the bundled home",
+		"owned launcher: C:\\Users\\Jane O'Brien\\My$Apps\\.gslite\\bin\\gslite.cmd",
+		"no PATH or shell profile was changed, and the previous global gslite was left unchanged",
+		"to use it, put its bin directory before pnpm on PATH, then open a new terminal (PowerShell, current user):",
+		"  [Environment]::SetEnvironmentVariable('Path', 'C:\\Users\\Jane O''Brien\\My$Apps\\.gslite\\bin;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')",
+		"run 'gslite --version' to confirm the owned launcher is first on PATH",
+	]);
+});
+
+test("bundled-install report prints a POSIX export instruction and cleanup warnings", () => {
+	const lines = bundledInstallReport({ channel: "release", spec: "@zhalker/gslite@0.1.0", version: "0.1.0", binDir: "/home/jane/my$apps/.gslite/bin", launcherPath: "/home/jane/my$apps/.gslite/bin/gslite", cleanupIssues: ["activation lock was not released"], createdHome: false }, "linux");
+	assert.deepEqual(lines, [
+		"installed GSLite 0.1.0 (release channel, @zhalker/gslite@0.1.0) into the bundled home",
+		"owned launcher: /home/jane/my$apps/.gslite/bin/gslite",
+		"no PATH or shell profile was changed, and the previous global gslite was left unchanged",
+		"warning: activation lock was not released",
+		"to use it, put its bin directory before pnpm on PATH, then open a new shell:",
+		"  export PATH=\"/home/jane/my\\$apps/.gslite/bin:$PATH\"",
+		"run 'gslite --version' to confirm the owned launcher is first on PATH",
+	]);
+});
+
+test("bundled-install report notes a freshly created home", () => {
+	const lines = bundledInstallReport({ channel: "release", spec: "@zhalker/gslite@0.1.0", version: "0.1.0", binDir: "/home/jane/.gslite/bin", launcherPath: "/home/jane/.gslite/bin/gslite", cleanupIssues: [], createdHome: true }, "linux");
+	assert.equal(lines[1], "created the bundled home (it did not exist before this command)");
+});
+
+test("bundled-install and release upgrade run the bundled install on the state root without preparing the home", async () => {
+	for (const argv of [["bundled-install"], ["upgrade"], ["upgrade", "--channel=release"]] as const) {
+		const d = deps({ prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, spawn: forbidden.spawn });
+		assert.equal(await runGslite([...argv], d.value), 0, argv.join(" "));
+		assert.deepEqual(d.calls, [`bundled-install:${join(userHome, ".gslite")}:release`], argv.join(" "));
+		const out = d.out.join("");
+		assert.ok(out.includes("installed GSLite 0.1.0 (release channel, @zhalker/gslite@0.1.0)"), out);
+		assert.ok(out.includes(`owned launcher: ${join(userHome, ".gslite", "bin", "gslite")}`), out);
+		assert.ok(out.includes("no PATH or shell profile was changed, and the previous global gslite was left unchanged"), out);
+		assert.deepEqual(d.err, [], argv.join(" "));
+	}
+});
+
+test("upgrade --channel main fails closed before any home, launcher, stage or pointer change", async () => {
+	const d = deps({ ...forbidden, bundledInstall: async () => { throw new Error("the main channel target (github:zhalker/gslite#abc) is incomplete: the Gentle AI main build is not implemented in the bundled path, so it is refused and the release Gentle AI pin is not substituted; nothing was installed or changed"); } });
+	assert.equal(await runGslite(["upgrade", "--channel", "main"], d.value), 1);
+	assert.match(d.err.join(""), /main channel target .* is incomplete: the Gentle AI main build is not implemented/);
 	assert.deepEqual(d.out, []);
+	assert.deepEqual(d.calls, []);
+});
+
+test("bundled-install and upgrade report composition failures on stderr and exit 1 without preparing", async () => {
+	for (const argv of [["bundled-install"], ["upgrade"]] as const) {
+		const d = deps({ ...forbidden, bundledInstall: async () => { throw new Error("the release channel fell back to the latest main commit (abc123) instead of a release: unreleased main is never installed when a release was requested; nothing was installed or changed"); } });
+		assert.equal(await runGslite([...argv], d.value), 1, argv.join(" "));
+		assert.match(d.err.join(""), /fell back to the latest main commit/, argv.join(" "));
+		assert.deepEqual(d.out, [], argv.join(" "));
+		assert.deepEqual(d.calls, [], argv.join(" "));
+	}
 });
 
 test("run reports a spawn error and exits 1", async () => {
@@ -677,7 +737,7 @@ test("run reports a synchronous spawn throw and a provisioning failure", async (
 // ---- home subcommand and persisted precedence (T2, S2) ----
 
 const isolatedAgentDir = join(userHome, ".gslite", "agent");
-const noLaunch = { prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, upgradeGslite: forbidden.upgradeGslite, spawn: forbidden.spawn };
+const noLaunch = { prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, bundledInstall: forbidden.bundledInstall, spawn: forbidden.spawn };
 
 test("home reports the effective mode and agent dir without persisting, preparing or provisioning", async () => {
 	const chosen = resolve("/work/agent-home");
@@ -767,12 +827,17 @@ test("a persisted link applies to sessions, setup, update, upgrade and extension
 	assert.equal(await runGslite(["extensions", "list"], ext.value), 7);
 	assert.deepEqual(ext.spawned[0].args, ["extensions", "list"]);
 	assert.equal(ext.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome);
-	for (const argv of [["setup"], ["update"], ["upgrade"]]) {
+	for (const argv of [["setup"], ["update"]]) {
 		const layouts: GsliteLayout[] = [];
 		const d = deps({ writeHomePreference: forbidden.writeHomePreference, spawn: forbidden.spawn, prepareLayout: async (l) => { layouts.push(l); } }, "link");
 		assert.equal(await runGslite(argv, d.value), 0, argv.join(" "));
 		assert.deepEqual(layouts.map((l) => [l.mode, l.agentDir, l.runtimeDir]), [["link", linkedPiHome, join(root, "runtime", "pi-rust")]]);
 	}
+	// upgrade and bundled-install use the state root as the bundled home and never
+	// prepare the (linked) agent home, so a linked Pi home is left untouched.
+	const upgrade = deps({ writeHomePreference: forbidden.writeHomePreference, prepareLayout: forbidden.prepareLayout, ensurePiRust: forbidden.ensurePiRust, upgradePiRust: forbidden.upgradePiRust, spawn: forbidden.spawn }, "link");
+	assert.equal(await runGslite(["upgrade"], upgrade.value), 0);
+	assert.deepEqual(upgrade.calls, [`bundled-install:${root}:release`]);
 });
 
 test("a persisted isolated mode or no preference launches the isolated home", async () => {

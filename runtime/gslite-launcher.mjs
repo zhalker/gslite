@@ -856,7 +856,29 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 
 
 
-// `gslite upgrade` updates GSLite itself along a channel (lib/gslite-upgrade.ts).
+
+// `gslite upgrade` updates GSLite itself along a channel and `gslite
+// bundled-install` is the one-time release-channel install; both run through the
+// bundled composition (lib/gslite-bundled-command.ts) inside the bundled home.
+
+
+
+
+
+
+
+
+// The outcome the bundled composition reports to the CLI. lib/gslite-launcher.ts
+// never runs the composition itself; bin/gslite.mjs wires it and returns this
+// shape, which is then rendered by bundledInstallReport.
+
+
+
+
+
+
+
+
 
 
 
@@ -867,6 +889,7 @@ export function gsliteInvocation(packageRoot        , piRustBin        , args   
 
 const UPDATE_USAGE = "Usage: gslite update [version]";
 const UPGRADE_USAGE = "Usage: gslite upgrade [--channel release|main]";
+const BUNDLED_INSTALL_USAGE = "Usage: gslite bundled-install";
 const HOME_USAGE = "Usage: gslite home [link|isolated] or gslite home import-pi [--dry-run]";
 const IMPORT_PI_USAGE = "Usage: gslite home import-pi [--dry-run]";
 const IMPORT_PI_WITH_FLAG = "gslite home import-pi always imports into the isolated GSLite home and does not take --link or --home";
@@ -945,6 +968,12 @@ function parseUpgradeCommand(rest                   )                {
 	return { kind: "usage-error", message: UPGRADE_USAGE };
 }
 
+function parseBundledInstallCommand(rest                   )                {
+	if (rest.length === 0) return { kind: "bundled-install" };
+	if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) return { kind: "help" };
+	return { kind: "usage-error", message: BUNDLED_INSTALL_USAGE };
+}
+
 function parseLauncherCommand(argv                   )                {
 	const first = argv[0];
 	if (first === "--help" || first === "-h") return { kind: "help" };
@@ -959,6 +988,7 @@ function parseLauncherCommand(argv                   )                {
 		: { kind: "update-pi-rust", version: argv[1] };
 	if (first === "update" && !isExtensionUpdate(argv)) return { kind: "usage-error", message: UPDATE_USAGE };
 	if (first === "upgrade") return parseUpgradeCommand(argv.slice(1));
+	if (first === "bundled-install") return parseBundledInstallCommand(argv.slice(1));
 	return { kind: "run", args: [...argv] };
 }
 
@@ -984,10 +1014,13 @@ export function helpText(version        , piRustVersion        )         {
 		"  gslite update [version]    install the latest (or chosen) pi-rust release",
 		"  gslite extensions ...      list/install/remove/enable/disable extensions",
 		"  gslite update --extensions update installed extensions",
+		"  gslite bundled-install     install the bundled launcher and the latest GSLite",
+		"      release into <home> once, then print the owned launcher and how to put its",
+		"      bin directory before pnpm (nothing is written to PATH)",
 		"  gslite upgrade [--channel release|main]",
-		"      upgrade GSLite itself; release (default) reinstalls the latest published GSLite",
-		"      (npm, else GitHub) with its pinned Gentle AI; main installs GSLite main and builds",
-		"      Gentle AI main from source (needs Go 1.25.10 or newer on PATH)",
+		"      upgrade GSLite in the bundled home; release reinstalls the latest published",
+		"      GSLite (npm, else the GitHub release); main is not supported yet and fails",
+		"      closed without changing anything",
 		"  gslite --help | -h         show this help",
 		"  gslite --version | -v      show the GSLite and pi-rust versions",
 		"",
@@ -997,13 +1030,49 @@ export function helpText(version        , piRustVersion        )         {
 		"    <home>/agent             agent state (sessions, settings, auth)",
 		"    <home>/gentle-ai         GSLite configuration",
 		"    <home>/runtime/pi-rust   pinned pi-rust binaries, downloaded on first use",
-		"    <home>/channel.json      GSLite upgrade channel (gslite upgrade)",
-		"    <home>/main/gentle-ai    Gentle AI builds of the main channel",
+		"    <home>/bin               the owned gslite launcher (gslite bundled-install)",
+		"    <home>/gslite/versions   GSLite versions installed by bundled-install/upgrade",
 		"",
 		"Environment:",
 		"  GSLITE_PI_RUST_BIN  absolute path to an existing pi-rust binary; skips provisioning",
 		"",
 	].join("\n");
+}
+
+// A PowerShell single-quoted string: `'` becomes `''`; spaces, `$` and backslashes
+// stay literal inside single quotes.
+function powerShellQuoted(value        )         {
+	return value.replaceAll("'", "''");
+}
+
+// A POSIX double-quoted string: escape backslashes, double quotes, and the
+// characters the shell still expands inside double quotes (`$`, backtick).
+function posixQuoted(value        )         {
+	return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("$", "\\$").replaceAll("`", "\\`");
+}
+
+// The lines `gslite bundled-install` and `gslite upgrade` print after a successful
+// bundled install or upgrade: what was installed, the owned launcher entry, and a
+// PowerShell (win32) or POSIX instruction to put its bin directory before pnpm.
+// The report never changes PATH or a shell profile and never removes or edits the
+// legacy global install.
+export function bundledInstallReport(outcome                             , platform        )           {
+	const lines = [
+		`installed GSLite ${outcome.version} (${outcome.channel} channel, ${outcome.spec}) into the bundled home`,
+	];
+	if (outcome.createdHome) lines.push("created the bundled home (it did not exist before this command)");
+	lines.push(`owned launcher: ${outcome.launcherPath}`);
+	lines.push("no PATH or shell profile was changed, and the previous global gslite was left unchanged");
+	for (const issue of outcome.cleanupIssues) lines.push(`warning: ${issue}`);
+	if (platform === "win32") {
+		lines.push("to use it, put its bin directory before pnpm on PATH, then open a new terminal (PowerShell, current user):");
+		lines.push(`  [Environment]::SetEnvironmentVariable('Path', '${powerShellQuoted(outcome.binDir)};' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')`);
+	} else {
+		lines.push("to use it, put its bin directory before pnpm on PATH, then open a new shell:");
+		lines.push(`  export PATH="${posixQuoted(outcome.binDir)}:$PATH"`);
+	}
+	lines.push("run 'gslite --version' to confirm the owned launcher is first on PATH");
+	return lines;
 }
 
 
@@ -1070,6 +1139,16 @@ export function spawnPiRustChild(
 	attachChildSignalForwarding(child, proc);
 	return child;
 }
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -1532,6 +1611,22 @@ export async function runGslite(argv                   , deps            )      
 			return 1;
 		}
 	}
+	if (command.kind === "bundled-install" || command.kind === "upgrade-gslite") {
+		const channel                = command.kind === "bundled-install" ? "release" : command.channel;
+		try {
+			// The bundled home is always the GSLite state root; --link/--isolated/--home
+			// select only the agent home and are irrelevant here. Nothing is prepared
+			// before resolution, so a main/incomplete refusal (or any other failure)
+			// leaves no home, agent or config directory behind.
+			const home = resolveGsliteHome(deps.env, deps.homeDir);
+			const outcome = await deps.bundledInstall(home, channel);
+			for (const line of bundledInstallReport(outcome, deps.platform)) deps.stdout.write(`gslite: ${line}\n`);
+			return 0;
+		} catch (error) {
+			deps.stderr.write(`gslite: ${message(error)}\n`);
+			return 1;
+		}
+	}
 	let layout              ;
 	try {
 		const stateRoot = resolveGsliteHome(deps.env, deps.homeDir);
@@ -1559,16 +1654,6 @@ export async function runGslite(argv                   , deps            )      
 		try {
 			const result = await deps.upgradePiRust(layout, command.version);
 			deps.stdout.write(`gslite: pi-rust ${result.version} is now active at ${result.binaryPath}\n`);
-			return 0;
-		} catch (error) {
-			deps.stderr.write(`gslite: ${message(error)}\n`);
-			return 1;
-		}
-	}
-	if (command.kind === "upgrade-gslite") {
-		try {
-			const result = await deps.upgradeGslite(layout, command.channel);
-			for (const line of result.lines) deps.stdout.write(`gslite: ${line}\n`);
 			return 0;
 		} catch (error) {
 			deps.stderr.write(`gslite: ${message(error)}\n`);
