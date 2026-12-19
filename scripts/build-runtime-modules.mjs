@@ -25,6 +25,8 @@ const sources = [
 	"gslite-bundled-store",
 	"gslite-bundled-install",
 	"gslite-bundled-transaction",
+	"gslite-bundled-adapter",
+	"gslite-bundled-resolve",
 	"gslite-pi-rust",
 	// `gslite upgrade`: GSLite release/main channels, loaded only by that command.
 	"gslite-upgrade",
