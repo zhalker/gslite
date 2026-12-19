@@ -22,6 +22,9 @@ const sources = [
 	"provider-configs",
 	// The standalone `gslite` command (bin/gslite.mjs) and its pinned pi-rust host.
 	"gslite-launcher",
+	"gslite-bundled-store",
+	"gslite-bundled-install",
+	"gslite-bundled-transaction",
 	"gslite-pi-rust",
 	// `gslite upgrade`: GSLite release/main channels, loaded only by that command.
 	"gslite-upgrade",
