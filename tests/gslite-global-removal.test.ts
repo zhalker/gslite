@@ -41,6 +41,21 @@ function layoutRefused(location: removal.GlobalGsliteLocation) {
 	assert.equal(location.status, "unverified");
 	assert.ok(location.status === "unverified" && !/group manifest/.test(location.reason), location.status === "unverified" ? location.reason : "");
 }
+/** A sole-member pnpm 11 group always carries its verified group identity now
+ * (device/inode + empty member list), so "found" assertions must check that
+ * binding too; returns it for removal expectations. */
+function foundSoleGroup(location: removal.GlobalGsliteLocation, install: string, packageRoot: string): removal.GlobalGsliteGroup {
+	assert.equal(location.status, "found");
+	assert.ok(location.status === "found");
+	if (location.status !== "found") throw new Error("not found");
+	assert.equal(location.owner, "pnpm");
+	assert.equal(location.packageRoot, packageRoot);
+	assert.ok(location.group, "sole pnpm 11 group must carry its group identity");
+	assert.equal(location.group.group, install);
+	assert.equal(typeof location.group.identity, "string");
+	assert.deepEqual(location.group.otherMembers, []);
+	return location.group;
+}
 const nodeFs = {
 	realpath: realpathSync.native, lstat: lstatSync, readdir: readdirSync, readlink: readlinkSync,
 	identity(file: string): string {
@@ -337,14 +352,13 @@ test("broken global entries and filesystem permission errors cannot be mistaken 
 
 for (const mode of ["remove", "retarget-entry", "retarget-install", "ambiguous"] as const) test(`pnpm 11 real two-link layout and removal recheck: ${mode}`, async t => {
 	const f = fixture(t), first = pnpm11Install(f);
-	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot };
 	assert.ok(lstatSync(first.alias).isSymbolicLink());
 	assert.equal(realpathSync.native(first.alias), first.install);
 	assert.ok(lstatSync(first.install).isDirectory() && !lstatSync(first.install).isSymbolicLink());
 	assert.ok(lstatSync(first.entry).isSymbolicLink());
 	assert.equal(realpathSync.native(path.join(first.alias, "node_modules", "@zhalker", "gslite")), first.packageRoot);
-	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", ...expected });
-	assert.deepEqual(await removal.ownerOfPackageRoot({ ...f.options, packageRoot: first.packageRoot }), { status: "found", ...expected });
+	const group = foundSoleGroup(await removal.locateGlobalGslite(f.options), first.install, first.packageRoot);
+	foundSoleGroup(await removal.ownerOfPackageRoot({ ...f.options, packageRoot: first.packageRoot }), first.install, first.packageRoot);
 	if (mode !== "remove") {
 		const second = pnpm11Install(f, "second");
 		if (mode === "retarget-entry") {
@@ -360,7 +374,7 @@ for (const mode of ["remove", "retarget-entry", "retarget-install", "ambiguous"]
 		if (args[0] === "root") return { stdout: first.root + "\n" };
 		renameSync(first.entry, path.join(f.temp, "removed"));
 	});
-	const result = await removal.removeGlobalGslite({ ...f.options, expected });
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm" as const, packageRoot: first.packageRoot, group } });
 	assert.equal(result.status, mode === "remove" ? "removed" : "refused");
 	assert.equal(f.calls.filter(call => call.args[0] !== "root").length, mode === "remove" ? 1 : 0);
 	assert.ok(lstatSync(first.packageRoot).isDirectory());
@@ -493,8 +507,7 @@ for (const mode of ["outside-home", "grandchild", "alias-chain"] as const) test(
 
 for (const mode of ["node_modules", "store-intermediate", "entry-scope"] as const) test(`pnpm 11 refuses linked ${mode}, including on the removal recheck`, async t => {
 	const f = fixture(t), first = pnpm11Install(f);
-	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot };
-	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", ...expected });
+	foundSoleGroup(await removal.locateGlobalGslite(f.options), first.install, first.packageRoot);
 	let linked: string, target: string;
 	if (mode === "node_modules") {
 		linked = path.join(first.install, "node_modules");
@@ -518,7 +531,7 @@ for (const mode of ["node_modules", "store-intermediate", "entry-scope"] as cons
 test("pnpm 11 direct non-link install without a hash alias stays found", async t => {
 	const f = fixture(t), first = pnpm11Install(f);
 	renameSync(first.alias, path.join(f.temp, "unused-alias"));
-	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", owner: "pnpm", packageRoot: first.packageRoot });
+	foundSoleGroup(await removal.locateGlobalGslite(f.options), first.install, first.packageRoot);
 	assert.ok(f.calls.every(call => call.args[0] === "root"));
 });
 
@@ -582,24 +595,143 @@ async function assertGroupRefused(f: ReturnType<typeof fixture>, options: typeof
 	assert.ok(lstatSync(first.packageRoot).isDirectory() && lstatSync(first.entry).isSymbolicLink());
 }
 
-test("pnpm 11 shared install group (@zhalker/gslite + typescript) is not found and never removed", async t => {
+test("pnpm 11 shared install group is found with its other members listed, and removal needs explicit consent", async t => {
 	const f = fixture(t), first = pnpm11Install(f, "first", true, SHARED_WITH_TYPESCRIPT);
 	const typescript = path.join(first.store, "typescript@5.9.0", "node_modules", "typescript");
 	mkdirSync(typescript, { recursive: true });
 	symlinkSync(typescript, path.join(first.install, "node_modules", "typescript"), first.linkType);
 	const before = readFileSync(first.manifest);
-	await assertGroupRefused(f, f.options, first, /does not declare exactly @zhalker\/gslite as its only direct dependency/);
+	const location = await removal.locateGlobalGslite(f.options);
+	assert.equal(location.status, "found");
+	assert.ok(location.status === "found");
+	if (location.status !== "found") return;
+	assert.equal(location.owner, "pnpm");
+	assert.equal(location.packageRoot, first.packageRoot);
+	assert.deepEqual(location.group?.otherMembers, ["typescript"]);
+	assert.equal(location.group?.group, first.install);
+	assert.equal(typeof location.group?.identity, "string");
 	assert.deepEqual(readFileSync(first.manifest), before);
 	assert.ok(lstatSync(typescript).isDirectory());
+	// No explicit consent -> refused, no runner, nothing changed.
+	assert.equal((await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot } })).status, "refused");
+	assert.deepEqual(runnerCalls(f), []);
+	assert.deepEqual(readFileSync(first.manifest), before);
+	// Explicit consent bound to the exact group -> removed.
+	f.setHandler((command, args) => {
+		if (command !== "pnpm") return;
+		if (args[0] === "root") return { stdout: first.root + "\n" };
+		renameSync(first.entry, path.join(f.temp, "removed"));
+		return undefined;
+	});
+	assert.deepEqual(await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot, group: location.group } }), { status: "removed" });
+	assert.deepEqual(runnerCalls(f), [["pnpm", ["remove", "-g", "@zhalker/gslite"]]]);
+});
+
+test("globalRemovalGroupQuestion lists every member untruncated", () => {
+	assert.equal(removal.globalRemovalGroupQuestion("pnpm", ["typescript", "@other/tool"]),
+		"Remove the old global @zhalker/gslite with pnpm (pnpm remove -g @zhalker/gslite)?\n" +
+		"pnpm 11 remove -g removes the entire install group, which also contains:\n  typescript\n  @other/tool\n" +
+		"Those packages will be removed too. Remove the whole group and all the packages above? [y/N]");
+});
+
+for (const mode of ["add-eslint", "remove-typescript"] as const) test(`pnpm 11 shared group ${mode} after consent: refused before the runner`, async t => {
+	const f = fixture(t), first = pnpm11Install(f, "first", true, SHARED_WITH_TYPESCRIPT);
+	const storeTypescript = path.join(first.store, "typescript@5.9.0", "node_modules", "typescript");
+	const typescript = path.join(first.install, "node_modules", "typescript");
+	mkdirSync(storeTypescript, { recursive: true });
+	symlinkSync(storeTypescript, typescript, first.linkType);
+	const location = await removal.locateGlobalGslite(f.options);
+	assert.equal(location.status, "found");
+	assert.ok(location.status === "found");
+	if (location.status !== "found") return;
+	assert.deepEqual(location.group?.otherMembers, ["typescript"]);
+	if (mode === "add-eslint") groupManifest(first.install, { ...SHARED_WITH_TYPESCRIPT, eslint: "^9.0.0" });
+	else { groupManifest(first.install, SOLE_GSLITE); renameSync(typescript, path.join(f.temp, "removed-typescript-link")); }
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot, group: location.group } });
+	assert.equal(result.status, "refused");
+	assert.match(reasonOf(result), /identity or membership changed/);
+	assert.deepEqual(runnerCalls(f), []);
+	assert.ok(lstatSync(first.entry).isSymbolicLink() && lstatSync(first.packageRoot).isDirectory());
+});
+
+// A sole-member pnpm 11 group must also carry its verified group identity so a
+// directory swapped at the same path while the prompt is open is refused.
+test("sole pnpm 11 group replaced at the same path after consent is refused before the runner", async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	const location = await removal.locateGlobalGslite(f.options);
+	assert.equal(location.status, "found");
+	assert.ok(location.status === "found");
+	if (location.status !== "found") return;
+	assert.deepEqual(location.group?.otherMembers, []);
+	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot, group: location.group };
+	// Replace the install directory at the same path (new device/inode identity),
+	// rebuilding an identical sole-member layout so the path and membership match.
+	renameSync(first.install, path.join(f.temp, "original-install"));
+	const parts = ["pnpm", "global", "v11", "1234-0123456789abcdef-0"];
+	groupManifest(f.dir(...parts));
+	const parent = f.dir(...parts, "node_modules", "@zhalker");
+	f.dir(...parts, "node_modules", ".pnpm");
+	const packageRoot = f.dir(...parts, "node_modules", ".pnpm", "@zhalker+gslite@github+fixture", "node_modules", "@zhalker", "gslite");
+	symlinkSync(packageRoot, path.join(parent, "gslite"), first.linkType);
+	const result = await removal.removeGlobalGslite({ ...f.options, expected });
+	assert.equal(result.status, "refused");
+	assert.match(reasonOf(result), /identity or membership changed/);
+	assert.deepEqual(runnerCalls(f), []);
+});
+
+test("unchanged sole pnpm 11 group with bound consent is removed", async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	const location = await removal.locateGlobalGslite(f.options);
+	assert.equal(location.status, "found");
+	assert.ok(location.status === "found");
+	if (location.status !== "found") return;
+	assert.deepEqual(location.group?.otherMembers, []);
+	assert.equal(typeof location.group?.identity, "string");
+	f.setHandler((command, args) => {
+		if (command !== "pnpm") return;
+		if (args[0] === "root") return { stdout: first.root + "\n" };
+		renameSync(first.entry, path.join(f.temp, "removed"));
+		return undefined;
+	});
+	assert.deepEqual(await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot, group: location.group } }), { status: "removed" });
+	assert.deepEqual(runnerCalls(f), [["pnpm", ["remove", "-g", "@zhalker/gslite"]]]);
+});
+
+test("sole pnpm 11 group that becomes shared after consent is refused before the runner", async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	const location = await removal.locateGlobalGslite(f.options);
+	assert.equal(location.status, "found");
+	assert.ok(location.status === "found");
+	if (location.status !== "found") return;
+	assert.deepEqual(location.group?.otherMembers, []);
+	groupManifest(first.install, SHARED_WITH_TYPESCRIPT);
+	const typescript = path.join(first.store, "typescript@5.9.0", "node_modules", "typescript");
+	mkdirSync(typescript, { recursive: true });
+	symlinkSync(typescript, path.join(first.install, "node_modules", "typescript"), first.linkType);
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot, group: location.group } });
+	assert.equal(result.status, "refused");
+	assert.match(reasonOf(result), /identity or membership changed/);
+	assert.deepEqual(runnerCalls(f), []);
+});
+
+test("pnpm 11 group manifest with a control-character member name refuses without echoing the raw name", async t => {
+	const f = fixture(t), first = pnpm11Install(f, "first", true, null);
+	writeFileSync(first.manifest, '{"dependencies":{"@zhalker/gslite":"1","evil\\u001b[2m":"1"}}');
+	const location = await removal.locateGlobalGslite(f.options);
+	assert.equal(location.status, "unverified");
+	const reason = reasonOf(location);
+	assert.match(reason, /invalid or unsafe package name/);
+	assert.ok(!reason.includes("\u001b"), "must not echo the raw control character");
+	assert.ok(!reason.includes("evil"), "must not echo the raw untrusted name");
+	assert.deepEqual(runnerCalls(f), []);
 });
 
 test("pnpm 11 fixture models the upstream sole-member manifest; discovery and removal-time proof never alter it", async t => {
 	const f = fixture(t), first = pnpm11Install(f);
 	assert.equal(readFileSync(first.manifest, "utf8"), '{\n  "dependencies": {\n    "@zhalker/gslite": "github:zhalker/gslite#fixture"\n  }\n}\n');
 	const before = readFileSync(first.manifest);
-	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot };
-	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", ...expected });
-	assert.deepEqual(await removal.ownerOfPackageRoot({ ...f.options, packageRoot: first.packageRoot }), { status: "found", ...expected });
+	const group = foundSoleGroup(await removal.locateGlobalGslite(f.options), first.install, first.packageRoot);
+	foundSoleGroup(await removal.ownerOfPackageRoot({ ...f.options, packageRoot: first.packageRoot }), first.install, first.packageRoot);
 	assert.deepEqual(readFileSync(first.manifest), before);
 	f.setHandler((command, args) => {
 		if (command !== "pnpm") return;
@@ -607,7 +739,7 @@ test("pnpm 11 fixture models the upstream sole-member manifest; discovery and re
 		assert.deepEqual(readFileSync(first.manifest), before);
 		renameSync(first.entry, path.join(f.temp, "removed"));
 	});
-	assert.deepEqual(await removal.removeGlobalGslite({ ...f.options, expected }), { status: "removed" });
+	assert.deepEqual(await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm" as const, packageRoot: first.packageRoot, group } }), { status: "removed" });
 	assert.deepEqual(f.calls.filter(call => call.args[0] !== "root").map(call => [call.command, call.args]), [["pnpm", ["remove", "-g", "@zhalker/gslite"]]]);
 });
 
@@ -620,13 +752,13 @@ const manifestCases: Record<string, [RegExp, string | Buffer | ((file: string, f
 	"no dependencies": [/has no dependencies object/, '{"name":"group"}'],
 	"dependencies array": [/has no dependencies object/, '{"dependencies":["@zhalker/gslite"]}'],
 	"dependencies null": [/has no dependencies object/, '{"dependencies":null}'],
-	"dependency number": [/does not declare exactly/, '{"dependencies":{"@zhalker/gslite":1}}'],
-	"dependency empty spec": [/does not declare exactly/, '{"dependencies":{"@zhalker/gslite":""}}'],
-	"empty dependencies": [/does not declare exactly/, '{"dependencies":{}}'],
-	"extra direct dependency": [/does not declare exactly/, groupManifestText(SHARED_WITH_TYPESCRIPT)],
-	"other package only": [/does not declare exactly/, '{"dependencies":{"typescript":"^5.9.0"}}'],
-	"different case name": [/does not declare exactly/, '{"dependencies":{"@ZHALKER/GSLITE":"1.0.0"}}'],
-	"proto trap member": [/does not declare exactly/, '{"dependencies":{"__proto__":{"typescript":"1"},"@zhalker/gslite":"1"}}'],
+	"dependency number": [/invalid or empty version spec/, '{"dependencies":{"@zhalker/gslite":1}}'],
+	"dependency empty spec": [/invalid or empty version spec/, '{"dependencies":{"@zhalker/gslite":""}}'],
+	"empty dependencies": [/does not declare @zhalker\/gslite as a direct dependency/, '{"dependencies":{}}'],
+	"other package only": [/does not declare @zhalker\/gslite as a direct dependency/, '{"dependencies":{"typescript":"^5.9.0"}}'],
+	"different case name": [/does not declare @zhalker\/gslite as a direct dependency/, '{"dependencies":{"@ZHALKER/GSLITE":"1.0.0"}}'],
+	"proto trap member": [/invalid or unsafe package name/, '{"dependencies":{"__proto__":{"typescript":"1"},"@zhalker/gslite":"1"}}'],
+	"control-character member name": [/invalid or unsafe package name/, '{"dependencies":{"@zhalker/gslite":"1","evil\\u001b[2m":"1"}}'],
 	"proto trap top level": [/has no dependencies object/, '{"__proto__":{"dependencies":{"@zhalker/gslite":"1"}}}'],
 	"duplicate dependencies key": [/has duplicate keys/, '{"dependencies":{"typescript":"1"},"dependencies":{"@zhalker/gslite":"1"}}'],
 	"escaped duplicate key": [/has duplicate keys/, '{"dependencies":{"typescript":"1"},"dependenc\\u0069es":{"@zhalker/gslite":"1"}}'],
@@ -669,8 +801,7 @@ for (const when of ["after-discovery", "during-removal-probe", "final-recheck"] 
 		return when === "final-recheck" && reads >= 3 ? groupManifestText(SHARED_WITH_TYPESCRIPT) : nodeFs.readFileNoFollow(file, maxBytes);
 	} };
 	const options = { ...f.options, fs };
-	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot };
-	assert.deepEqual(await removal.locateGlobalGslite(options), { status: "found", ...expected });
+	const group = foundSoleGroup(await removal.locateGlobalGslite(options), first.install, first.packageRoot);
 	if (when === "after-discovery") writeFileSync(first.manifest, groupManifestText(SHARED_WITH_TYPESCRIPT));
 	f.setHandler((command, args) => {
 		if (command !== "pnpm") return;
@@ -678,13 +809,13 @@ for (const when of ["after-discovery", "during-removal-probe", "final-recheck"] 
 		if (when === "during-removal-probe" && f.calls.length > 2) writeFileSync(first.manifest, groupManifestText(SHARED_WITH_TYPESCRIPT));
 		return { stdout: first.root + "\n" };
 	});
-	const result = await removal.removeGlobalGslite({ ...options, expected });
+	const result = await removal.removeGlobalGslite({ ...options, expected: { owner: "pnpm" as const, packageRoot: first.packageRoot, group } });
 	assert.equal(result.status, "refused");
-	assert.match(result.status === "refused" ? result.reason : "", /group manifest/);
+	assert.match(result.status === "refused" ? result.reason : "", /identity or membership changed/);
 	assert.deepEqual(f.calls.map(call => call.args[0]), ["root", "root", "root", "root"]);
 	assert.ok(lstatSync(first.entry).isSymbolicLink() && lstatSync(first.packageRoot).isDirectory());
 	assert.equal(readFileSync(first.manifest, "utf8"), groupManifestText(when === "final-recheck" ? SOLE_GSLITE : SHARED_WITH_TYPESCRIPT));
-	if (when === "final-recheck") assert.equal(reads, 3);
+	if (when === "final-recheck") assert.equal(reads, 6);
 });
 
 function samePathCase(a: string, b: string) {
@@ -760,14 +891,13 @@ test("pnpm 11 group with only pnpm-owned metadata stays found and removable", as
 	mkdirSync(path.join(first.install, "node_modules", ".bin"));
 	writeFileSync(path.join(first.install, "node_modules", ".bin", "gslite"), "#!/bin/sh\n");
 	writeFileSync(path.join(first.store, "lock.yaml"), "lockfileVersion: '9.0'\n");
-	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot };
-	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", ...expected });
+	const group = foundSoleGroup(await removal.locateGlobalGslite(f.options), first.install, first.packageRoot);
 	f.setHandler((command, args) => {
 		if (command !== "pnpm") return;
 		if (args[0] === "root") return { stdout: first.root + "\n" };
 		renameSync(first.entry, path.join(f.temp, "removed"));
 	});
-	assert.deepEqual(await removal.removeGlobalGslite({ ...f.options, expected }), { status: "removed" });
+	assert.deepEqual(await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm" as const, packageRoot: first.packageRoot, group } }), { status: "removed" });
 	assert.deepEqual(runnerCalls(f), [["pnpm", ["remove", "-g", "@zhalker/gslite"]]]);
 });
 
@@ -800,7 +930,8 @@ for (const mode of ["install-swap", "entry-retarget", "store-retarget"] as const
 		if (samePathCase(file, first.manifest) && ++reads === at) mutate();
 		return nodeFs.readFileNoFollow(file, maxBytes);
 	} };
-	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot };
+	const group = foundSoleGroup(await removal.locateGlobalGslite(f.options), first.install, first.packageRoot);
+	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot, group };
 	// Dry run without mutation counts the manifest reads up to the runner (whose
 	// fixture deletes nothing), so "last" is the final pre-runner recheck.
 	assert.equal((await removal.removeGlobalGslite({ ...f.options, fs, expected })).status, "failed");
@@ -911,7 +1042,7 @@ test("a sole-member pnpm 11 group under a custom global directory gets the same 
 	const packageRoot = f.dir(...parts, "node_modules", ".pnpm", "@zhalker+gslite@github+fixture", "node_modules", "@zhalker", "gslite");
 	symlinkSync(packageRoot, path.join(f.dir(...parts, "node_modules", "@zhalker"), "gslite"), process.platform === "win32" ? "junction" : "dir");
 	f.setHandler(command => command === "pnpm" ? { stdout: root + "\n" } : undefined);
-	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", owner: "pnpm", packageRoot });
+	foundSoleGroup(await removal.locateGlobalGslite(f.options), f.dir(...parts), packageRoot);
 	assert.deepEqual(runnerCalls(f), []);
 });
 
@@ -926,11 +1057,12 @@ test("an unknown pnpm layout without a candidate does not block a verified npm i
 const PNPM_FAILURE = "could not remove the global @zhalker/gslite with pnpm; it may be partially removed. The bundled GSLite launcher stays installed. No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually";
 test("pnpm 11 failed removal detail warns of partial removal without the pnpm remove -g command", async t => {
 	const f = fixture(t), first = pnpm11Install(f);
+	const group = foundSoleGroup(await removal.locateGlobalGslite(f.options), first.install, first.packageRoot);
 	f.setHandler((command, args) => {
 		if (command !== "pnpm") return;
 		return args[0] === "root" ? { stdout: first.root + "\n" } : { code: 1, stderr: "manager detail" };
 	});
-	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot } });
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot, group } });
 	assert.equal(result.status, "failed");
 	assert.equal(result.status === "failed" ? result.detail : "", `${PNPM_FAILURE}\nexit 1: manager detail`);
 	assert.ok(!(result.status === "failed" ? result.detail : "").includes("pnpm remove -g @zhalker/gslite"));

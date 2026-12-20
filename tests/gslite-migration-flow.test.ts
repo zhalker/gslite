@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { consumeOwnedLauncherEvidence, runMigrationFlow, type MigrationFlowDeps, type MigrationFlowInput } from "../lib/gslite-migration-flow.ts";
-import { globalRemovalFailureMessage, globalRemovalQuestion, type MigrationState } from "../lib/gslite-global-removal.ts";
+import { globalRemovalFailureMessage, globalRemovalGroupQuestion, globalRemovalQuestion, type MigrationState } from "../lib/gslite-global-removal.ts";
 import { PATH_ENTRY_CHANGED_MESSAGE, type PathEntryPlan } from "../lib/gslite-path-entry.ts";
 
 const npm = { status: "found", owner: "npm", packageRoot: "/global/gslite" } as const;
@@ -131,9 +131,11 @@ test("changed owner is refused with recovery command", async () => {
 });
 
 // pnpm 11 `remove -g` removes the whole install group: a refused pnpm removal may
-// mean the group is shared or unverified, so no pnpm removal command is offered.
+// mean the group became shared without a recorded confirmation or is otherwise
+// unverified, so no pnpm removal command is offered.
 const UNSAFE_PNPM = "pnpm remove -g @zhalker/gslite";
-const SHARED_GROUP = "pnpm 11 global install group manifest /pnpm/global/v11/0001-abc/package.json does not declare exactly @zhalker/gslite as its only direct dependency; pnpm remove -g removes the whole group, so it is not removed automatically; nothing was removed";
+const SHARED_GROUP = "pnpm 11 global install group identity or membership changed after it was verified; nothing was removed";
+const UNVERIFIED_GROUP = "pnpm 11 global install group manifest /pnpm/global/v11/0001-abc/package.json cannot be read safely; pnpm remove -g removes the whole group, so it is not removed automatically";
 const PNPM_REFUSED = "gslite: The old global @zhalker/gslite was not removed; the bundled launcher stays installed. No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually\n";
 const pending = { pendingRemoval: { owner: "pnpm", packageRoot: pnpm.packageRoot } } as const;
 for (const refusal of [SHARED_GROUP, "owner changed"]) for (const item of [
@@ -150,8 +152,8 @@ for (const refusal of [SHARED_GROUP, "owner changed"]) for (const item of [
 	assert.deepEqual(f.stderr.slice(-2), [`gslite: ${refusal}\n`, PNPM_REFUSED]);
 });
 
-for (const kind of ["bundled-install", "first-run"] as const) for (const tty of [true, false]) test(`${kind} discovery of an unverified (shared) pnpm group: no question, runner or removal command (interactive: ${tty})`, async () => {
-	const f = fixture({ owner: { status: "unverified", reason: SHARED_GROUP }, tty, plan: none, answers: ["yes"] });
+for (const kind of ["bundled-install", "first-run"] as const) for (const tty of [true, false]) test(`${kind} discovery of an unverified pnpm group: no question, runner or removal command (interactive: ${tty})`, async () => {
+	const f = fixture({ owner: { status: "unverified", reason: UNVERIFIED_GROUP }, tty, plan: none, answers: ["yes"] });
 	assert.equal(await f.run({ kind }), true);
 	assert.deepEqual(f.questions, []);
 	assert.ok(!f.calls.some(call => call.startsWith("remove:")));
@@ -159,9 +161,9 @@ for (const kind of ["bundled-install", "first-run"] as const) for (const tty of 
 	assert.deepEqual(f.stderr.filter(line => line.includes(UNSAFE_PNPM)), []);
 });
 
-for (const change of [{ kind: "owned-run", ownedLauncher: true } as const, { ownedLauncher: true } as const]) test(`owned ${change.kind ?? "bundled-install"} locating an unverified (shared) pnpm group: no question, runner or removal command`, async () => {
+for (const change of [{ kind: "owned-run", ownedLauncher: true } as const, { ownedLauncher: true } as const]) test(`owned ${change.kind ?? "bundled-install"} locating an unverified pnpm group: no question, runner or removal command`, async () => {
 	const f = fixture({ owner: { status: "unverified", reason: "selected bundled package" }, state: pending, answers: ["yes"] });
-	f.deps.locateGlobalGslite = async () => { f.calls.push("locate"); return { status: "unverified", reason: SHARED_GROUP }; };
+	f.deps.locateGlobalGslite = async () => { f.calls.push("locate"); return { status: "unverified", reason: UNVERIFIED_GROUP }; };
 	assert.equal(await f.run(change), true);
 	assert.deepEqual(f.questions, []);
 	assert.ok(!f.calls.some(call => call.startsWith("remove:")));
@@ -228,7 +230,7 @@ for (const answer of ["no", "yes"]) test(`Windows case-equivalent pending pnpm r
 		assert.deepEqual(f.stderr, []);
 	} else {
 		// The rediscovered identity, not the persisted text, reaches the primitive that re-verifies ownership.
-		assert.deepEqual(expected, [{ owner: "pnpm", packageRoot: winPnpmRoot }]);
+		assert.deepEqual(expected, [{ owner: "pnpm", packageRoot: winPnpmRoot, group: undefined }]);
 		assert.deepEqual(f.state(), {});
 	}
 });
@@ -367,4 +369,68 @@ for (const change of [{ kind: "owned-run", ownedLauncher: true } as const, { own
 		"gslite: could not remove the global @zhalker/gslite with pnpm; it may be partially removed. The bundled GSLite launcher stays installed. No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually\n",
 		"gslite: exit 1: manager detail\n",
 	]);
+});
+
+// T5 S7: a verified pnpm 11 group with other members is listed and needs an
+// explicit confirmation that the whole group (and those members) will be removed.
+const sharedGroup: { group: string; identity: string; otherMembers: string[] } = { group: "/pnpm/global/v11/1234-abc", identity: "dev:ino", otherMembers: ["@other/tool", "typescript"] };
+const sharedPnpm = { ...pnpm, group: sharedGroup } as const;
+
+test("shared pnpm group: deferred owned run lists every other member and binds consent to the verified group", async () => {
+	const f = fixture({ owner: { status: "unverified", reason: "selected bundled package" }, state: { pendingRemoval: { owner: "pnpm", packageRoot: pnpm.packageRoot } }, answers: ["yes"] });
+	f.deps.locateGlobalGslite = async () => { f.calls.push("locate"); return sharedPnpm; };
+	const expected: unknown[] = [];
+	f.deps.removeGlobalGslite = async input => { expected.push(input.expected); f.calls.push(`remove:${input.expected.owner}`); return { status: "removed" }; };
+	assert.equal(await f.run({ kind: "owned-run", ownedLauncher: true }), true);
+	assert.deepEqual(f.questions, [globalRemovalGroupQuestion("pnpm", sharedGroup.otherMembers)]);
+	assert.deepEqual(expected, [{ owner: "pnpm", packageRoot: pnpm.packageRoot, group: sharedGroup }]);
+	assert.deepEqual(f.state(), {});
+});
+
+for (const answer of ["no", undefined]) test(`shared pnpm group declined (${String(answer)}): no removal, decline recorded`, async () => {
+	const f = fixture({ owner: sharedPnpm, state: { pendingRemoval: { owner: "pnpm", packageRoot: pnpm.packageRoot } }, answers: [answer] });
+	f.deps.locateGlobalGslite = async () => sharedPnpm;
+	assert.equal(await f.run({ kind: "owned-run", ownedLauncher: true }), true);
+	assert.deepEqual(f.questions, [globalRemovalGroupQuestion("pnpm", sharedGroup.otherMembers)]);
+	assert.ok(!f.calls.includes("remove:pnpm"));
+	assert.deepEqual(f.state(), { removalDeclined: true });
+});
+
+test("noninteractive shared pnpm group: no prompt, no removal, no bare pnpm command", async () => {
+	const f = fixture({ owner: sharedPnpm, tty: false, plan: none, answers: ["yes"] });
+	assert.equal(await f.run(), true);
+	assert.deepEqual(f.questions, []);
+	assert.ok(!f.calls.some(call => call.startsWith("remove:")));
+	assert.equal(f.state(), undefined);
+	assert.deepEqual(f.stderr.filter(line => line.includes("pnpm remove -g")), []);
+});
+
+test("sole-member pnpm group (empty otherMembers) still asks the normal question", async () => {
+	const sole = { ...pnpm, group: { group: "/pnpm/global/v11/g", identity: "id1", otherMembers: [] } };
+	const f = fixture({ owner: sole, state: { pendingRemoval: { owner: "pnpm", packageRoot: pnpm.packageRoot } }, answers: ["yes"] });
+	f.deps.locateGlobalGslite = async () => sole;
+	assert.equal(await f.run({ kind: "owned-run", ownedLauncher: true }), true);
+	assert.deepEqual(f.questions, [globalRemovalQuestion("pnpm")]);
+	assert.ok(f.calls.includes("remove:pnpm"));
+});
+
+test("sole pnpm group: owned run binds the verified group identity for removal", async () => {
+	const sole = { ...pnpm, group: { group: "/pnpm/global/v11/g", identity: "id1", otherMembers: [] } };
+	const f = fixture({ owner: sole, state: { pendingRemoval: { owner: "pnpm", packageRoot: pnpm.packageRoot } }, answers: ["yes"] });
+	f.deps.locateGlobalGslite = async () => sole;
+	const expected: unknown[] = [];
+	f.deps.removeGlobalGslite = async input => { expected.push(input.expected); f.calls.push(`remove:${input.expected.owner}`); return { status: "removed" }; };
+	assert.equal(await f.run({ kind: "owned-run", ownedLauncher: true }), true);
+	assert.deepEqual(f.questions, [globalRemovalQuestion("pnpm")]);
+	assert.deepEqual(expected, [{ owner: "pnpm", packageRoot: pnpm.packageRoot, group: sole.group }]);
+});
+
+test("shared pnpm group membership change after consent: refused, pending preserved, no pnpm command", async () => {
+	const f = fixture({ owner: sharedPnpm, state: { pendingRemoval: { owner: "pnpm", packageRoot: pnpm.packageRoot } }, answers: ["yes"] });
+	f.deps.locateGlobalGslite = async () => sharedPnpm;
+	f.deps.removeGlobalGslite = async () => ({ status: "refused", reason: "pnpm 11 global install group identity or membership changed after it was verified; nothing was removed" });
+	assert.equal(await f.run({ kind: "owned-run", ownedLauncher: true }), false);
+	assert.deepEqual(f.questions, [globalRemovalGroupQuestion("pnpm", sharedGroup.otherMembers)]);
+	assert.deepEqual(f.state(), { pendingRemoval: { owner: "pnpm", packageRoot: pnpm.packageRoot } });
+	assert.deepEqual(f.stderr.filter(line => line.includes("pnpm remove -g")), []);
 });

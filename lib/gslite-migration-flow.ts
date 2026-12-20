@@ -1,5 +1,5 @@
 import path from "node:path";
-import { globalRemovalCommand, globalRemovalFailureMessage, globalRemovalQuestion, parseYesNo, PNPM_NO_REMOVAL_COMMAND, removalTiming } from "./gslite-global-removal.ts";
+import { globalRemovalCommand, globalRemovalFailureMessage, globalRemovalGroupQuestion, globalRemovalQuestion, parseYesNo, PNPM_NO_REMOVAL_COMMAND, removalTiming } from "./gslite-global-removal.ts";
 import { PATH_ENTRY_MANUAL_MESSAGE } from "./gslite-path-entry.ts";
 import type * as removal from "./gslite-global-removal.ts";
 import type * as pathEntry from "./gslite-path-entry.ts";
@@ -31,6 +31,8 @@ export interface MigrationFlowInput {
 	ownedLauncher?: boolean;
 	verifyLauncher(): Promise<unknown>;
 }
+/** A located global identity plus its verified pnpm 11 group binding, when one exists. */
+type RemovalIdentity = removal.GlobalGsliteIdentity & { group?: removal.GlobalGsliteGroup };
 // Legacy marker is always scrubbed, never accepted as evidence.
 export const OWNED_LAUNCHER_ENV = "GSLITE_OWNED_LAUNCHER";
 export const OWNED_LAUNCHER_ARG = "--gslite-owned-launcher-v1";
@@ -95,16 +97,24 @@ function samePath(a: string, b: string, platform: string): boolean {
  * rollback; a failed removal must KEEP the bundled launcher and its PATH entry. */
 export async function runMigrationFlow(input: MigrationFlowInput, deps: MigrationFlowDeps): Promise<boolean> {
 	const say = (text: string) => { for (const line of text.split("\n")) deps.stderr.write(`gslite: ${line}\n`); };
-	const manualRemoval = (owner: removal.GlobalGsliteIdentity["owner"]) => say(`Remove the old global @zhalker/gslite manually with: ${globalRemovalCommand(owner).display}`);
+	const manualRemoval = (identity: removal.GlobalGsliteIdentity & { group?: removal.GlobalGsliteGroup }) => {
+		if (identity.owner === "pnpm" && identity.group && identity.group.otherMembers.length > 0) {
+			say(PNPM_NO_REMOVAL_COMMAND);
+			return;
+		}
+		say(`Remove the old global @zhalker/gslite manually with: ${globalRemovalCommand(identity.owner).display}`);
+	};
 	const save = (state: removal.MigrationState): boolean => {
 		const result = deps.writeMigrationState(deps.stateHome, state);
 		if (result.status === "failed") { say(`could not save migration state: ${result.reason}`); return false; }
 		return true;
 	};
 	let removalOwner: removal.GlobalGsliteIdentity["owner"] | undefined;
-	const askRemoval = async (identity: removal.GlobalGsliteIdentity): Promise<boolean> => {
-		if (!parseYesNo(await deps.prompt(globalRemovalQuestion(identity.owner)))) return save({ removalDeclined: true });
-		// The primitive re-verifies ownership immediately before its destructive call.
+	const askRemoval = async (identity: RemovalIdentity): Promise<boolean> => {
+		const shared = identity.owner === "pnpm" && identity.group !== undefined && identity.group.otherMembers.length > 0;
+		const question = shared ? globalRemovalGroupQuestion(identity.owner, identity.group!.otherMembers) : globalRemovalQuestion(identity.owner);
+		if (!parseYesNo(await deps.prompt(question))) return save({ removalDeclined: true });
+		// The primitive re-verifies ownership and group membership immediately before its destructive call.
 		removalOwner = identity.owner;
 		const result = await deps.removeGlobalGslite({ ...deps, expected: identity });
 		if (result.status === "removed") {
@@ -118,7 +128,7 @@ export async function runMigrationFlow(input: MigrationFlowInput, deps: Migratio
 		} else {
 			say(result.reason);
 			if (identity.owner === "pnpm") say(PNPM_REMOVAL_REFUSED_MESSAGE);
-			else manualRemoval(identity.owner);
+			else manualRemoval(identity);
 		}
 		return false;
 	};
@@ -133,7 +143,7 @@ export async function runMigrationFlow(input: MigrationFlowInput, deps: Migratio
 			await input.verifyLauncher();
 			const found = await deps.locateGlobalGslite(deps);
 			if (found.status !== "found" || found.owner !== "pnpm" || !samePath(found.packageRoot, pending.packageRoot, deps.platform)) return true;
-			return await askRemoval({ owner: found.owner, packageRoot: found.packageRoot });
+			return await askRemoval({ owner: found.owner, packageRoot: found.packageRoot, group: found.group });
 		}
 		await input.verifyLauncher();
 		const pathInput = { platform: deps.platform, env: deps.env, homeDir: deps.homeDir, binDir: input.binDir };
@@ -141,7 +151,7 @@ export async function runMigrationFlow(input: MigrationFlowInput, deps: Migratio
 		if (!interactive) {
 			say(manualPath(plan, input, deps));
 			const owner = await deps.ownerOfPackageRoot({ ...deps, packageRoot: deps.packageRoot });
-			if (owner.status === "found") manualRemoval(owner.owner);
+			if (owner.status === "found") manualRemoval(owner);
 			return true;
 		}
 		say("Complete the migration to the verified bundled GSLite launcher");
@@ -168,18 +178,18 @@ export async function runMigrationFlow(input: MigrationFlowInput, deps: Migratio
 		// next owned run too. Its package root is bundled, not the old global.
 		if (owner.status !== "found" && input.kind === "bundled-install" && input.ownedLauncher) {
 			owner = await deps.locateGlobalGslite(deps);
-			if (owner.status === "found" && owner.owner === "pnpm") return await askRemoval({ owner: owner.owner, packageRoot: owner.packageRoot });
+			if (owner.status === "found" && owner.owner === "pnpm") return await askRemoval({ owner: owner.owner, packageRoot: owner.packageRoot, group: owner.group });
 		}
 		if (owner.status !== "found") return true;
-		const identity = { owner: owner.owner, packageRoot: owner.packageRoot };
+		const identity: RemovalIdentity = { owner: owner.owner, packageRoot: owner.packageRoot, group: owner.group };
 		if (input.kind !== "bundled-install") {
 			const stored = deps.readMigrationState(deps.stateHome);
 			if (stored.reason) say(stored.reason);
 			if (stored.status === "found" && stored.state.removalDeclined) return true;
 		}
 		if (removalTiming(owner.owner) === "now") return await askRemoval(identity);
-		if (!pathReady) { manualRemoval(owner.owner); return true; }
-		if (!save({ pendingRemoval: identity })) return false;
+		if (!pathReady) { manualRemoval(identity); return true; }
+		if (!save({ pendingRemoval: { owner: identity.owner, packageRoot: identity.packageRoot } })) return false;
 		say("Global pnpm removal will be offered on the next interactive run from the owned launcher in a new terminal");
 		return true;
 	} catch (error) {

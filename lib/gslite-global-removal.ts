@@ -73,12 +73,24 @@ export interface GlobalGsliteIdentity {
 	/** Canonical real package root, not a shim or symlink spelling. */
 	packageRoot: string;
 }
+/** Verified pnpm 11 install-group binding: the exact group directory (by device +
+ * inode/file-index identity) and its complete, name-validated member list that
+ * removal consent covers. Present for every pnpm 11 group (a sole-member group
+ * carries an empty otherMembers list); npm and pre-v11 flat pnpm have none. */
+export interface GlobalGsliteGroup {
+	/** Canonical real install group directory, not a shim or symlink spelling. */
+	group: string;
+	/** Device + inode/file-index identity of the group directory at verification. */
+	identity: string;
+	/** Every other direct dependency (excluding @zhalker/gslite), sorted. */
+	otherMembers: string[];
+}
 export type GlobalGsliteLocation =
-	| ({ status: "found" } & GlobalGsliteIdentity)
+	| ({ status: "found" } & GlobalGsliteIdentity & { group?: GlobalGsliteGroup })
 	| { status: "absent" }
 	| { status: "unverified"; reason: string };
 
-type Pnpm11Proof = { root: string; probeRoot: string; group: string; identity: string };
+type Pnpm11Proof = { root: string; probeRoot: string; group: string; identity: string; otherMembers: string[] };
 type Located = { location: GlobalGsliteLocation; entry?: string; pnpm11?: Pnpm11Proof };
 const PROBE_TIMEOUT_MS = 2 * 60_000;
 const REMOVAL_TIMEOUT_MS = 20 * 60_000;
@@ -89,6 +101,10 @@ const missing = (error: unknown) => typeof error === "object" && error !== null 
 function samePath(a: string, b: string, platform: string): boolean {
 	const path = pathFor(platform);
 	return platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+}
+/** Both lists are already sorted at verification, so order is significant. */
+function sameMembers(left: readonly string[], right: readonly string[]): boolean {
+	return left.length === right.length && left.every((name, index) => name === right[index]);
 }
 function managerOptions(options: GlobalRemovalOptions, timeoutMs: number): UpgradeCommandOptions {
 	return { cwd: options.scratch, env: options.env, timeoutMs, shell: options.platform === "win32" };
@@ -124,20 +140,38 @@ function hasDuplicateKeys(text: string): boolean {
 }
 const plainObject = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
+/** npm package names are untrusted manifest input and are only ever displayed
+ * after this check: no C0 controls or DEL, a well-formed lowercase `name` or
+ * `@scope/name`, no empty or `.`/`_`-leading segments. */
+const PACKAGE_PART = /^[a-z0-9][a-z0-9._-]*$/;
+function isSafePackageName(name: string): boolean {
+	if (name === "" || name.length > 214 || /[\u0000-\u001f\u007f]/.test(name)) return false;
+	if (name.startsWith("@")) {
+		const slash = name.indexOf("/");
+		return slash > 1 && slash < name.length - 1 && PACKAGE_PART.test(name.slice(1, slash)) && PACKAGE_PART.test(name.slice(slash + 1));
+	}
+	return !name.includes("/") && PACKAGE_PART.test(name);
+}
 /** Direct entries pnpm itself writes in an install group: the root project files
  * and node_modules metadata. `.pnpm` (virtual store) and `.bin` (shims of the
  * group's direct dependencies) are pnpm-owned internals. Anything else, at any
  * spelling, is unexpected and refuses the whole group. */
 const GROUP_ROOT_FILES = new Set(["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]);
-const GROUP_MODULES_DIRECTORIES = new Set([".pnpm", ".bin", "@zhalker"]);
 const GROUP_MODULES_FILES = /^(?:\.modules\.yaml|\.pnpm-workspace-state(?:-v\d+)?\.json)$/;
 /** pnpm removes the whole group directory, so the manifest alone cannot prove
- * that nothing else is lost: list the group root, its node_modules and the
- * @zhalker scope, and accept only @zhalker/gslite plus pnpm-owned metadata. */
-function assertOwnedGroupContents(options: GlobalRemovalOptions, install: string): void {
+ * that nothing else is lost: list the group root, its node_modules and every
+ * declared scope, and accept only the declared direct members plus pnpm-owned
+ * metadata. The member entries must be links (pnpm's own layout), never user
+ * directories or files; an undeclared entry is refused. */
+function assertOwnedGroupContents(options: GlobalRemovalOptions, install: string, members: ReadonlySet<string>): void {
 	const path = pathFor(options.platform), fs = options.fs ?? nativeFs;
+	const scopes = new Set<string>();
+	for (const member of members) {
+		const slash = member.indexOf("/");
+		if (member.startsWith("@") && slash > 1 && slash < member.length - 1) scopes.add(member.slice(0, slash));
+	}
 	const unexpected = (file: string): never => {
-		throw new Error(`pnpm 11 global install group ${install} contains unexpected ${path.relative(install, file)} (only @zhalker/gslite and pnpm-owned metadata are allowed); pnpm remove -g removes the whole group directory, so it is not removed automatically`);
+		throw new Error(`pnpm 11 global install group ${install} contains unexpected ${path.relative(install, file)} (only the declared direct dependencies and pnpm-owned metadata are allowed); pnpm remove -g removes the whole group directory, so it is not removed automatically`);
 	};
 	if (!fs.readdir) throw new Error(`pnpm 11 global install group ${install} cannot be listed; it is not removed automatically`);
 	const kind = (file: string) => { const stat = fs.lstat(file); return stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "directory" : "file"; };
@@ -149,16 +183,28 @@ function assertOwnedGroupContents(options: GlobalRemovalOptions, install: string
 	};
 	each(install, (name, type) => name === "node_modules" ? type === "directory" : GROUP_ROOT_FILES.has(name) && type === "file");
 	const modules = path.join(install, "node_modules");
-	each(modules, (name, type) => GROUP_MODULES_DIRECTORIES.has(name) ? type === "directory" : GROUP_MODULES_FILES.test(name) && type === "file");
-	each(path.join(modules, "@zhalker"), name => name === "gslite");
+	each(modules, (name, type) => {
+		if (name === ".pnpm" || name === ".bin") return type === "directory";
+		if (GROUP_MODULES_FILES.test(name)) return type === "file";
+		if (name.startsWith("@")) return scopes.has(name) && type === "directory";
+		return members.has(name) && type === "link";
+	});
+	for (const name of fs.readdir!(modules)) {
+		if (!name.startsWith("@") || !scopes.has(name)) continue;
+		const scopeDir = path.join(modules, name);
+		each(scopeDir, (child, type) => members.has(`${name}/${child}`) && type === "link");
+	}
 }
 /** pnpm 11 `remove -g` removes a whole install group, and pnpm takes the group's
  * membership from <install>/package.json `dependencies`. Prove that manifest is
- * a safely read regular file whose only direct dependency is @zhalker/gslite
- * (and that no other dependency field lists anything), and that the group
- * directory holds nothing but that package and pnpm-owned metadata
- * (assertOwnedGroupContents). Shared by discovery and the pre-runner recheck. */
-function assertSoleGsliteGroup(options: GlobalRemovalOptions, install: string): void {
+ * a safely read regular file whose direct dependencies include @zhalker/gslite
+ * (and that no other dependency field lists anything), that every declared
+ * member name is a safe package name with a non-empty string spec, and that the
+ * group directory holds nothing but those members and pnpm-owned metadata
+ * (assertOwnedGroupContents). Returns the other direct members, sorted, so a
+ * shared group can be listed and explicitly confirmed. Shared by discovery and
+ * the pre-runner recheck. */
+function verifyGroupMembership(options: GlobalRemovalOptions, install: string): string[] {
 	const path = pathFor(options.platform), fs = options.fs ?? nativeFs;
 	const manifest = path.join(install, "package.json");
 	const refuse = (detail: string): never => {
@@ -178,15 +224,21 @@ function assertSoleGsliteGroup(options: GlobalRemovalOptions, install: string): 
 	const dependencies = own(value, "dependencies");
 	if (!plainObject(dependencies)) return refuse("has no dependencies object");
 	const names = Object.keys(dependencies);
-	const spec = own(dependencies, GSLITE_PACKAGE_NAME);
-	if (names.length !== 1 || names[0] !== GSLITE_PACKAGE_NAME || typeof spec !== "string" || spec.trim() === "") {
-		refuse(`does not declare exactly ${GSLITE_PACKAGE_NAME} as its only direct dependency`);
+	if (!names.includes(GSLITE_PACKAGE_NAME)) refuse(`does not declare ${GSLITE_PACKAGE_NAME} as a direct dependency`);
+	for (const name of names) {
+		// Names are untrusted manifest input: validate before any display so a
+		// control character or terminal escape cannot forge a confirmation, and
+		// never interpolate the raw name into an error message either.
+		if (!isSafePackageName(name)) refuse("declares a dependency with an invalid or unsafe package name");
+		if (typeof own(dependencies, name) !== "string" || (own(dependencies, name) as string).trim() === "") refuse("declares a dependency with an invalid or empty version spec");
 	}
-	assertOwnedGroupContents(options, install);
+	const otherMembers = names.filter(name => name !== GSLITE_PACKAGE_NAME).sort();
+	assertOwnedGroupContents(options, install, new Set(names));
 	// The manifest path is only meaningful while the install is still the same
 	// real, non-link directory that the layout proof accepted.
 	const stat = fs.lstat(install);
 	if (!stat.isDirectory() || stat.isSymbolicLink() || !samePath(fs.realpath(install), install, options.platform)) refuse("parent install directory changed");
+	return otherMembers;
 }
 
 /** pnpm 11 ownership proof, shared by discovery and the removal-time locate.
@@ -197,13 +249,13 @@ function assertSoleGsliteGroup(options: GlobalRemovalOptions, install: string): 
  * target and its real target must be non-links: containment alone is not proof.
  * Return canonical entries so aliases of one install do not create ambiguity;
  * distinct real installs remain distinct. Any malformed shape throws closed.
- * The install I must also pass assertSoleGsliteGroup (pnpm 11 group removal),
+ * The install I must also pass verifyGroupMembership (pnpm 11 group removal),
  * and the whole topology is proven again after that, while I keeps the same
  * device/inode identity: a swapped install, entry or store between the checks
  * refuses. PNPM_HOME must be spelled as its real path, because the manager
  * resolves an alias again when it runs.
  */
-function pnpm11OwnedEntries(options: GlobalRemovalOptions, root: string): Map<string, { packageRoot: string; group: string; identity: string }> {
+function pnpm11OwnedEntries(options: GlobalRemovalOptions, root: string): Map<string, { packageRoot: string; group: string; identity: string; otherMembers: string[] }> {
 	const path = pathFor(options.platform), fs = options.fs ?? nativeFs;
 	if (!fs.readdir || !fs.readlink) throw new Error("pnpm 11 global links cannot be inspected");
 	if (!fs.identity) throw new Error("pnpm 11 global install identity cannot be verified");
@@ -226,7 +278,7 @@ function pnpm11OwnedEntries(options: GlobalRemovalOptions, root: string): Map<st
 	directory(home);
 	directory(root);
 	if (!inside(home, root)) fail();
-	const entries = new Map<string, { packageRoot: string; group: string; identity: string }>();
+	const entries = new Map<string, { packageRoot: string; group: string; identity: string; otherMembers: string[] }>();
 	for (const name of fs.readdir(root)) {
 		if (name === "." || name === ".." || /[/\\\0]/.test(name)) fail();
 		const isolated = path.join(root, name), stat = fs.lstat(isolated);
@@ -270,11 +322,11 @@ function pnpm11OwnedEntries(options: GlobalRemovalOptions, root: string): Map<st
 			return packageRoot;
 		};
 		const packageRoot = topology();
-		assertSoleGsliteGroup(options, realInstall);
+		const otherMembers = verifyGroupMembership(options, realInstall);
 		// Re-prove after the manifest/listing reads: same directory identity, same
 		// alias resolution and the same entry -> store topology.
 		if (!samePath(topology(), packageRoot, options.platform) || identityOf(realInstall) !== opened || !samePath(fs.realpath(isolated), realInstall, options.platform)) changed();
-		entries.set(entry, { packageRoot, group: realInstall, identity: opened });
+		entries.set(entry, { packageRoot, group: realInstall, identity: opened, otherMembers });
 	}
 	return entries;
 }
@@ -361,7 +413,7 @@ async function locate(options: GlobalRemovalOptions): Promise<Located> {
 					const direct = !stat.isSymbolicLink() && stat.isDirectory() && samePath(packageRoot, entry, options.platform);
 					if (!direct && !inStore) return unverified("pnpm global @zhalker/gslite resolves outside this global install's virtual store");
 				}
-				candidates.push({ owner: probe.owner, root, entry, packageRoot, pnpm11: owned && { root, probeRoot: probe.root, group: owned.group, identity: owned.identity } });
+				candidates.push({ owner: probe.owner, root, entry, packageRoot, pnpm11: owned && { root, probeRoot: probe.root, group: owned.group, identity: owned.identity, otherMembers: owned.otherMembers } });
 			}
 		}
 		if (candidates.length === 0) {
@@ -380,7 +432,10 @@ async function locate(options: GlobalRemovalOptions): Promise<Located> {
 		if (owner !== candidate.owner || (owner === "pnpm" && !pnpmHome) || (owner === "npm" && !samePath(candidate.packageRoot, candidate.entry, options.platform))) {
 			return unverified(`${candidate.owner} global @zhalker/gslite is linked or its install owner does not match`);
 		}
-		return { location: { status: "found", owner, packageRoot: candidate.packageRoot }, entry: candidate.entry, pnpm11: candidate.pnpm11 };
+		const group = candidate.pnpm11
+			? { group: candidate.pnpm11.group, identity: candidate.pnpm11.identity, otherMembers: candidate.pnpm11.otherMembers }
+			: undefined;
+		return { location: { status: "found", owner, packageRoot: candidate.packageRoot, ...(group ? { group } : {}) }, entry: candidate.entry, pnpm11: candidate.pnpm11 };
 	} catch (error) {
 		return unverified(`could not verify global @zhalker/gslite: ${message(error)}`);
 	}
@@ -413,6 +468,15 @@ export function globalRemovalCommand(owner: GsliteInstallOwner): { command: stri
 export function globalRemovalQuestion(owner: GsliteInstallOwner): string {
 	return `Remove the old global @zhalker/gslite with ${owner} (${globalRemovalCommand(owner).display})? [y/N]`;
 }
+/** pnpm 11 shared-group removal question. otherMembers are the validated, sorted
+ * other direct dependencies (never manifest-raw); the question lists all of them
+ * untruncated, because pnpm remove -g removes the whole group. */
+export function globalRemovalGroupQuestion(owner: GsliteInstallOwner, otherMembers: readonly string[]): string {
+	const members = otherMembers.map(name => `  ${name}`).join("\n");
+	return `Remove the old global @zhalker/gslite with ${owner} (${globalRemovalCommand(owner).display})?\n` +
+		`pnpm 11 remove -g removes the entire install group, which also contains:\n${members}\n` +
+		`Those packages will be removed too. Remove the whole group and all the packages above? [y/N]`;
+}
 /** pnpm 11 removes a whole install group whose membership may have changed
  * (or been partially removed), so no pnpm removal command is ever suggested. */
 export const PNPM_NO_REMOVAL_COMMAND = "No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually";
@@ -435,12 +499,13 @@ export type GlobalRemovalResult =
 /** Explicit destructive boundary. Caller supplies prior consent/launcher proof.
  * Re-probes immediately; does not trust a saved pendingRemoval as owner proof.
  * A pnpm 11 install group is re-proven right before the runner: the complete
- * layout, the same group directory identity, a sole-member manifest and only
- * pnpm-owned group contents. A same-user change after that last check (while
- * the manager starts or runs) cannot be excluded, and a failing manager may
- * leave a partial removal.
+ * layout, the same group directory identity, the verified member list and only
+ * pnpm-owned group contents, bound to the consent's expected.group (required for
+ * every pnpm 11 group, sole or shared). A same-user change after that last check
+ * (while the manager starts or runs) cannot be excluded, and a failing manager
+ * may leave a partial removal.
  */
-export async function removeGlobalGslite(options: GlobalRemovalOptions & { expected: GlobalGsliteIdentity }): Promise<GlobalRemovalResult> {
+export async function removeGlobalGslite(options: GlobalRemovalOptions & { expected: GlobalGsliteIdentity & { group?: GlobalGsliteGroup } }): Promise<GlobalRemovalResult> {
 	const { location, entry, pnpm11 } = await locate(options);
 	if (location.status !== "found") return { status: "refused", reason: location.status === "unverified" ? location.reason : "global @zhalker/gslite is no longer present" };
 	if (location.owner !== options.expected.owner || !pathFor(options.platform).isAbsolute(options.expected.packageRoot) || !samePath(location.packageRoot, options.expected.packageRoot, options.platform)) {
@@ -453,6 +518,17 @@ export async function removeGlobalGslite(options: GlobalRemovalOptions & { expec
 			if (again.size !== 1 || !owned || !samePath(owned.group, pnpm11.group, options.platform) || owned.identity !== pnpm11.identity
 				|| !samePath(owned.packageRoot, location.packageRoot, options.platform) || !samePath((options.fs ?? nativeFs).realpath(pnpm11.probeRoot), pnpm11.root, options.platform)) {
 				throw new Error("pnpm 11 global install group changed after it was verified");
+			}
+			// Approval is bound to the exact verified group identity and complete
+			// member list captured at the prompt, re-proven here immediately before
+			// the runner. Missing binding (any pnpm 11 group) or a changed identity
+			// or membership fails closed.
+			const consented = options.expected.group;
+			if (!consented) {
+				throw new Error("pnpm 11 global install group approval is not bound to a verified group identity");
+			}
+			if (consented.identity !== owned.identity || !samePath(consented.group, owned.group, options.platform) || !sameMembers(consented.otherMembers, owned.otherMembers)) {
+				throw new Error("pnpm 11 global install group identity or membership changed after it was verified");
 			}
 		} catch (error) {
 			return { status: "refused", reason: `${message(error)}; nothing was removed` };
