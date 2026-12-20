@@ -1,5 +1,5 @@
 import path from "node:path";
-import { globalRemovalCommand, globalRemovalFailureMessage, globalRemovalQuestion, parseYesNo, removalTiming } from "./gslite-global-removal.ts";
+import { globalRemovalCommand, globalRemovalFailureMessage, globalRemovalQuestion, parseYesNo, PNPM_NO_REMOVAL_COMMAND, removalTiming } from "./gslite-global-removal.ts";
 import { PATH_ENTRY_MANUAL_MESSAGE } from "./gslite-path-entry.ts";
 import type * as removal from "./gslite-global-removal.ts";
 import type * as pathEntry from "./gslite-path-entry.ts";
@@ -74,6 +74,15 @@ function binOnPath(input: MigrationFlowInput, deps: MigrationFlowDeps): boolean 
 	return (key ? deps.env[key] ?? "" : "").split(windows ? ";" : ":").some(entry => normalize(entry) === normalize(input.binDir));
 }
 
+/** A refused pnpm removal never suggests `pnpm remove -g`: pnpm 11 removes the
+ * whole install group, and a refusal (whatever its reason text) means the group
+ * was not proven to contain only @zhalker/gslite right before the runner. */
+export const PNPM_REMOVAL_REFUSED_MESSAGE = `The old global @zhalker/gslite was not removed; the bundled launcher stays installed. ${PNPM_NO_REMOVAL_COMMAND}`;
+/** A failed manager run or an unexpected exception after consent leaves the
+ * group membership unknown (and the global possibly partial), so pnpm gets no
+ * removal command either: this is globalRemovalFailureMessage("pnpm"). */
+export const PNPM_REMOVAL_EXCEPTION_MESSAGE = globalRemovalFailureMessage("pnpm");
+
 /** Same path identity as gslite-global-removal's samePath (resolved; case-insensitive only on win32). */
 function samePath(a: string, b: string, platform: string): boolean {
 	const flavor = platform === "win32" ? path.win32 : path.posix;
@@ -106,7 +115,11 @@ export async function runMigrationFlow(input: MigrationFlowInput, deps: Migratio
 			const failure = globalRemovalFailureMessage(identity.owner);
 			say(failure);
 			if (result.detail !== failure) say(result.detail.startsWith(failure + "\n") ? result.detail.slice(failure.length + 1) : result.detail);
-		} else { say(result.reason); manualRemoval(identity.owner); }
+		} else {
+			say(result.reason);
+			if (identity.owner === "pnpm") say(PNPM_REMOVAL_REFUSED_MESSAGE);
+			else manualRemoval(identity.owner);
+		}
 		return false;
 	};
 	const interactive = migrationIsInteractive(input.argv, deps);

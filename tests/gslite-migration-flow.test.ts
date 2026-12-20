@@ -8,7 +8,7 @@ const npm = { status: "found", owner: "npm", packageRoot: "/global/gslite" } as 
 const pnpm = { status: "found", owner: "pnpm", packageRoot: "/pnpm/gslite" } as const;
 const profile: PathEntryPlan = { kind: "profile", path: "/user/.bashrc", line: 'export PATH="/owned/bin:$PATH" # gslite bundled install', create: true };
 const none: PathEntryPlan = { kind: "none", reason: "bin-already-on-path" };
-function fixture(options: { plan?: PathEntryPlan; answers?: (string | undefined)[]; owner?: typeof npm | typeof pnpm | { status: "absent" } | { status: "unverified"; reason: string }; state?: MigrationState; env?: Record<string, string>; tty?: boolean; failed?: boolean; refused?: boolean; verifyFails?: boolean } = {}) {
+function fixture(options: { plan?: PathEntryPlan; answers?: (string | undefined)[]; owner?: typeof npm | typeof pnpm | { status: "absent" } | { status: "unverified"; reason: string }; state?: MigrationState; env?: Record<string, string>; tty?: boolean; failed?: boolean; refused?: boolean; refusal?: string; verifyFails?: boolean } = {}) {
 	const stderr: string[] = [], questions: string[] = [], calls: string[] = [];
 	let state = options.state;
 	const answers = [...(options.answers ?? ["yes", "yes"])];
@@ -23,7 +23,7 @@ function fixture(options: { plan?: PathEntryPlan; answers?: (string | undefined)
 		predictShadow: () => null,
 		ownerOfPackageRoot: async () => { calls.push("owner"); return options.owner ?? npm; },
 		locateGlobalGslite: async () => { calls.push("locate"); return options.owner ?? pnpm; },
-		removeGlobalGslite: async input => { calls.push(`remove:${input.expected.owner}`); return options.failed ? { status: "failed", command: "npm uninstall -g @zhalker/gslite", detail: "fixture failure" } : options.refused ? { status: "refused", reason: "owner changed" } : { status: "removed" }; },
+		removeGlobalGslite: async input => { calls.push(`remove:${input.expected.owner}`); return options.failed ? { status: "failed", command: "npm uninstall -g @zhalker/gslite", detail: "fixture failure" } : options.refused ? { status: "refused", reason: options.refusal ?? "owner changed" } : { status: "removed" }; },
 		readMigrationState: () => { calls.push("read-state"); return state ? { status: "found", state } : { status: "absent" }; },
 		writeMigrationState: (_home, next) => { calls.push("write-state"); state = next; return { status: "written" }; },
 	};
@@ -128,6 +128,45 @@ test("changed owner is refused with recovery command", async () => {
 	const f = fixture({ refused: true }); assert.equal(await f.run(), false);
 	assert.ok(f.stderr.includes("gslite: owner changed\n"));
 	assert.ok(f.stderr.includes("gslite: Remove the old global @zhalker/gslite manually with: npm uninstall -g @zhalker/gslite\n"));
+});
+
+// pnpm 11 `remove -g` removes the whole install group: a refused pnpm removal may
+// mean the group is shared or unverified, so no pnpm removal command is offered.
+const UNSAFE_PNPM = "pnpm remove -g @zhalker/gslite";
+const SHARED_GROUP = "pnpm 11 global install group manifest /pnpm/global/v11/0001-abc/package.json does not declare exactly @zhalker/gslite as its only direct dependency; pnpm remove -g removes the whole group, so it is not removed automatically; nothing was removed";
+const PNPM_REFUSED = "gslite: The old global @zhalker/gslite was not removed; the bundled launcher stays installed. No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually\n";
+const pending = { pendingRemoval: { owner: "pnpm", packageRoot: pnpm.packageRoot } } as const;
+for (const refusal of [SHARED_GROUP, "owner changed"]) for (const item of [
+	{ label: "deferred owned run", change: { kind: "owned-run", ownedLauncher: true } as const, state: pending as MigrationState, calls: ["read-state", "verify", "locate", "remove:pnpm"] },
+	{ label: "explicit bundled-install from the owned wrapper", change: { ownedLauncher: true } as const, state: undefined, calls: ["verify", "plan", "owner", "locate", "remove:pnpm"] },
+]) test(`${item.label}: refused pnpm removal (${refusal === SHARED_GROUP ? "group became shared" : refusal}) never offers ${UNSAFE_PNPM}`, async () => {
+	const f = fixture({ owner: { status: "unverified", reason: "selected bundled package" }, state: item.state, answers: ["yes"], refused: true, refusal });
+	f.deps.locateGlobalGslite = async () => { f.calls.push("locate"); return pnpm; };
+	assert.equal(await f.run(item.change), false);
+	assert.deepEqual(f.questions, [globalRemovalQuestion("pnpm")]);
+	assert.deepEqual(f.calls, item.calls);
+	assert.deepEqual(f.state(), item.state, "no decline recorded and no pending removal cleared");
+	assert.deepEqual(f.stderr.filter(line => line.includes(UNSAFE_PNPM)), []);
+	assert.deepEqual(f.stderr.slice(-2), [`gslite: ${refusal}\n`, PNPM_REFUSED]);
+});
+
+for (const kind of ["bundled-install", "first-run"] as const) for (const tty of [true, false]) test(`${kind} discovery of an unverified (shared) pnpm group: no question, runner or removal command (interactive: ${tty})`, async () => {
+	const f = fixture({ owner: { status: "unverified", reason: SHARED_GROUP }, tty, plan: none, answers: ["yes"] });
+	assert.equal(await f.run({ kind }), true);
+	assert.deepEqual(f.questions, []);
+	assert.ok(!f.calls.some(call => call.startsWith("remove:")));
+	assert.equal(f.state(), undefined);
+	assert.deepEqual(f.stderr.filter(line => line.includes(UNSAFE_PNPM)), []);
+});
+
+for (const change of [{ kind: "owned-run", ownedLauncher: true } as const, { ownedLauncher: true } as const]) test(`owned ${change.kind ?? "bundled-install"} locating an unverified (shared) pnpm group: no question, runner or removal command`, async () => {
+	const f = fixture({ owner: { status: "unverified", reason: "selected bundled package" }, state: pending, answers: ["yes"] });
+	f.deps.locateGlobalGslite = async () => { f.calls.push("locate"); return { status: "unverified", reason: SHARED_GROUP }; };
+	assert.equal(await f.run(change), true);
+	assert.deepEqual(f.questions, []);
+	assert.ok(!f.calls.some(call => call.startsWith("remove:")));
+	assert.deepEqual(f.state(), pending);
+	assert.deepEqual(f.stderr.filter(line => line.includes(UNSAFE_PNPM)), []);
 });
 
 for (const plan of [none, { kind: "none", reason: "line-already-present" } as const, profile]) test(`pnpm on PATH plan ${plan.kind}/${"reason" in plan ? plan.reason : "apply"} records pending without removing`, async () => {
@@ -246,6 +285,32 @@ test("an unexpected removal exception never claims the old global was preserved"
 	assert.equal(f.state(), undefined);
 });
 
+for (const change of [{ kind: "owned-run", ownedLauncher: true } as const, { ownedLauncher: true } as const]) test(`owned ${change.kind ?? "bundled-install"}: an unexpected pnpm removal exception warns of partial removal without offering ${UNSAFE_PNPM}`, async () => {
+	const f = fixture({ owner: { status: "unverified", reason: "selected bundled package" }, state: pending, answers: ["yes"] });
+	f.deps.locateGlobalGslite = async () => { f.calls.push("locate"); return pnpm; };
+	f.deps.removeGlobalGslite = async input => { f.calls.push(`remove:${input.expected.owner}`); throw new Error("fixture throw"); };
+	assert.equal(await f.run(change), false);
+	assert.deepEqual(f.questions, [globalRemovalQuestion("pnpm")]);
+	assert.ok(f.calls.includes("remove:pnpm"));
+	assert.ok(!f.calls.includes("write-state"), "no decline recorded and no pending removal cleared");
+	assert.deepEqual(f.state(), pending);
+	assert.deepEqual(f.stderr.filter(line => line.includes(UNSAFE_PNPM)), []);
+	assert.deepEqual(f.stderr.slice(-2), [
+		"gslite: could not remove the global @zhalker/gslite with pnpm; it may be partially removed. The bundled GSLite launcher stays installed. No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually\n",
+		"gslite: fixture throw\n",
+	]);
+});
+
+test("an unexpected npm removal exception keeps its manual command and records no state", async () => {
+	const f = fixture(); f.deps.removeGlobalGslite = async () => { throw new Error("fixture throw"); };
+	assert.equal(await f.run(), false);
+	assert.ok(!f.calls.includes("write-state"));
+	assert.deepEqual(f.stderr.slice(-2), [
+		"gslite: could not remove the global @zhalker/gslite with npm; it may be partially removed. The bundled GSLite launcher stays installed. Remove it manually with: npm uninstall -g @zhalker/gslite\n",
+		"gslite: fixture throw\n",
+	]);
+});
+
 test("state write failure reports failure, never removes after a decline", async () => {
 	const f = fixture({ answers: ["no"] });
 	f.deps.writeMigrationState = () => ({ status: "failed", reason: "fixture permission denied" });
@@ -281,4 +346,25 @@ test("migration state and PATH receipt live under the GSLite state home, never t
 	await f.run();
 	assert.ok(homes.length > 0, "the flow touched state or receipt");
 	assert.deepEqual(homes.filter(entry => !entry.endsWith(":/user/.gslite")), []);
+});
+
+// A failed pnpm removal may leave the group partially removed or with changed
+// membership, so the warning keeps partial/bundled/manual recovery but never
+// recommends the whole-group pnpm command.
+for (const change of [{ kind: "owned-run", ownedLauncher: true } as const, { ownedLauncher: true } as const]) test(`owned ${change.kind ?? "bundled-install"}: a failed pnpm removal warns of partial removal without offering ${UNSAFE_PNPM}`, async () => {
+	const f = fixture({ owner: { status: "unverified", reason: "selected bundled package" }, state: pending, answers: ["yes"] });
+	f.deps.locateGlobalGslite = async () => { f.calls.push("locate"); return pnpm; };
+	f.deps.removeGlobalGslite = async input => {
+		f.calls.push(`remove:${input.expected.owner}`);
+		return { status: "failed", command: UNSAFE_PNPM, detail: `${globalRemovalFailureMessage("pnpm")}\nexit 1: manager detail` };
+	};
+	assert.equal(await f.run(change), false);
+	assert.deepEqual(f.questions, [globalRemovalQuestion("pnpm")]);
+	assert.ok(!f.calls.includes("write-state"), "no decline recorded and no pending removal cleared");
+	assert.deepEqual(f.state(), pending);
+	assert.deepEqual(f.stderr.filter(line => line.includes(UNSAFE_PNPM)), []);
+	assert.deepEqual(f.stderr.slice(-2), [
+		"gslite: could not remove the global @zhalker/gslite with pnpm; it may be partially removed. The bundled GSLite launcher stays installed. No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually\n",
+		"gslite: exit 1: manager detail\n",
+	]);
 });
