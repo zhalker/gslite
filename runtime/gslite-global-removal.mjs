@@ -196,6 +196,47 @@ function assertOwnedGroupContents(options                      , install        
 		each(scopeDir, (child, type) => members.has(`${name}/${child}`) && type === "link");
 	}
 }
+/** Read the pnpm 11 install group's root manifest as a safely-read plain JSON
+ * object. Shared by the full membership proof and the "missing entry" check:
+ * pnpm 11 remove -g selects groups by the group root package.json dependencies,
+ * not by the presence of its node_modules link, so a group whose link is absent
+ * must still be proven (from its manifest) not to declare @zhalker/gslite, or
+ * pnpm could remove it without consent. Throws (fails closed) on a missing,
+ * unreadable, malformed, symlinked or ambiguous manifest, because absence of
+ * the declaration cannot then be proven. */
+function readGroupManifest(options                      , install        )                          {
+	const path = pathFor(options.platform), fs = options.fs ?? nativeFs;
+	const manifest = path.join(install, "package.json");
+	const refuse = (detail        )        => {
+		throw new Error(`pnpm 11 global install group manifest ${manifest} ${detail}; pnpm remove -g removes the whole group, so it is not removed automatically`);
+	};
+	if (!fs.readFileNoFollow) refuse("cannot be read safely");
+	let text        ;
+	try { text = fs.readFileNoFollow (manifest, GROUP_MANIFEST_MAX_BYTES); } catch (error) {
+		return refuse(missing(error) ? "is missing" : `cannot be read safely: ${message(error)}`);
+	}
+	let value         ;
+	try { value = JSON.parse(text); } catch { return refuse("is not valid JSON"); }
+	if (hasDuplicateKeys(text)) refuse("has duplicate keys");
+	if (!plainObject(value)) return refuse("is not a JSON object");
+	for (const field of OTHER_DEPENDENCY_FIELDS) if (Object.hasOwn(value, field)) refuse(`declares ${field}`);
+	return value;
+}
+/** pnpm 11 `remove -g @zhalker/gslite` selects install groups by the group root
+ * package.json `dependencies` naming @zhalker/gslite. Returns true when the
+ * safely-read manifest declares it and false when it provably does not; a
+ * present-but-malformed dependencies value (not a plain object) fails closed
+ * because absence cannot be proven. */
+function groupDeclaresGslite(options                      , install        )          {
+	const value = readGroupManifest(options, install);
+	const dependencies = Object.getOwnPropertyDescriptor(value, "dependencies")?.value;
+	if (dependencies === undefined) return false;
+	if (!plainObject(dependencies)) {
+		const manifest = pathFor(options.platform).join(install, "package.json");
+		throw new Error(`pnpm 11 global install group manifest ${manifest} has a malformed dependencies value; pnpm remove -g removes the whole group, so it is not removed automatically`);
+	}
+	return Object.keys(dependencies).includes(GSLITE_PACKAGE_NAME);
+}
 /** pnpm 11 `remove -g` removes a whole install group, and pnpm takes the group's
  * membership from <install>/package.json `dependencies`. Prove that manifest is
  * a safely read regular file whose direct dependencies include @zhalker/gslite
@@ -211,17 +252,8 @@ function verifyGroupMembership(options                      , install        )  
 	const refuse = (detail        )        => {
 		throw new Error(`pnpm 11 global install group manifest ${manifest} ${detail}; pnpm remove -g removes the whole group, so it is not removed automatically`);
 	};
-	if (!fs.readFileNoFollow) refuse("cannot be read safely");
-	let text        ;
-	try { text = fs.readFileNoFollow (manifest, GROUP_MANIFEST_MAX_BYTES); } catch (error) {
-		return refuse(missing(error) ? "is missing" : `cannot be read safely: ${message(error)}`);
-	}
-	let value         ;
-	try { value = JSON.parse(text); } catch { return refuse("is not valid JSON"); }
-	if (hasDuplicateKeys(text)) refuse("has duplicate keys");
-	if (!plainObject(value)) return refuse("is not a JSON object");
+	const value = readGroupManifest(options, install);
 	const own = (record                         , key        ) => Object.getOwnPropertyDescriptor(record, key)?.value;
-	for (const field of OTHER_DEPENDENCY_FIELDS) if (Object.hasOwn(value, field)) refuse(`declares ${field}`);
 	const dependencies = own(value, "dependencies");
 	if (!plainObject(dependencies)) return refuse("has no dependencies object");
 	const names = Object.keys(dependencies);
@@ -298,7 +330,18 @@ function pnpm11OwnedEntries(options                      , root        )        
 		directory(realInstall);
 		const entry = path.join(realInstall, "node_modules", ...GSLITE_PACKAGE_NAME.split("/"));
 		try { fs.lstat(entry); } catch (error) {
-			if (missing(error)) continue;
+			if (missing(error)) {
+				// pnpm 11 remove -g selects groups by the group root manifest
+				// dependencies, not by the link: a group declaring @zhalker/gslite
+				// with a missing entry would still be removed (with its other
+				// members), so it must never be silently skipped. A manifest that
+				// provably does not declare it is an unrelated install and is
+				// skipped; an unreadable/ambiguous manifest fails closed.
+				if (groupDeclaresGslite(options, realInstall)) {
+					throw new Error(`pnpm 11 global install group ${realInstall} declares ${GSLITE_PACKAGE_NAME} but its node_modules entry is missing or unverifiable; pnpm remove -g removes the whole group, so it is not removed automatically`);
+				}
+				continue;
+			}
 			throw error;
 		}
 		const opened = identityOf(realInstall);

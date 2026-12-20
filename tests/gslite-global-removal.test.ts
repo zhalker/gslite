@@ -905,7 +905,10 @@ test("pnpm 11 group with only pnpm-owned metadata stays found and removable", as
 // re-proven around the manifest read and right before the runner.
 for (const mode of ["install-swap", "entry-retarget", "store-retarget"] as const) for (const point of ["first", "last"] as const) test(`pnpm 11 ${mode} during the ${point} manifest read of removal: refused before the runner`, async t => {
 	const f = fixture(t), first = pnpm11Install(f);
-	const second = pnpm11Install(f, "second", false, SHARED_WITH_TYPESCRIPT);
+	// The second group only supplies a package root for entry-retarget; its
+	// manifest must NOT declare gslite, or the missing-entry proof would (correctly)
+	// fail closed before the mutation this test is exercising can run.
+	const second = pnpm11Install(f, "second", false, { typescript: "^5.9.0" });
 	let reads = 0, at = 0, after: string[] | undefined;
 	const mutate = () => {
 		if (mode === "install-swap") {
@@ -1066,4 +1069,83 @@ test("pnpm 11 failed removal detail warns of partial removal without the pnpm re
 	assert.equal(result.status, "failed");
 	assert.equal(result.status === "failed" ? result.detail : "", `${PNPM_FAILURE}\nexit 1: manager detail`);
 	assert.ok(!(result.status === "failed" ? result.detail : "").includes("pnpm remove -g @zhalker/gslite"));
+});
+
+// T6 S2/S3/S6/S7: pnpm 11 `remove -g` selects install groups by the group root
+// package.json `dependencies`, not by the presence of the node_modules link. A
+// second hash-linked group whose manifest declares @zhalker/gslite but whose
+// link is missing would still be removed (with its other members), so discovery
+// and the pre-runner recheck must never skip it.
+function pnpm11OtherMember(second: ReturnType<typeof pnpm11Install>) {
+	const typescript = path.join(second.store, "typescript@5.9.0", "node_modules", "typescript");
+	mkdirSync(typescript, { recursive: true });
+	symlinkSync(typescript, path.join(second.install, "node_modules", "typescript"), second.linkType);
+}
+
+test("pnpm 11 second group declaring gslite with a missing entry refuses discovery and removal without mutation", async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	// A DISTINCT hash-linked group whose root manifest declares gslite + typescript
+	// but whose node_modules/@zhalker/gslite entry is missing.
+	const second = pnpm11Install(f, "second", false, SHARED_WITH_TYPESCRIPT);
+	pnpm11OtherMember(second);
+	const before = tree(f.temp);
+	const location = await removal.locateGlobalGslite(f.options);
+	assert.equal(location.status, "unverified");
+	assert.match(reasonOf(location), /declares @zhalker\/gslite but its node_modules entry is missing/);
+	assert.equal((await removal.ownerOfPackageRoot({ ...f.options, packageRoot: first.packageRoot })).status, "unverified");
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot } });
+	assert.equal(result.status, "refused");
+	assert.match(reasonOf(result), /declares @zhalker\/gslite but its node_modules entry is missing/);
+	assert.deepEqual(runnerCalls(f), []);
+	assert.deepEqual(tree(f.temp), before);
+});
+
+test("pnpm 11 unrelated group (manifest without gslite) is skipped without blocking the valid group", async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	// A valid second group whose manifest does not declare gslite and whose gslite
+	// entry is missing: provably unrelated, so it must be skipped, not refused.
+	const second = pnpm11Install(f, "second", false, { typescript: "^5.9.0" });
+	pnpm11OtherMember(second);
+	const before = readFileSync(first.manifest);
+	const group = foundSoleGroup(await removal.locateGlobalGslite(f.options), first.install, first.packageRoot);
+	assert.deepEqual(readFileSync(first.manifest), before);
+	f.setHandler((command, args) => {
+		if (command !== "pnpm") return;
+		if (args[0] === "root") return { stdout: first.root + "\n" };
+		renameSync(first.entry, path.join(f.temp, "removed"));
+	});
+	assert.deepEqual(await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot, group } }), { status: "removed" });
+	assert.deepEqual(runnerCalls(f), [["pnpm", ["remove", "-g", "@zhalker/gslite"]]]);
+});
+
+test("pnpm 11 group with a missing manifest (gslite entry missing) fails closed instead of being skipped", async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	const second = pnpm11Install(f, "second", false, null); // no manifest written
+	const before = tree(f.temp);
+	const location = await removal.locateGlobalGslite(f.options);
+	assert.equal(location.status, "unverified");
+	assert.match(reasonOf(location), /group manifest .+ is missing/);
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot } });
+	assert.equal(result.status, "refused");
+	assert.deepEqual(runnerCalls(f), []);
+	assert.deepEqual(tree(f.temp), before);
+});
+
+test("pnpm 11 second group declaring gslite appearing before removal recheck refuses before the runner", async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	const group = foundSoleGroup(await removal.locateGlobalGslite(f.options), first.install, first.packageRoot);
+	// A second gslite-declaring group appears after discovery but before removal.
+	const second = pnpm11Install(f, "second", false, SHARED_WITH_TYPESCRIPT);
+	pnpm11OtherMember(second);
+	const before = tree(f.temp);
+	f.setHandler((command, args) => {
+		if (command !== "pnpm") return;
+		if (args[0] === "root") return { stdout: first.root + "\n" };
+		renameSync(first.entry, path.join(f.temp, "removed"));
+	});
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: first.packageRoot, group } });
+	assert.equal(result.status, "refused");
+	assert.match(reasonOf(result), /declares @zhalker\/gslite but its node_modules entry is missing/);
+	assert.deepEqual(runnerCalls(f), []);
+	assert.deepEqual(tree(f.temp), before);
 });
