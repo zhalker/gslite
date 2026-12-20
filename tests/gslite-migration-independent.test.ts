@@ -8,7 +8,7 @@ import { bundledDispatcherSource } from "../lib/gslite-bundled-launcher.ts";
 import { applyPathEntry, planPathEntry, revertPathEntry, type PathEntryFs, type PathEntryReceipt } from "../lib/gslite-path-entry.ts";
 
 function fixture(t: TestContext, prefix: string) {
-	const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+	const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), prefix));
 	t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 	const env: NodeJS.ProcessEnv = {
 		HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,

@@ -2,7 +2,7 @@
 import * as nodeFs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 /** No CLI, prompts, process.env reads, launcher execution, or work on import.
  * Callers must verify the owned launcher and obtain interactive consent BEFORE apply.
@@ -35,7 +35,7 @@ try {
     if ($kind -ne [Microsoft.Win32.RegistryValueKind]::String -and $kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { throw 'Unsupported Path registry kind' }
   }
   $parts = @()
-  if ($null -ne $raw) { $parts = @(([string]$raw).Split(';') | Where-Object { $_.Length -gt 0 }) }
+  if ($null -ne $raw) { $parts = @(([string]$raw).Split(';')) }
   $equivalent = @($parts | Where-Object { [string]::Equals($_.TrimEnd([char]92), $entry.TrimEnd([char]92), [StringComparison]::OrdinalIgnoreCase) })
   $exact = @($parts | Where-Object { [string]::Equals($_, $entry, [StringComparison]::Ordinal) })
   if ($mode -eq 'add' -and $equivalent.Count -gt 0) { [Console]::Write('{"status":"unchanged"}'); return }
@@ -135,9 +135,20 @@ function lstat(io             , file        )                           {
 function regular(stat                          )                       { return !!stat && !stat.isSymbolicLink() && stat.isFile(); }
 function identity(stat              )                               { return { dev: stat.dev, ino: stat.ino }; }
 function sameFile(a                              , b                              )          { return a.dev === b.dev && a.ino === b.ino; }
-function exactLines(text        , line        )         {
-	return text.split(/\r?\n/).filter(part => part === line).length;
+function matchingLines(bytes        , line        )                                   {
+	const wanted = Buffer.from(line), matches                                   = [];
+	for (let start = 0; start < bytes.length;) {
+		const newline = bytes.indexOf(10, start);
+		const end = newline < 0 ? bytes.length : newline + 1;
+		let contentEnd = newline < 0 ? end : newline;
+		if (contentEnd > start && bytes[contentEnd - 1] === 13) contentEnd--;
+		if (bytes.subarray(start, contentEnd).equals(wanted)) matches.push({ start, end });
+		start = end;
+	}
+	return matches;
 }
+function exactLines(bytes        , line        )         { return matchingLines(bytes, line).length; }
+function digest(bytes        )         { return createHash("sha256").update(bytes).digest("hex"); }
 function unsafeBin(bin        )          { return !path.posix.isAbsolute(bin) || /[\x00-\x1f\x7f"'`$\\:]/.test(bin); }
 function validRoot(root        )          { return /^[a-z]:\\/i.test(root) && path.win32.isAbsolute(root) && !/[\x00-\x1f]/.test(root); }
 function manual(file                    , line        , reason        )                { return { kind: "manual", ...(file ? { path: file } : {}), line, reason }; }
@@ -160,7 +171,7 @@ export function planPathEntry(input                )                {
 	else if (shell === "bash" && platform === "darwin") file = [".bash_profile", ".bash_login", ".profile"].map(name => path.join(homeDir, name)).find(file => !!lstat(io, file)) ?? path.join(homeDir, ".bash_profile");
 	else file = path.join(homeDir, shell === "bash" ? ".bashrc" : ".profile");
 	const line = shell === "fish" ? `set -gx PATH '${binDir}' $PATH # gslite bundled install` : `export PATH="${binDir}:$PATH" # gslite bundled install`;
-	if (unsafeBin(binDir)) return manual(file, line, "The bin path cannot be safely quoted; choose a quoting-safe owned launcher path");
+	if (unsafeBin(binDir)) return manual(file, "", "The bin path cannot be safely quoted; choose a quoting-safe owned launcher path");
 	if (envValue(env, "PATH", false).split(":").includes(binDir)) return { kind: "none", reason: "bin-already-on-path" };
 	try {
 		assertParents(io, file);
@@ -187,7 +198,7 @@ function readRegular(io             , file        , expected              )     
 	try {
 		const actual = io.fstatSync(fd);
 		if (!actual.isFile() || !sameFile(expected, actual)) throw new Error("Profile changed during inspection");
-		return io.readFileSync(fd, "utf8");
+		return io.readFileSync(fd);
 	} finally { io.closeSync(fd); }
 }
 function validateRegistry(plan              )       {
@@ -211,7 +222,7 @@ function runRegistry(plan              , mode                  , deps           
 }
 
 /** Exclusive sibling temp + exactly one rename on successful publication. */
-function atomicWrite(io             , target        , bytes        , mode        , beforeRename             )       {
+function atomicWrite(io             , target        , bytes                 , mode        , beforeRename             )       {
 	assertParents(io, target);
 	const temp = path.join(path.dirname(target), `.gslite-path-${randomUUID()}.tmp`);
 	let created = false;
@@ -239,7 +250,7 @@ function persistReceipt(receipt                  , home        , io             
 
 export function applyPathEntry(plan               , deps                                  )                  {
 	if (plan.kind === "none") return { status: "unchanged" };
-	if (plan.kind === "manual") return { status: "manual", message: PATH_ENTRY_MANUAL_MESSAGE.replace("<file>", plan.path ?? "your user PATH configuration").replace("<line>", plan.line) };
+	if (plan.kind === "manual") return { status: "manual", message: plan.line ? PATH_ENTRY_MANUAL_MESSAGE.replace("<file>", plan.path ?? "your user PATH configuration").replace("<line>", plan.line) : plan.reason };
 	const io = deps.fs ?? nodeFs;
 	let receipt                  ;
 	if (plan.kind === "registry") {
@@ -258,14 +269,36 @@ export function applyPathEntry(plan               , deps                        
 		}
 		const flags = plan.create ? "wx" : nodeFs.constants.O_WRONLY | nodeFs.constants.O_APPEND | (nodeFs.constants.O_NOFOLLOW ?? 0);
 		const fd = io.openSync(plan.path, flags, 0o644);
+		let appendFailure                                                                                        ;
 		try {
 			const stat = io.fstatSync(fd);
 			if (!stat.isFile() || (before && !sameFile(stat, before))) throw new Error("Profile changed before append");
-			const previous = before ? readRegular(io, plan.path, stat) : "";
-			const separator = previous && !previous.endsWith("\n") ? "\n" : "";
-			receipt = { schema: PATH_ENTRY_SCHEMA, kind: "profile", path: plan.path, line: plan.line, created: plan.create, separator, identity: identity(stat) };
-			io.writeFileSync(fd, separator + plan.line + "\n");
+			const previous = before ? readRegular(io, plan.path, stat) : Buffer.alloc(0);
+			const separator = previous.length && previous[previous.length - 1] !== 10 ? "\n" : "";
+			receipt = { schema: PATH_ENTRY_SCHEMA, kind: "profile", path: plan.path, line: plan.line, created: plan.create, separator,
+				prefix: { length: previous.length, sha256: digest(previous) }, identity: identity(stat) };
+			const appended = Buffer.from(separator + plan.line + "\n");
+			try { io.writeFileSync(fd, appended); }
+			catch (error) { appendFailure = { error, previous, appended, stat }; }
 		} finally { io.closeSync(fd); }
+		if (appendFailure) {
+			const { error, previous, appended, stat } = appendFailure;
+			try {
+				const current = lstat(io, plan.path);
+				if (!regular(current) || !sameFile(current, stat)) throw new Error("Profile replaced after failed append");
+				const bytes = readRegular(io, plan.path, current), tail = bytes.subarray(previous.length);
+				if (!bytes.subarray(0, previous.length).equals(previous) || tail.length > appended.length || !tail.equals(appended.subarray(0, tail.length))) throw new Error("Ambiguous partial append");
+				const check = () => {
+					const latest = lstat(io, plan.path);
+					if (!regular(latest) || !sameFile(latest, stat) || !readRegular(io, plan.path, latest).equals(bytes)) throw new Error("Concurrent profile edit");
+				};
+				if (plan.create && !previous.length) { check(); io.unlinkSync(plan.path); }
+				else atomicWrite(io, plan.path, previous, stat.mode & 0o7777, check);
+				const restored = lstat(io, plan.path);
+				if (plan.create ? !!restored : !regular(restored) || !readRegular(io, plan.path, restored).equals(previous)) throw new Error("Partial append cleanup could not be verified");
+			} catch (cleanupError) { throw new AggregateError([error, cleanupError], "Profile append failed; profile may be partially modified; inspect it before retrying"); }
+			throw error;
+		}
 	}
 	try { persistReceipt(receipt, deps.home, io); }
 	catch (error) {
@@ -302,25 +335,23 @@ export function revertPathEntry(receipt                  , deps               ) 
 	const stat = lstat(io, receipt.path);
 	if (!regular(stat) || !sameFile(stat, receipt.identity)) return { status: "kept", reason: "Profile missing, linked, or replaced" };
 	const before = readRegular(io, receipt.path, stat);
-	if (exactLines(before, receipt.line) !== 1) return { status: "kept", reason: "Exact profile line missing, edited, or ambiguous" };
+	const matches = matchingLines(before, receipt.line);
+	if (matches.length !== 1) return { status: "kept", reason: "Exact profile line missing, edited, or ambiguous" };
 	if (receipt.separator !== undefined && receipt.separator !== "" && receipt.separator !== "\n") throw new Error("Invalid profile receipt separator");
-	// Remove only the exact line and the separator this apply owned. In particular,
-	// a pre-existing final CR belongs to the original file, not to our added LF.
-	const parts           = before.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-	const index = parts.findIndex(part => part.replace(/\r?\n$/, "") === receipt.line);
-	let prefix = parts.slice(0, index).join("");
-	// The separator is ours to remove only while our line is still the last one:
-	// content appended after it (a concurrent user edit) needs that separator.
-	if (receipt.separator && index === parts.length - 1) {
-		if (!prefix.endsWith(receipt.separator)) return { status: "kept", reason: "Profile separator missing or edited" };
-		prefix = prefix.slice(0, -receipt.separator.length);
-	}
-	const after = prefix + parts.slice(index + 1).join("");
+	const { start, end } = matches[0];
+	let prefix = before.subarray(0, start);
+	// Remove an added LF only with unchanged original prefix AND no later append.
+	// Older receipts lack that proof; an inserted line's newline is never ours.
+	if (receipt.separator && end === before.length && receipt.prefix
+		&& Number.isSafeInteger(receipt.prefix.length) && receipt.prefix.length >= 0
+		&& prefix.length === receipt.prefix.length + 1 && prefix[prefix.length - 1] === 10
+		&& digest(prefix.subarray(0, -1)) === receipt.prefix.sha256) prefix = prefix.subarray(0, -1);
+	const after = Buffer.concat([prefix, before.subarray(end)]);
 	const check = () => {
 		const current = lstat(io, receipt.path);
-		if (!regular(current) || !sameFile(current, stat) || readRegular(io, receipt.path, current) !== before) throw new Error("Concurrent profile edit; rollback refused");
+		if (!regular(current) || !sameFile(current, stat) || !readRegular(io, receipt.path, current).equals(before)) throw new Error("Concurrent profile edit; rollback refused");
 	};
-	if (receipt.created && !after) { check(); io.unlinkSync(receipt.path); }
+	if (receipt.created && !after.length) { check(); io.unlinkSync(receipt.path); }
 	else atomicWrite(io, receipt.path, after, stat.mode & 0o7777, check);
 	return { status: "removed" };
 }

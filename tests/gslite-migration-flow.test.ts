@@ -49,6 +49,31 @@ for (const item of [
 	]);
 });
 
+test("declined profile edit predicts shadowing against unchanged PATH", async () => {
+	const f = fixture({ plan: profile, answers: ["no"], owner: { status: "absent" }, env: { PATH: "/old/bin" } });
+	f.deps.predictShadow = input => input.plan.kind === "profile" ? null : "/old/bin/gslite";
+	assert.equal(await f.run(), true);
+	assert.deepEqual(f.questions, ["Add /owned/bin to your PATH (/user/.bashrc)? [y/N]"]);
+	assert.deepEqual(f.calls, ["verify", "plan", "owner"]);
+	assert.equal(f.state(), undefined);
+	assert.deepEqual(f.stderr, [
+		"gslite: Complete the migration to the verified bundled GSLite launcher\n",
+		'gslite: Add this line to /user/.bashrc, then open a new terminal: export PATH="/owned/bin:$PATH" # gslite bundled install\n',
+		"gslite: warning: /old/bin/gslite may shadow the owned gslite launcher on PATH\n",
+	]);
+});
+
+for (const tty of [false, true]) test(`unsafe manual instructions omit rejected shell code (interactive: ${tty})`, async () => {
+	const f = fixture({ tty, owner: { status: "absent" }, plan: { kind: "manual", line: "", reason: "The bin path cannot be safely quoted; choose a quoting-safe owned launcher path" } });
+	assert.equal(await f.run(), true);
+	assert.deepEqual(f.questions, []);
+	assert.equal(f.state(), undefined);
+	assert.deepEqual(f.stderr, [
+		...(tty ? ["gslite: Complete the migration to the verified bundled GSLite launcher\n"] : []),
+		"gslite: The bin path cannot be safely quoted; choose a quoting-safe owned launcher path\n",
+	]);
+});
+
 test("stderr must also be a TTY", async () => {
 	const f = fixture(); f.deps.stderrIsTTY = false;
 	assert.equal(await f.run(), true); assert.deepEqual(f.questions, []); assert.ok(!f.calls.includes("write-state"));

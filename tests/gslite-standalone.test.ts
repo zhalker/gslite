@@ -878,6 +878,22 @@ test("a first session run auto-provisions the release into the state root and ha
 	}
 });
 
+test("noninteractive owned run skips unavailable migration scratch", async () => {
+	const migration = migrationFixture();
+	let scratches = 0;
+	migration.migration.withScratch = async () => { scratches++; throw new Error("scratch unavailable"); };
+	for (const argv of [["--mode", "rpc"], ["-p", "message"]]) {
+		const d = deps({ ownedLauncher: true, migration: migration.migration });
+		assert.equal(await runGslite(argv, d.value), 7);
+		assert.equal(d.spawned.length, 1);
+		assert.deepEqual(d.err, []);
+		assert.deepEqual(d.out, []);
+	}
+	assert.equal(scratches, 0);
+	assert.deepEqual(migration.questions, []);
+	assert.deepEqual(migration.actions, []);
+});
+
 test("initial and subsequent bootstrap hand-offs cannot forward user-typed wrapper evidence", async () => {
 	const sentinel = "--gslite-owned-launcher-v1";
 	for (const initial of [false, true]) {
@@ -893,7 +909,7 @@ test("initial and subsequent bootstrap hand-offs cannot forward user-typed wrapp
 			});
 			assert.equal(await runGslite([sentinel, sentinel, "--link", "-p", "message", sentinel], d.value), 7);
 			assert.deepEqual(d.spawned.map(s => [s.command, s.args, s.env]), [[nodeExec, [
-				...(typeof target === "string" ? [target] : target.nodeArgs), "--link", "-p", "message",
+				...(typeof target === "string" ? [target] : target.nodeArgs), "--link", "-p", "message", sentinel,
 			], { KEEP: "yes" }]]);
 			assert.deepEqual(env, { GSLITE_OWNED_LAUNCHER: dispatcherPath, KEEP: "yes" }, "do not mutate the caller's environment");
 			assert.deepEqual(d.out, []);

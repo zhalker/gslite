@@ -38,20 +38,24 @@ function promptMigration(question) {
 	// A second readline on an already-ended stdin never receives another EOF.
 	// Fail closed immediately instead of leaving startup's top-level await pending.
 	if (process.stdin.readableEnded || process.stdin.destroyed) return Promise.resolve(undefined);
-	return new Promise(resolveAnswer => {
+	return new Promise((resolveAnswer, rejectAnswer) => {
 		const line = createInterface({ input: process.stdin, output: process.stderr, terminal: Boolean(process.stdin.isTTY) });
 		let settled = false;
-		const finish = answer => {
+		const finish = (answer, error) => {
 			if (settled) return;
 			settled = true;
 			process.off("SIGINT", interrupt);
 			line.close();
 			process.stdin.pause();
-			if (answer === undefined) process.stderr.write("\n");
-			resolveAnswer(answer);
+			if (error !== undefined) rejectAnswer(error);
+			else {
+				if (answer === undefined) process.stderr.write("\n");
+				resolveAnswer(answer);
+			}
 		};
 		const interrupt = () => finish(undefined);
 		line.once("line", finish);
+		line.once("error", error => finish(undefined, error));
 		line.once("close", () => finish(undefined));
 		line.once("SIGINT", interrupt);
 		process.once("SIGINT", interrupt);

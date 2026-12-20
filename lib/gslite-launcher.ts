@@ -1,7 +1,8 @@
 import nodePath from "node:path";
 import { constants } from "node:os";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "./child-package-injection.ts";
-import { OWNED_LAUNCHER_ARG, OWNED_LAUNCHER_ENV, runMigrationFlow, type MigrationFlowDeps, type MigrationFlowInput } from "./gslite-migration-flow.ts";
+import { OWNED_LAUNCHER_ARG, OWNED_LAUNCHER_ENV, migrationIsInteractive, runMigrationFlow, type MigrationFlowDeps, type MigrationFlowInput } from "./gslite-migration-flow.ts";
+import { BundledLauncherError } from "./gslite-bundled-launcher.ts";
 
 // The standalone `gslite` command (see docs/standalone.md): an isolated
 // `.gslite` home, a pinned pi-rust host and the GSLite package injected as its
@@ -1677,7 +1678,11 @@ function runBundledDispatcher(target: GsliteBundledDispatcher, argv: readonly st
 	try {
 		const env = { ...deps.env };
 		delete env[OWNED_LAUNCHER_ENV];
-		child = deps.spawn(deps.execPath, [...nodeArgs, ...argv.filter(arg => arg !== OWNED_LAUNCHER_ARG)], { env, stdio: "inherit" });
+		// Only leading sentinels can be protocol. Later occurrences are user
+		// arguments (for example the value of -p), not wrapper provenance.
+		let start = 0;
+		while (argv[start] === OWNED_LAUNCHER_ARG) start++;
+		child = deps.spawn(deps.execPath, [...nodeArgs, ...argv.slice(start)], { env, stdio: "inherit" });
 	} catch (error) {
 		deps.stderr.write(`gslite: failed to start ${BUNDLED_LAUNCHER} (${dispatcher}): ${message(error)}\n`);
 		return 1;
@@ -1687,6 +1692,7 @@ function runBundledDispatcher(target: GsliteBundledDispatcher, argv: readonly st
 
 async function migrate(input: MigrationFlowInput, deps: GsliteDeps): Promise<boolean> {
 	if (!deps.migration) return true;
+	if (input.kind === "owned-run" && (!input.ownedLauncher || !migrationIsInteractive(input.argv, { ...deps.migration, env: deps.env }))) return true;
 	try {
 		return await deps.migration.withScratch(scratch => runMigrationFlow(input, {
 			...deps.migration!, scratch, platform: deps.platform, env: deps.env,
@@ -1719,8 +1725,12 @@ export async function runGslite(argv: readonly string[], deps: GsliteDeps): Prom
 		try {
 			dispatcher = await deps.resolveBundledHandoff(home);
 		} catch (error) {
-			deps.stderr.write(`gslite: could not check the bundled GSLite install in ${home} (${message(error)}); nothing was installed or started\n`);
-			return 1;
+			// Explicit repair may recreate an absent owned dispatcher, but must
+			// never bypass selection validation or a foreign/edited file refusal.
+			if (!(error instanceof BundledLauncherError && error.code === "missing-dispatcher" && parseGsliteArgs(argv).kind === "bundled-install")) {
+				deps.stderr.write(`gslite: could not check the bundled GSLite install in ${home} (${message(error)}); nothing was installed or started\n`);
+				return 1;
+			}
 		}
 		if (dispatcher !== undefined) return runBundledDispatcher(dispatcher, argv, deps);
 	}

@@ -285,6 +285,41 @@ test("broken global entries and filesystem permission errors cannot be mistaken 
 	assert.ok(f.calls.every(call => call.args[0] === "root"));
 });
 
+for (const mode of ["remove", "retarget", "ambiguous"] as const) test(`pnpm 11 isolated discovery and removal recheck: ${mode}`, async t => {
+	const f = fixture(t);
+	const root = f.dir("pnpm", "global", "v11");
+	const packageRoot = f.dir("pnpm", "global", "v11", "hash-one", "node_modules", "@zhalker", "gslite");
+	f.dir("pnpm", "global", "v11", "irrelevant");
+	let reportedRoot = root;
+	f.setHandler((command, args) => {
+		if (command !== "pnpm") return;
+		if (args[0] === "root") return { stdout: reportedRoot + "\n" };
+		renameSync(packageRoot, path.join(f.temp, "removed"));
+	});
+	const expected = { owner: "pnpm" as const, packageRoot };
+	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", ...expected });
+	assert.deepEqual(await removal.ownerOfPackageRoot({ ...f.options, packageRoot }), { status: "found", ...expected });
+	if (mode === "retarget") {
+		reportedRoot = f.dir("pnpm", "global", "node_modules");
+		f.packageAt("pnpm");
+	} else if (mode === "ambiguous") f.dir("pnpm", "global", "v11", "hash-two", "node_modules", "@zhalker", "gslite");
+	const result = await removal.removeGlobalGslite({ ...f.options, expected });
+	assert.equal(result.status, mode === "remove" ? "removed" : "refused");
+	assert.equal(f.calls.filter(call => call.args[0] !== "root").length, mode === "remove" ? 1 : 0);
+	if (mode !== "remove") assert.ok(lstatSync(packageRoot).isDirectory());
+});
+
+test("pnpm 11 discovery still rejects an isolated link outside PNPM_HOME", async t => {
+	const f = fixture(t), root = f.dir("pnpm", "global", "v11");
+	const parent = f.dir("pnpm", "global", "v11", "hash-one", "node_modules", "@zhalker");
+	const checkout = f.dir("checkout");
+	symlinkSync(checkout, path.join(parent, "gslite"), process.platform === "win32" ? "junction" : "dir");
+	f.setHandler(command => command === "pnpm" ? { stdout: root } : undefined);
+	assert.equal((await removal.locateGlobalGslite(f.options)).status, "unverified");
+	assert.equal((await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: checkout } })).status, "refused");
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+});
+
 test("atomic state publication uses one complete schema-bearing write", (t) => {
 	const f = fixture(t), writes: [string, string][] = [];
 	const fs = { readFile: () => "", writeFileAtomic: (file: string, text: string) => { writes.push([file, text]); } };

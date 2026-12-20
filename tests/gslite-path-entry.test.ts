@@ -12,7 +12,7 @@ import {
 } from "../lib/gslite-path-entry.ts";
 
 function fixture(t: TestContext) {
-	const home = fs.mkdtempSync(path.join(os.tmpdir(), "gslite-path-test-"));
+	const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "gslite-path-test-"));
 	t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 	// POSIX launcher strings are virtual when this suite runs on Windows.
 	const binDir = "/owned/bin";
@@ -350,15 +350,15 @@ test("real Windows registry constant script (opt-in, throwaway subkey only)", { 
 		const result = applyPathEntry(plan, { home: f.home, runPowerShell: spawnSync });
 		assert.equal(result.status, "changed");
 		const read = "$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($env:GSLITE_PATH_SUBKEY); [Console]::Write($k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)); $k.Close()";
-		assert.equal(invoke(read).stdout, plan.entry + ";C:\\pnpm;%FIXTURE%");
+		assert.equal(invoke(read).stdout, plan.entry + ";C:\\pnpm;;%FIXTURE%");
 		assert.equal(applyPathEntry(plan, { home: f.home, runPowerShell: spawnSync }).status, "unchanged");
 		assert.equal(revertPathEntry(result.receipt, { runPowerShell: spawnSync }).status, "removed");
-		assert.equal(invoke(read).stdout, "C:\\pnpm;%FIXTURE%");
+		assert.equal(invoke(read).stdout, "C:\\pnpm;;%FIXTURE%");
 	} finally { assert.equal(invoke(clean).status, 0); }
 });
 
 test("receipt failure preserves a concurrent profile append", (t) => {
-	const home = fs.mkdtempSync(path.join(os.tmpdir(), "gslite-race-"));
+	const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "gslite-race-"));
 	t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 	const profile = path.join(home, ".bashrc");
 	fs.writeFileSync(profile, "original");
@@ -375,6 +375,88 @@ test("receipt failure preserves a concurrent profile append", (t) => {
 	};
 	assert.throws(() => applyPathEntry(plan, { home, fs: io }), /receipt failure/);
 	assert.equal(fs.readFileSync(profile, "utf8"), "original\nuser edit\n");
+});
+
+for (const receiptFails of [false, true]) test(`legacy profile bytes survive rollback (receipt failure: ${receiptFails})`, t => {
+	const f = fixture(t), target = path.join(f.home, ".bashrc");
+	const original = Buffer.from([35, 32, 0xe9, 0xff, 13]);
+	fs.writeFileSync(target, original);
+	const plan = profilePlan(f.input);
+	const io: PathEntryFs = { ...fs, mkdirSync(dir, options) {
+		if (receiptFails && dir === path.join(f.home, "gslite")) throw new Error("receipt unavailable");
+		return fs.mkdirSync(dir, options);
+	} };
+	if (receiptFails) assert.throws(() => applyPathEntry(plan, { home: f.home, fs: io }), /receipt unavailable/);
+	else {
+		const applied = changed(applyPathEntry(plan, { home: f.home, fs: io }));
+		assert.deepEqual(revertPathEntry(applied.receipt, {}), { status: "removed" });
+	}
+	assert.deepEqual(fs.readFileSync(target), original);
+	assert.equal(fs.existsSync(f.receiptPath), !receiptFails);
+});
+
+test("rollback preserves an inserted line's newline when original had no newline", t => {
+	const f = fixture(t), target = path.join(f.home, ".bashrc");
+	fs.writeFileSync(target, "first");
+	const plan = profilePlan(f.input);
+	const applied = changed(applyPathEntry(plan, { home: f.home }));
+	fs.writeFileSync(target, `first\ninserted\n${plan.line}\n`);
+	assert.deepEqual(revertPathEntry(applied.receipt, {}), { status: "removed" });
+	assert.equal(fs.readFileSync(target, "utf8"), "first\ninserted\n");
+});
+
+for (const concurrent of [false, true]) test(`partial append failure: ${concurrent ? "warns and keeps ambiguous bytes" : "restores verified original bytes"}`, t => {
+	const f = fixture(t), target = path.join(f.home, ".bashrc");
+	const original = Buffer.from([35, 0xe9]); fs.writeFileSync(target, original);
+	const plan = profilePlan(f.input);
+	let failed = false;
+	const io: PathEntryFs = { ...fs, writeFileSync(fd, bytes) {
+		if (!failed) {
+			failed = true;
+			fs.writeFileSync(fd, Buffer.from(bytes).subarray(0, 12));
+			if (concurrent) fs.appendFileSync(target, "user edit\n");
+			throw new Error("disk full");
+		}
+		fs.writeFileSync(fd, bytes);
+	} };
+	assert.throws(() => applyPathEntry(plan, { home: f.home, fs: io }), concurrent ? /profile may be partially modified/i : /disk full/);
+	assert.deepEqual(fs.readFileSync(target), concurrent ? Buffer.concat([original, Buffer.from("\n" + plan.line).subarray(0, 12), Buffer.from("user edit\n")]) : original);
+	assert.equal(fs.existsSync(f.receiptPath), false);
+	assert.deepEqual(fs.readdirSync(f.home).sort(), [".bashrc", "bin"]);
+});
+
+test("unsafe manual plan never prints the rejected shell line", t => {
+	const f = fixture(t);
+	const plan = planPathEntry({ ...f.input, binDir: "/owned/$HOME/bin" });
+	assert.equal(plan.kind, "manual");
+	const result = applyPathEntry(plan, { home: f.home });
+	assert.deepEqual(result, { status: "manual", message: "The bin path cannot be safely quoted; choose a quoting-safe owned launcher path" });
+	assert.deepEqual(fs.readdirSync(f.home), ["bin"]);
+});
+
+test("Windows PATH script preserves empty components without accessing the registry", { skip: process.platform !== "win32" }, t => {
+	const f = fixture(t), systemRoot = process.env.SystemRoot;
+	assert.ok(systemRoot);
+	const exe = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	// Replace only the OS boundary; all parsing, mutation and recheck source stays real.
+	const boundary = "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subkey, $true)";
+	assert.ok(PATH_ENTRY_POWERSHELL_SCRIPT.includes(boundary));
+	const fake = `$key = [pscustomobject]@{ Raw = [string]$env:FIXTURE_RAW }
+$key | Add-Member ScriptMethod GetValueNames { return ,@('Path') }
+$key | Add-Member ScriptMethod GetValueKind { return [Microsoft.Win32.RegistryValueKind]::ExpandString }
+$key | Add-Member ScriptMethod GetValue { param($name,$default,$options) return $this.Raw }
+$key | Add-Member ScriptMethod SetValue { param($name,$value,$kind) $this.Raw = $value }
+$key | Add-Member ScriptMethod Close { }`;
+	const script = PATH_ENTRY_POWERSHELL_SCRIPT.replace(boundary, fake) + '\nif ($key.Raw -cne [string]$env:FIXTURE_EXPECTED) { throw "Unexpected PATH: $($key.Raw)" }';
+	for (const raw of ["C:\\pnpm;;%FIXTURE%", ";C:\\pnpm;", ""]) for (const mode of ["add", "remove"]) {
+		const entry = "C:\\owned\\bin";
+		const result = spawnSync(exe, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { cwd: f.home, encoding: "utf8", timeout: 15000,
+			env: { ...f.env, SystemRoot: systemRoot, GSLITE_PATH_SUBKEY: "Software\\gslite-test-mock", GSLITE_PATH_ENTRY: entry, GSLITE_PATH_MODE: mode,
+				FIXTURE_RAW: mode === "add" ? raw : entry + ";" + raw, FIXTURE_EXPECTED: mode === "add" ? entry + ";" + raw : raw } });
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stderr, "");
+		assert.equal(result.stdout, JSON.stringify({ status: mode === "add" ? "added" : "removed" }));
+	}
 });
 
 test("revert keeps adversarial profile edits: edited owned line, CRLF content, a line inserted before ours", (t) => {

@@ -55,6 +55,7 @@ export function migrationIsInteractive(argv: readonly string[], deps: Pick<Migra
 }
 
 function manualPath(plan: pathEntry.PathEntryPlan, input: MigrationFlowInput, deps: MigrationFlowDeps): string {
+	if (plan.kind === "manual" && !plan.line) return plan.reason;
 	if (plan.kind === "profile" || plan.kind === "manual") {
 		return PATH_ENTRY_MANUAL_MESSAGE.replace("<file>", plan.path ?? "your user PATH configuration").replace("<line>", plan.line);
 	}
@@ -126,6 +127,7 @@ export async function runMigrationFlow(input: MigrationFlowInput, deps: Migratio
 		}
 		say("Complete the migration to the verified bundled GSLite launcher");
 		let pathReady = binOnPath(input, deps);
+		let pathApplied = false;
 		if (plan.kind === "manual") say(manualPath(plan, input, deps));
 		else if (plan.kind === "registry" || plan.kind === "profile") {
 			const target = plan.kind === "registry" ? `HKCU\\${plan.key}\\${plan.name}` : plan.path;
@@ -133,11 +135,13 @@ export async function runMigrationFlow(input: MigrationFlowInput, deps: Migratio
 				const result = deps.applyPathEntry(plan, { home: deps.stateHome });
 				if (result.status !== "unchanged") say(result.message);
 				pathReady = result.status !== "manual";
+				pathApplied = pathReady;
 			} else say(manualPath(plan, input, deps));
 		}
 		try {
-			const machinePath = plan.kind === "registry" && deps.readMachinePath ? await deps.readMachinePath() : deps.machinePath;
-			const shadow = deps.predictShadow({ ...pathInput, plan, machinePath });
+			const effectivePlan: pathEntry.PathEntryPlan = pathApplied ? plan : { kind: "none", reason: "path-not-modified" };
+			const machinePath = effectivePlan.kind === "registry" && deps.readMachinePath ? await deps.readMachinePath() : deps.machinePath;
+			const shadow = deps.predictShadow({ ...pathInput, plan: effectivePlan, machinePath });
 			if (shadow) say(`warning: ${shadow} may shadow the owned gslite launcher on PATH`);
 		} catch (error) { say(`warning: could not predict PATH shadowing: ${error instanceof Error ? error.message : String(error)}`); }
 		let owner = await deps.ownerOfPackageRoot({ ...deps, packageRoot: deps.packageRoot });

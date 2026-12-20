@@ -102,10 +102,12 @@ async function fixtureHome(root: string): Promise<string> {
 	return home;
 }
 
-/** Child environment limited to the fixture: no PATH, real home, config or package-manager variables. */
+/** Child environment limited to the fixture: no real PATH, home, config or package-manager variables. */
 function isolatedEnv(root: string): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = {
 		GSLITE_TEST_SENTINEL: "forwarded",
+		// An omitted PATH can inherit host lookup on Windows; use a fixture-only path.
+		PATH: join(root, "empty-path"),
 		HOME: join(root, "user"),
 		USERPROFILE: join(root, "user"),
 		APPDATA: join(root, "user", "AppData", "Roaming"),
@@ -403,21 +405,22 @@ process.stdout.write(JSON.stringify({ evidence: globalThis[Symbol.for("gslite.ow
 			await writeFile(launcher.marker, JSON.stringify(marker));
 		}
 		const before = await ledger(root);
-		for (const args of [[OWNED_SENTINEL], [OWNED_SENTINEL, OWNED_SENTINEL, "--link", "-p", "message"], ["--link", OWNED_SENTINEL, "-p", "message"]]) {
+		for (const args of [[OWNED_SENTINEL], [OWNED_SENTINEL, OWNED_SENTINEL, "--link", "-p", "message"], ["--link", OWNED_SENTINEL, "-p", "message"], ["-p", OWNED_SENTINEL]]) {
 			const result = bootstrap(root, home, pkg, args, "", { GSLITE_OWNED_LAUNCHER: launcher.dispatcher });
 			assert.equal(result.status, 0, result.stderr);
 			assert.equal(result.stderr, "");
-			assert.deepEqual(JSON.parse(result.stdout), { evidence: "absent", args: args.filter(arg => arg !== OWNED_SENTINEL), marker: "absent" }, generation);
+			const firstUserArg = args.findIndex(arg => arg !== OWNED_SENTINEL);
+			assert.deepEqual(JSON.parse(result.stdout), { evidence: "absent", args: firstUserArg < 0 ? [] : args.slice(firstUserArg), marker: "absent" }, generation);
 		}
 		if (generation === "earlier owned") {
 			// Also exercise the verifier's trusted eval target without the runGslite adapter.
 			const verified = await verifyBundledDispatcher(home);
 			assert.notEqual(typeof verified, "string");
 			if (typeof verified === "string") assert.fail("expected trusted eval routing");
-			const result = spawnSync(process.execPath, [...verified.nodeArgs, OWNED_SENTINEL, "--version"], { cwd: root, env: isolatedEnv(root), encoding: "utf8", timeout: 20_000 });
+			const result = spawnSync(process.execPath, [...verified.nodeArgs, OWNED_SENTINEL, "-p", OWNED_SENTINEL], { cwd: root, env: isolatedEnv(root), encoding: "utf8", timeout: 20_000 });
 			assert.equal(result.status, 0, result.stderr);
 			assert.equal(result.stderr, "");
-			assert.deepEqual(JSON.parse(result.stdout), { evidence: "absent", args: ["--version"], marker: "absent" });
+			assert.deepEqual(JSON.parse(result.stdout), { evidence: "absent", args: ["-p", OWNED_SENTINEL], marker: "absent" });
 		}
 		assert.deepEqual(await ledger(root), before);
 	}
@@ -674,6 +677,59 @@ export async function removeGlobalGslite() { throw new Error("EOF must not remov
 		+ `gslite: Add this line to ${profile}, then open a new terminal: # fixture PATH line\n`);
 	assert.equal(await readFile(join(home, "gslite", "migration.json"), "utf8"), '{"schema":"gslite.migration/v1","removalDeclined":true}\n');
 	await assert.rejects(lstat(profile));
+});
+
+test("bundled-install repairs only a missing owned dispatcher after selection", async t => {
+	for (const scenario of ["missing", "foreign", "invalid marker"]) await t.test(scenario, async () => {
+		const root = await scratch(); t.after(() => rm(root, { recursive: true, force: true }));
+		const home = await fixtureHome(root), pkg = await bootstrapFixture(root);
+		await fixtureComposition(pkg);
+		const launcher = await installBundledLauncher({ home });
+		await activateBundledVersion(home, "v2", async () => {});
+		if (scenario === "foreign") await writeFile(launcher.dispatcher, "throw new Error('must not execute');\n");
+		else await rm(launcher.dispatcher);
+		if (scenario === "invalid marker") await writeFile(launcher.marker, "{}");
+		const before = await ledger(root);
+		const result = bootstrap(root, home, pkg, ["bundled-install"]);
+		assert.equal(result.error, undefined);
+		assert.equal(result.status, scenario === "missing" ? 0 : 1, result.stderr);
+		if (scenario === "missing") {
+			assert.equal(result.stdout, fixtureInstallReport(home, true));
+			assert.equal(result.stderr, fixtureMigrationInstructions(root, home));
+			assert.equal(await readFile(launcher.dispatcher, "utf8"), bundledDispatcherSource(home));
+			assert.equal(await verifyBundledDispatcher(home), launcher.dispatcher);
+		} else {
+			assert.equal(result.stdout, "");
+			assert.match(result.stderr, /nothing was installed or started/);
+			assert.deepEqual(await ledger(root), before);
+		}
+	});
+});
+
+test("real CLI prompt read error reaches migration failure handling without storing decline", async t => {
+	const root = await scratch(); t.after(() => rm(root, { recursive: true, force: true }));
+	const home = await fixtureHome(root), pkg = await bootstrapFixture(root); await fixtureComposition(pkg);
+	const preload = join(root, "read-error.mjs");
+	await writeFile(preload, `import { syncBuiltinESMExports } from 'node:module';
+import readline from 'node:readline';
+const createInterface = readline.createInterface;
+Object.defineProperty(process.stdin, 'isTTY', { value: true });
+Object.defineProperty(process.stderr, 'isTTY', { value: true });
+readline.createInterface = (...args) => { const line = createInterface(...args); queueMicrotask(() => line.emit('error', new Error('fixture read failure'))); return line; };
+syncBuiltinESMExports();`);
+	const profile = join(root, "user", ".profile");
+	await writeFile(join(pkg, "runtime", "gslite-path-entry.mjs"), `export * from './fixture-path-entry.mjs';
+export function planPathEntry() { return ${JSON.stringify({ kind: "profile", path: profile, line: "# fixture PATH line", create: true })}; }
+export function applyPathEntry() { throw new Error('must not write'); }`);
+	const result = bootstrap(root, home, pkg, ["bundled-install"], "", {}, ["--import", pathToFileURL(preload).href]);
+	assert.equal(result.error, undefined);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, fixtureInstallReport(home, true));
+	assert.equal(result.stderr, "gslite: Complete the migration to the verified bundled GSLite launcher\n"
+		+ `Add ${join(home, "bin")} to your PATH (${profile})? [y/N] `
+		+ "gslite: Migration was not completed: fixture read failure; the bundled launcher stays installed. The old global installation was not removed\n");
+	await assert.rejects(lstat(profile));
+	await assert.rejects(lstat(join(home, "gslite", "migration.json")));
 });
 
 test("bootstrap compatibility delegates RPC through an owned older dispatcher without changing streams", async () => {

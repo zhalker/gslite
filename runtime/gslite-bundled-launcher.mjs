@@ -528,6 +528,9 @@ export async function verifyBundledDispatcher(home        )                     
 	const file = await readOwned(dispatcher, "foreign-file", MAX_OWNED_BYTES);
 	const knownSource = bundledDispatcherSource(home);
 	const header = Buffer.from(knownSource.slice(0, knownSource.indexOf("\n") + 1));
+	// Only this verified-directory/marker absence can reach explicit repair.
+	// Foreign files, links and invalid selections retain the fail-closed path.
+	if (!file && marker.files[DISPATCHER]?.length) fail("missing-dispatcher", `launcher dispatcher is not verified: ${dispatcher}`);
 	if (!file || !marker.files[DISPATCHER]?.includes(sha256(file.bytes)) || !file.bytes.subarray(0, header.length).equals(header)) {
 		fail("foreign-file", `launcher dispatcher is not verified: ${dispatcher}`);
 	}
@@ -536,7 +539,7 @@ export async function verifyBundledDispatcher(home        )                     
 	// expected by the same trusted standalone source; stdin stays the RPC stream.
 	// This routing is a bootstrap, never a wrapper. Strip the private sentinel even
 	// when this verified target is used without runBundledDispatcher.
-	return { path: dispatcher, nodeArgs: ["--input-type=module", "--eval", `process.argv = [process.argv[0], ${JSON.stringify(dispatcher)}, ...process.argv.slice(1).filter(arg => arg !== ${JSON.stringify(OWNED_LAUNCHER_ARG)})];\n${knownSource}`, "--"] };
+	return { path: dispatcher, nodeArgs: ["--input-type=module", "--eval", `const userArgs = process.argv.slice(1); while (userArgs[0] === ${JSON.stringify(OWNED_LAUNCHER_ARG)}) userArgs.shift(); process.argv = [process.argv[0], ${JSON.stringify(dispatcher)}, ...userArgs];\n${knownSource}`, "--"] };
 }
 
 /**

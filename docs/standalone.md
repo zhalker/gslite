@@ -45,7 +45,7 @@ pnpm add -g "github:zhalker/gslite#v0.2.0"
 gslite bundled-install
 ```
 
-Both report the installed version and `gslite: owned launcher: <launcherPath>`; the explicit install report goes to stdout, the first-run report to stderr. A failed install leaves the previous version selected. With no selected bundle, the legacy global `gslite upgrade` still reinstalls the global package (`pnpm add -g` / `npm install -g`); use the first run or `bundled-install` to migrate.
+Both report the installed version and `gslite: owned launcher: <launcherPath>`; the explicit install report goes to stdout, the first-run report to stderr. A failed install leaves the previous version selected. With no selected bundle, this package's `gslite upgrade` installs into the bundled home too. Only an older global release may still reinstall the global package (`pnpm add -g` / `npm install -g`); use the first run or `bundled-install` to migrate. `gslite bundled-install` can repair a missing owned dispatcher when the selection and ownership marker are valid; foreign or changed dispatchers still fail closed.
 
 ### Guided migration
 
@@ -67,28 +67,30 @@ gslite: Complete the migration to the verified bundled GSLite launcher
 | Other bash | `~/.bashrc` |
 | Other shells | `~/.profile` |
 
-The line is `export PATH="<binDir>:$PATH" # gslite bundled install`, or `set -gx PATH '<binDir>' $PATH # gslite bundled install` for fish. Existing entries are not duplicated; unsafe or linked profiles get manual instructions instead. A successful change records `<GSLITE_HOME>/gslite/path-entry.json` and prints:
+Linux Bash planning targets non-login shells (`~/.bashrc`); `$SHELL` alone cannot identify login mode. For login shells (for example SSH), manually add the printed line to the first startup file Bash reads (`~/.bash_profile`, `~/.bash_login`, `~/.profile`), or ensure that file sources `~/.bashrc`.
+
+The line is `export PATH="<binDir>:$PATH" # gslite bundled install`, or `set -gx PATH '<binDir>' $PATH # gslite bundled install` for fish. Existing entries are not duplicated; unsafe or linked profiles get manual instructions instead. If the bin path itself cannot be quoted safely, no rejected shell line is printed: `gslite: The bin path cannot be safely quoted; choose a quoting-safe owned launcher path`. A successful change records `<GSLITE_HOME>/gslite/path-entry.json` and prints:
 
 ```text
 gslite: Open a new terminal so it finds the owned `gslite` launcher.
 ```
 
-If receipt persistence fails, GSLite attempts to undo only its exact PATH entry, not restore a full snapshot. It warns if another executable may shadow the owned launcher: `gslite: warning: <path> may shadow the owned gslite launcher on PATH` (Windows machine PATH can still precede user Path).
+If receipt persistence fails, GSLite attempts to undo only its exact PATH entry, preserving original bytes (including non-UTF-8 bytes), not restore a full snapshot. A concurrent append keeps its separator; an edited owned line is kept. An append that fails partway is cleaned up only when the original prefix and partial suffix can be verified; otherwise it reports `Profile append failed; profile may be partially modified; inspect it before retrying`. Windows retains unrelated PATH components, including empty ones. It warns if another executable may shadow the owned launcher: `gslite: warning: <path> may shadow the owned gslite launcher on PATH` (Windows machine PATH can still precede user Path).
 
-**Global removal.** Only a uniquely verified npm/pnpm installation of `@zhalker/gslite` is eligible. For bootstrap-side migration, the running package's real path must match that global installation; npm must resolve exactly to `<npm root -g>/@zhalker/gslite`, pnpm must be inside the resolved `PNPM_HOME`. Deferred owned-launcher runs locate and re-verify the saved global installation instead. Linked npm installs, unknown or ambiguous ownership are not automatically removed. Ownership is checked again immediately before removal; saved migration state is not ownership proof. The questions are exactly:
+**Global removal.** Only a uniquely verified npm/pnpm installation of `@zhalker/gslite` is eligible. For bootstrap-side migration, the running package's real path must match that global installation; npm must resolve exactly to `<npm root -g>/@zhalker/gslite`, pnpm must be inside the resolved `PNPM_HOME`. Discovery supports both flat global roots and pnpm 11's `global/v11/<hash>/node_modules/@zhalker/gslite` layout. A customized pnpm global directory outside `PNPM_HOME` remains unverified and is not automatically removed. Deferred owned-launcher runs locate and re-verify the saved global installation instead. Linked npm installs, unknown or ambiguous ownership are not automatically removed. Ownership is checked again immediately before removal; saved migration state is not ownership proof. The questions are exactly:
 
 ```text
 Remove the old global @zhalker/gslite with npm (npm uninstall -g @zhalker/gslite)? [y/N]
 Remove the old global @zhalker/gslite with pnpm (pnpm remove -g @zhalker/gslite)? [y/N]
 ```
 
-For both PATH and removal questions, only `y` or `yes` (case-insensitive, surrounding whitespace ignored) accepts; Enter, EOF and Ctrl+C mean No. **npm** is offered and removed in the same run. **pnpm** is deferred when the owned bin has been added or is already on PATH:
+For both PATH and removal questions, only `y` or `yes` (case-insensitive, surrounding whitespace ignored) accepts; Enter, EOF and Ctrl+C mean No. A terminal read error instead reports a migration failure without recording a decline. **npm** is offered and removed in the same run. **pnpm** is deferred when the owned bin has been added or is already on PATH:
 
 ```text
 gslite: Global pnpm removal will be offered on the next interactive run from the owned launcher in a new terminal
 ```
 
-Open a new terminal and run `gslite` through the owned wrapper. pnpm's Windows `.cmd` shim can corrupt the exit code if deleted while it is running, so pnpm removal is never offered from that global shim. The new owned wrappers pass a private first argument (`--gslite-owned-launcher-v1`) to the dispatcher only; the dispatcher removes it from the arguments before anything else sees them and passes process-local evidence. An inherited environment variable never counts as evidence (a leftover `GSLITE_OWNED_LAUNCHER` is deleted), so child processes cannot inherit it. Bootstrap hand-offs strip that argument even when typed by hand, and older wrappers do not pass it, so neither triggers the deferred offer. This is provenance for the prompt, not authentication: code running as the same user can still invoke the dispatcher with the argument. Pending removal is checked before the owned launcher's command, including help/version; an explicit `gslite bundled-install` from that wrapper can also offer it.
+Open a new terminal and run `gslite` through the owned wrapper. pnpm's Windows `.cmd` shim can corrupt the exit code if deleted while it is running, so pnpm removal is never offered from that global shim. The new owned wrappers pass a private first argument (`--gslite-owned-launcher-v1`) to the dispatcher only; the dispatcher removes it from the arguments before anything else sees them and passes process-local evidence. An inherited environment variable never counts as evidence (a leftover `GSLITE_OWNED_LAUNCHER` is deleted), so child processes cannot inherit it. Bootstrap hand-offs strip leading occurrences of that private argument even when typed by hand, but preserve non-leading occurrences used as user values (for example `-p --gslite-owned-launcher-v1`). Older wrappers do not pass it, so neither a bootstrap hand-off nor an older wrapper triggers the deferred offer. This is provenance for the prompt, not authentication: code running as the same user can still invoke the dispatcher with the argument. Pending removal is checked before the owned launcher's command, including help/version; an explicit `gslite bundled-install` from that wrapper can also offer it.
 
 Declining removal is recorded once in `<GSLITE_HOME>/gslite/migration.json` and suppresses subsequent automatic offers; `gslite bundled-install` offers again when ownership is verified. That file also records pending pnpm removal. If the owned bin is not on PATH and its addition was declined, pnpm gets the manual command instead of a deferred offer.
 

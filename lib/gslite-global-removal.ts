@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import nodePath from "node:path";
 import {
 	GSLITE_PACKAGE_NAME, installOwner, pnpmHomeDir, writeFileAtomic,
@@ -13,8 +13,9 @@ import {
 export interface GlobalRemovalFs {
 	realpath(path: string): string;
 	lstat(path: string): { isDirectory(): boolean; isSymbolicLink(): boolean };
+	readdir?(path: string): string[];
 }
-const nativeFs: GlobalRemovalFs = { realpath: realpathSync.native, lstat: lstatSync };
+const nativeFs: GlobalRemovalFs = { realpath: realpathSync.native, lstat: lstatSync, readdir: readdirSync };
 
 export interface GlobalRemovalOptions {
 	platform: string;
@@ -83,14 +84,27 @@ async function locate(options: GlobalRemovalOptions): Promise<Located> {
 				throw error;
 			}
 			if (probe.owner === "npm") npmRoot = root;
-			const entry = path.join(root, ...GSLITE_PACKAGE_NAME.split("/"));
-			try { fs.lstat(entry); } catch (error) {
-				if (missing(error)) continue;
-				throw error;
+			const entries = [path.join(root, ...GSLITE_PACKAGE_NAME.split("/"))];
+			// pnpm 11's reported root contains isolated hash directories, not
+			// packages. Use this same discovery for the immediate removal recheck.
+			if (probe.owner === "pnpm" && path.basename(root) === "v11" && path.basename(path.dirname(root)) === "global") {
+				if (!fs.readdir) return unverified("pnpm 11 global root cannot be inspected");
+				for (const name of fs.readdir(root)) {
+					if (name === "." || name === ".." || /[/\\\0]/.test(name)) continue;
+					const isolated = path.join(root, name);
+					const stat = fs.lstat(isolated);
+					if (stat.isDirectory() && !stat.isSymbolicLink()) entries.push(path.join(isolated, "node_modules", ...GSLITE_PACKAGE_NAME.split("/")));
+				}
 			}
-			const packageRoot = fs.realpath(entry); // Broken links fail closed.
-			if (!fs.lstat(packageRoot).isDirectory()) return unverified(`${probe.owner} global package is not a directory`);
-			candidates.push({ owner: probe.owner, root, entry, packageRoot });
+			for (const entry of entries) {
+				try { fs.lstat(entry); } catch (error) {
+					if (missing(error)) continue;
+					throw error;
+				}
+				const packageRoot = fs.realpath(entry); // Broken links fail closed.
+				if (!fs.lstat(packageRoot).isDirectory()) return unverified(`${probe.owner} global package is not a directory`);
+				candidates.push({ owner: probe.owner, root, entry, packageRoot });
+			}
 		}
 		if (candidates.length === 0) {
 			return failures.length ? unverified(failures.join("; ")) : { location: { status: "absent" } };
