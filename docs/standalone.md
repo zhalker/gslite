@@ -24,9 +24,9 @@ gslite --mode rpc
 
 ### Owned launcher (first run and migration)
 
-The install above still uses the package manager's global shim. GSLite owns its launcher and versions so a broken upgrade can never replace a working install.
+The install above starts through the package manager's global shim. Once a bundled version is selected, the bootstrap always delegates to that version before parsing commands, including normal sessions, `--link`, help, version and management commands. Delegation itself neither changes `PATH` nor removes the global package; you do not have to finish migration to use the selected version.
 
-**First run.** A bootstrap that provides the owned launcher provisions it on its own: the first `gslite` session run (`gslite`, `gslite --mode rpc`, `gslite -p ...`, also with `--isolated` or `--home <dir>`) that finds no bundled install in `<GSLITE_HOME>` (no `gslite/current.json` store pointer) installs the owned launcher and the latest GSLite release there through the same release-channel composition as `gslite bundled-install`, without a prompt. Progress, the install report and the hand-off notice go to stderr, so stdout stays the session's (RPC/JSON modes). On macOS and Linux the release's Gentle AI is a prebuilt binary; on Windows it is built from source with Go, so the first run can take a few minutes there, as in gentle-shell. The launcher then hands the session off to the owned launcher dispatcher (`<GSLITE_HOME>/bin/gslite-dispatch.mjs`, run with the same Node) with the original arguments, so the first run already runs the bundled version. It shares `<GSLITE_HOME>/agent` and `<GSLITE_HOME>/runtime`, so sessions and the pi-rust runtime are kept. Later runs find the pointer and never provision again.
+**First run.** A bootstrap that provides the owned launcher provisions it on its own: the first `gslite` session run (`gslite`, `gslite --mode rpc`, `gslite -p ...`, also with `--isolated` or `--home <dir>`) that finds no bundled install in `<GSLITE_HOME>` (no `gslite/current.json` store pointer) installs the owned launcher and the latest GSLite release there through the same release-channel composition as `gslite bundled-install`, without an install prompt, then verifies the launcher and runs the migration flow below before handing off. Progress, the install report, migration questions/messages and the hand-off notice go to stderr, so stdout stays the session's (RPC/JSON modes). On macOS and Linux the release's Gentle AI is a prebuilt binary; on Windows it is built from source with Go, so the first run can take a few minutes there, as in gentle-shell. The launcher then hands the session off to the owned launcher dispatcher (`<GSLITE_HOME>/bin/gslite-dispatch.mjs`, run with the same Node) with the original arguments, so the first run already runs the bundled version. It shares `<GSLITE_HOME>/agent` and `<GSLITE_HOME>/runtime`, so sessions and the pi-rust runtime are kept. Later runs find the pointer and never provision again.
 
 The first-run install never happens for a linked run (`--link` or a persisted `link` home mode, which reuse an existing Pi home) or for the non-session commands: `--help`, `--version`, `home`, `setup`, `update`, `upgrade`, `bundled-install` and the pi-rust management subcommands such as `extensions` or `update --extensions`. It fails closed: a store pointer that exists but cannot be validated, a failed install or a dispatcher that cannot start exits non-zero and never falls through to the bootstrap pi-rust session.
 
@@ -45,13 +45,108 @@ pnpm add -g "github:zhalker/gslite#v0.2.0"
 gslite bundled-install
 ```
 
-Both print the owned launcher path and a `PATH` instruction. Neither writes `PATH` itself or removes the old global install; a failed install leaves the previous version selected. On Windows, put its `bin` directory before pnpm on `PATH` (PowerShell, current user), then open a new terminal:
+Both report the installed version and `gslite: owned launcher: <launcherPath>`; the explicit install report goes to stdout, the first-run report to stderr. A failed install leaves the previous version selected. With no selected bundle, this package's `gslite upgrade` installs into the bundled home too. Only an older global release may still reinstall the global package (`pnpm add -g` / `npm install -g`); use the first run or `bundled-install` to migrate. `gslite bundled-install` can repair a missing owned dispatcher when the selection and ownership marker are valid; foreign or changed dispatchers still fail closed.
+
+### Guided migration
+
+After a successful `gslite bundled-install` or first-run install, GSLite verifies the owned launcher before offering migration. Interactive means **both stdin and stderr are TTYs**, no `CI` environment variable is present, and no `--mode rpc`, `--mode json`, `-p` or `--print` is used (including `--mode=rpc|json` and `--print=...`). Otherwise it never asks, writes `PATH`/a shell profile or migration state, or removes the global package. The install and delegation still work; the post-install flow prints the PATH instruction and, only when ownership is verified, the exact manual removal command to stderr.
+
+The interactive introduction is:
+
+```text
+gslite: Complete the migration to the verified bundled GSLite launcher
+```
+
+**PATH.** When an entry is needed and can be safely written, the question is `Add <binDir> to your PATH (<target>)? [y/N]` (placeholders are replaced with actual paths). On Windows, `<target>` is `HKCU\Environment\Path`: the owned bin is **prepended** to the user Path, preserving its existing `REG_SZ`/`REG_EXPAND_SZ` kind and unexpanded values. On POSIX, one line marked `# gslite bundled install` is added to the profile chosen from `$SHELL`:
+
+| Shell | Profile |
+| --- | --- |
+| zsh | `$ZDOTDIR/.zshrc` if `ZDOTDIR` is absolute, otherwise `~/.zshrc` |
+| fish | `$XDG_CONFIG_HOME/fish/conf.d/gslite.fish` if `XDG_CONFIG_HOME` is absolute, otherwise `~/.config/fish/conf.d/gslite.fish` |
+| bash on macOS | First existing `~/.bash_profile`, `~/.bash_login`, `~/.profile`; otherwise `~/.bash_profile` |
+| Other bash | `~/.bashrc` |
+| Other shells | `~/.profile` |
+
+Linux Bash planning targets non-login shells (`~/.bashrc`); `$SHELL` alone cannot identify login mode. For login shells (for example SSH), manually add the printed line to the first startup file Bash reads (`~/.bash_profile`, `~/.bash_login`, `~/.profile`), or ensure that file sources `~/.bashrc`.
+
+The line is `export PATH="<binDir>:$PATH" # gslite bundled install`, or `set -gx PATH '<binDir>' $PATH # gslite bundled install` for fish. Existing entries are not duplicated; unsafe or linked profiles get manual instructions instead. If the bin path itself cannot be quoted safely, no rejected shell line is printed: `gslite: The bin path cannot be safely quoted; choose a quoting-safe owned launcher path`. A successful change records `<GSLITE_HOME>/gslite/path-entry.json` and prints:
+
+```text
+gslite: Open a new terminal so it finds the owned `gslite` launcher.
+```
+
+If receipt persistence fails, GSLite attempts to undo only its exact PATH entry, preserving original bytes (including non-UTF-8 bytes), not restore a full snapshot. An added separator is removed only while the owned line is last and every byte before the separator has the original length and SHA-256 recorded in the receipt. Otherwise the separator stays: after a prepend, for example, reverting leaves `prefix\noriginal\n`, including the extra harmless final newline. Inserted or appended lines keep their newlines, even when they repeat the original tail; an edited owned line is kept. Legacy receipts without a full-prefix proof keep the separator too; any old tail metadata is ignored. An append that fails partway is cleaned up only when the original prefix and partial suffix can be verified; otherwise it reports `Profile append failed; profile may be partially modified; inspect it before retrying`. Windows retains unrelated PATH components, including empty ones. It warns if another executable may shadow the owned launcher: `gslite: warning: <path> may shadow the owned gslite launcher on PATH` (Windows machine PATH can still precede user Path).
+
+**Global removal.** Only a uniquely verified npm/pnpm installation of `@zhalker/gslite` is eligible. For bootstrap-side migration, the running package's real path must match that global installation; npm must resolve exactly to `<npm root -g>/@zhalker/gslite`, pnpm must be inside the resolved `PNPM_HOME`. Flat pnpm roots before v11 may contain a non-link package directory or a link into that install's `node_modules/.pnpm/` virtual store. pnpm 11 uses a `global/v11/<64-hex sha256>` directory link (a junction on Windows) to a plain sibling install directory such as `<nnnn-16hex-0>`. GSLite resolves that install directory first and accepts it only when it is a real directory that is a direct child of the same `global/v11` directory, either directly or through one hash-named link (never a chain of links). It then requires `node_modules/@zhalker/gslite` to be a link into that real install's own `node_modules/.pnpm/` tree, with real (non-link) directories along the way. **Default global virtual store limitation:** pnpm 11 can instead link the package to its shared global virtual store outside that tree. GSLite does not currently verify that layout, so it leaves such an installation untouched and does not offer automatic removal. A hand-made direct package directory is refused for pnpm 11, and so is a hash-named link to any directory that is not a direct child of `global/v11`, even inside `PNPM_HOME`. Links to a foreign checkout, a sibling install's store or another global version, a store linked to a foreign tree, and nested links escaping the store are unverified even inside `PNPM_HOME`. A customized pnpm global directory outside `PNPM_HOME` remains unverified and is not automatically removed. Install-group semantics are not inferred from the `global` spelling alone: any `v11` root, including one under a customized global directory inside `PNPM_HOME`, gets the same pnpm 11 proof. A pnpm root that is neither a pre-v11 `node_modules` root nor a `v11` root (for example `global/v12`, or a `node_modules` below a `v11` directory) has removal semantics GSLite cannot prove, so an `@zhalker/gslite` found there is unverified and never removed. For pnpm 11, `PNPM_HOME` (or pnpm's platform default) must be spelled as its real path: pnpm resolves a link or alias again when it runs, possibly to another directory, so a pnpm 11 install is not removed through an aliased `PNPM_HOME` (older flat layouts keep alias support).
+
+**pnpm 11 install groups.** pnpm 11 `pnpm remove -g` removes the whole install group that contains the package, together with every other direct dependency of that group. pnpm takes group membership from the `dependencies` of the group's root `package.json` (the install directory above). Packages added together in one command (for example a comma-separated `pnpm add -g` list, or space-separated packages on pnpm 11.0) can share one group, and groups created that way remain shared after a pnpm upgrade, so GSLite does not assume each package has its own group. GSLite only offers or runs the pnpm 11 removal when that `package.json` is a regular file (not a link, directory or other special file) of at most 64 KiB, is strict UTF-8 JSON without a byte-order mark or duplicate keys, has an own `dependencies` object that includes `@zhalker/gslite` as a direct dependency with a non-empty string spec, and declares no `devDependencies`, `optionalDependencies`, `peerDependencies`, `bundleDependencies` or `bundledDependencies`. Every declared member name must be a well-formed npm package name (lowercase, no control characters or terminal escapes) and every spec a non-empty string. A missing, unreadable, malformed, ambiguous, linked, oversized or otherwise invalid manifest makes the installation unverified: nothing is offered and nothing is removed. Because pnpm removes the whole group directory, the manifest alone is not enough: the group root may contain only `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` (regular files) and a real `node_modules` directory; `node_modules` only the pnpm-owned `.pnpm` virtual store and `.bin` shim directories, the `.modules.yaml` and `.pnpm-workspace-state*.json` metadata files, one `@scope` directory per declared scoped member and one link per declared unscoped member; each `@scope` directory holds only links to its declared members. Any other entry, such as an unlisted `node_modules/typescript`, an undeclared `@scope` package, a `.ignored` directory, a linked lock file or a user file or directory in the group root, makes the installation unverified with `pnpm 11 global install group <dir> contains unexpected <entry>`. pnpm-owned metadata GSLite does not know yet is refused the same way. Every pnpm 11 consent is bound to the exact verified group directory identity and its complete member list, never mutable state or prompt text alone. A sole-member group (only `@zhalker/gslite`) is confirmed with the ordinary removal question; a group with other direct members is still eligible, but GSLite first lists every other member (sorted, untruncated — a list it cannot enumerate completely and safely is refused, never truncated) and asks an explicit confirmation that the whole group and those members will also be removed. Right before the package manager runs, GSLite re-proves the group and refuses if its identity or membership changed after consent (a member added or removed, an alias retargeted, or a sole-member directory replaced at the same path while the prompt was open). Each check binds the group directory's device and file identity: the complete layout is proven, then the manifest and contents are read, then the layout is proven again while the directory keeps the same identity and alias resolution. This happens during discovery, again during the removal-time location, and once more immediately before the package manager runs, where the group, its identity and the package must match the removal-time location; a swapped group directory, a retargeted package link or store, or a membership change in between refuses the removal. The manifest is read without following a link at its own path: it is opened only if its device and file identity match before the open, after the open and after the read, using `O_NOFOLLOW` where available (not on Windows). These checks have limits: a same-user process changing the group, its parent directories or `PNPM_HOME` after the last check, while pnpm starts or runs, cannot be excluded; and pnpm can still remove part of the group if it fails. Before any manual pnpm removal, inspect the group yourself (its `package.json` and `node_modules`); if it is shared or holds other content, remove `@zhalker/gslite` only when you accept that `pnpm remove -g @zhalker/gslite` also removes everything else in that group, and reinstall the packages you need afterwards.
+
+Deferred owned-launcher runs locate and re-verify the saved global installation instead. Linked npm installs, unknown or ambiguous ownership are not automatically removed. Ownership is checked again immediately before removal; saved migration state is not ownership proof. The questions are exactly:
+
+```text
+Remove the old global @zhalker/gslite with npm (npm uninstall -g @zhalker/gslite)? [y/N]
+Remove the old global @zhalker/gslite with pnpm (pnpm remove -g @zhalker/gslite)? [y/N]
+```
+
+A shared pnpm 11 group lists its other members first and asks a distinct confirmation (all members shown, untruncated):
+
+```text
+Remove the old global @zhalker/gslite with pnpm (pnpm remove -g @zhalker/gslite)?
+pnpm 11 remove -g removes the entire install group, which also contains:
+  @other/tool
+  typescript
+Those packages will be removed too. Remove the whole group and all the packages above? [y/N]
+```
+
+For both PATH and removal questions, only `y` or `yes` (case-insensitive, surrounding whitespace ignored) accepts; Enter, EOF and Ctrl+C mean No. A terminal read error instead reports a migration failure without recording a decline. **npm** is offered and removed in the same run. **pnpm** is deferred when the owned bin has been added or is already on PATH:
+
+```text
+gslite: Global pnpm removal will be offered on the next interactive run from the owned launcher in a new terminal
+```
+
+Open a new terminal and run `gslite` through the owned wrapper. pnpm's Windows `.cmd` shim can corrupt the exit code if deleted while it is running, so pnpm removal is never offered from that global shim. The new owned wrappers pass a private first argument (`--gslite-owned-launcher-v1`) to the dispatcher only; the dispatcher removes it from the arguments before anything else sees them and passes process-local evidence. An inherited environment variable never counts as evidence (a leftover `GSLITE_OWNED_LAUNCHER` is deleted), so child processes cannot inherit it. Bootstrap hand-offs strip leading occurrences of that private argument even when typed by hand, but preserve non-leading occurrences used as user values (for example `-p --gslite-owned-launcher-v1`). Older wrappers do not pass it, so neither a bootstrap hand-off nor an older wrapper triggers the deferred offer. This is provenance for the prompt, not authentication: code running as the same user can still invoke the dispatcher with the argument. Pending removal is checked before the owned launcher's command, including help/version; an explicit `gslite bundled-install` from that wrapper can also offer it.
+
+Declining removal is recorded once in `<GSLITE_HOME>/gslite/migration.json` and suppresses subsequent automatic offers; `gslite bundled-install` offers again when ownership is verified. That file also records pending pnpm removal. If the owned bin is not on PATH and its addition was declined, pnpm gets the manual command instead of a deferred offer.
+
+**Failure and recovery.** Removal affects only the global package, not the bundled launcher. A failed removal may leave the global package **partially removed**. The bundled launcher and its PATH entry stay installed; `gslite bundled-install` exits 1. First run instead prints `gslite: warning: migration was not completed; continuing with the verified bundled session` and still starts that session, returning its exit code. For npm the failure message is:
+
+```text
+gslite: could not remove the global @zhalker/gslite with npm; it may be partially removed. The bundled GSLite launcher stays installed. Remove it manually with: npm uninstall -g @zhalker/gslite
+```
+
+For pnpm it never prints a removal command: the failure may have changed or partially removed the install group, so no current group proof exists. Inspect the group (its `package.json` and `node_modules`) before removing anything manually:
+
+```text
+gslite: could not remove the global @zhalker/gslite with pnpm; it may be partially removed. The bundled GSLite launcher stays installed. No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually
+```
+
+A **refused** removal runs no package manager and removes nothing: GSLite prints the refusal reason, keeps any pending removal, and does not record a decline. For npm it then prints `gslite: Remove the old global @zhalker/gslite manually with: npm uninstall -g @zhalker/gslite`. For pnpm it never prints a removal command, because the refusal means the pnpm 11 install group was not proven safe to remove right before the runner (for example its membership changed after consent, or it became shared without a recorded confirmation):
+
+```text
+gslite: The old global @zhalker/gslite was not removed; the bundled launcher stays installed. No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually
+```
+
+If the pnpm removal stops with an unexpected internal error after you accepted, the same pnpm failure message is printed, followed by the error detail on the next line:
+
+```text
+gslite: could not remove the global @zhalker/gslite with pnpm; it may be partially removed. The bundled GSLite launcher stays installed. No pnpm removal command is suggested: pnpm 11 removes a whole global install group, so check which packages share that group before removing anything manually
+```
+
+This matches [Gentle Shell](https://redirect.github.com/Gentleman-Programming/gentle-shell): neither provides backup/rollback of the global package. Do not assume a failed removal preserved it.
+
+**Manual fallback.** For non-interactive runs or declined PATH changes, follow the printed instruction. POSIX prints `gslite: Add this line to <file>, then open a new terminal: <line>` for a profile plan. Windows normally prints the following (with `<binDir>` replaced by the actual owned bin):
+
+```text
+gslite: Add the owned launcher to your user PATH, then open a new terminal (PowerShell): [Environment]::SetEnvironmentVariable('Path', '<binDir>;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
+```
+
+For the default home, this fallback is PowerShell-pasteable (substitute your absolute `GSLITE_HOME` if set):
 
 ```powershell
 [Environment]::SetEnvironmentVariable('Path', "${env:USERPROFILE}\.gslite\bin;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
 ```
 
-Until the owned launcher is installed and first on `PATH`, the already-installed global `gslite upgrade` is still the old, unsafe path (it reinstalls the global package with `pnpm add -g` / `npm install -g`).
+Open a new terminal, check `gslite --version`, then remove the old global package with the verified owner's command only. The flow prints `gslite: Remove the old global @zhalker/gslite manually with: npm uninstall -g @zhalker/gslite` or `gslite: Remove the old global @zhalker/gslite manually with: pnpm remove -g @zhalker/gslite`.
 
 ## Home and runtime
 
@@ -67,6 +162,8 @@ GSLite keeps its own state in `~/.gslite` (override with an absolute `GSLITE_HOM
 | `~/.gslite/bin/` | The owned `gslite` launcher written by the first session run or `gslite bundled-install` |
 | `~/.gslite/gslite/versions/<id>/` | GSLite versions installed by the first session run, `gslite bundled-install` or `gslite upgrade` |
 | `~/.gslite/gslite/current.json` | The selected bundled GSLite version (the store pointer) |
+| `~/.gslite/gslite/path-entry.json` | Receipt for the exact guided PATH entry |
+| `~/.gslite/gslite/migration.json` | Pending pnpm removal or a remembered removal decline |
 
 By default the launcher does not use `~/.pi` as its own home and removes inherited `GENTLE_PI_CONFIG_HOME` and `GENTLE_SHELL_PREFIX` overrides for the process it starts. Explicit `--link` mode opts into reusing the user's Pi agent home as described below.
 
@@ -147,7 +244,7 @@ The launcher resolves the release, downloads the archive for the current platfor
 
 ## Upgrade GSLite
 
-`gslite upgrade` upgrades GSLite inside the owned, versioned bundled home under `<GSLITE_HOME>` (`~/.gslite` by default). It never runs a global `pnpm add -g` / `npm install -g`, never writes `PATH` or a shell profile, and never touches the old global install.
+With a selected bundle, `gslite upgrade` upgrades GSLite inside the owned, versioned bundled home under `<GSLITE_HOME>` (`~/.gslite` by default), even through the bootstrap shim. The upgrade itself never runs a global `pnpm add -g` / `npm install -g`, writes `PATH` or a shell profile, or removes the old global install. A pending pnpm removal offer can precede the command on an interactive owned-launcher run (see [Guided migration](#guided-migration)).
 
 ```powershell
 gslite upgrade                    # release channel (default)

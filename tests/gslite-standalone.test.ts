@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import path, { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import type { MigrationFlowDeps } from "../lib/gslite-migration-flow.ts";
 import { CHILD_PACKAGE_INJECTION_ENV, parseChildPackageInjection } from "../lib/child-package-injection.ts";
+import { installBundledLauncher } from "../lib/gslite-bundled-launcher.ts";
 import {
 	attachChildSignalForwarding,
 	buildGsliteEnv,
@@ -462,8 +464,10 @@ function deps(overrides: Partial<GsliteDeps> = {}, persisted?: GslitePersistedHo
 		ensurePiRust: async (l) => { calls.push(`ensure:${l.runtimeDir}`); return piRustBin; },
 		upgradePiRust: async (l, version) => { calls.push(`upgrade:${l.runtimeDir}:${version ?? "latest"}`); return { version: (version ?? "0.12.57").replace(/^v/, ""), previousVersion: PI_RUST_VERSION, binaryPath: piRustBin, changed: true }; },
 		bundledInstall: async (home, channel) => { calls.push(`bundled-install:${home}:${channel}`); return { channel, spec: "@zhalker/gslite@0.1.0", version: "0.1.0", binDir: join(home, "bin"), launcherPath: join(home, "bin", "gslite"), cleanupIssues: [], createdHome: false }; },
-		// An existing bundled install: a run keeps the bootstrap pi-rust path.
+		// Already running the selected package: keep its local pi-rust path.
 		hasBundledInstall: async () => true,
+		resolveBundledHandoff: async () => undefined,
+		verifyBundledDispatcher: async (home) => join(home, "bin", "gslite-dispatch.mjs"),
 		execPath: nodeExec,
 		cwd: () => resolve("/work/project"),
 		readAgentSettings: async () => undefined,
@@ -508,6 +512,21 @@ test("--help and --version print without provisioning or spawning", async () => 
 		assert.equal(await runGslite([...argv], d.value), 0);
 		assert.equal(d.out.join(""), expected);
 		assert.deepEqual(d.err, []);
+	}
+});
+
+test("no-bundle help, version and usage errors keep their behavior with an invalid home override", async () => {
+	for (const [argv, stdout, stderr] of [
+		[["--help"], helpText("0.1.0", PI_RUST_VERSION), ""],
+		[["--version"], versionText("0.1.0", PI_RUST_VERSION), ""],
+		[["--link", "--isolated"], "", "gslite: use only one of --link, --isolated or --home <dir>\n"],
+	] as const) {
+		const d = deps({ ...forbidden, env: { GSLITE_HOME: "relative/home" }, resolveBundledHandoff: async () => assert.fail("never inspect a relative home") });
+		assert.equal(await runGslite([...argv], d.value), stderr ? 1 : 0);
+		assert.equal(d.out.join(""), stdout);
+		assert.equal(d.err.join(""), stderr);
+		assert.deepEqual(d.calls, []);
+		assert.deepEqual(d.spawned, []);
 	}
 });
 
@@ -746,6 +765,85 @@ test("run reports a synchronous spawn throw and a provisioning failure", async (
 	assert.equal(failed.err.join(""), "gslite: pi-rust download failed\n");
 });
 
+// ---- guided migration CLI wiring ----
+function migrationFixture(failed = false) {
+	const questions: string[] = [], actions: string[] = [];
+	const core: MigrationFlowDeps = {
+		platform: "linux", env: {}, homeDir: userHome, stateHome: join(userHome, ".gslite"), packageRoot, scratch: resolve("/fixture-scratch"),
+		stdinIsTTY: true, stderrIsTTY: true, stderr: { write: () => {} },
+		prompt: async question => { questions.push(question); return "y"; },
+		runCommand: async () => assert.fail("no real commands"),
+		planPathEntry: () => ({ kind: "none", reason: "bin-already-on-path" }),
+		applyPathEntry: () => assert.fail("no PATH changes"), predictShadow: () => null,
+		ownerOfPackageRoot: async () => ({ status: "found", owner: "npm", packageRoot }),
+		locateGlobalGslite: async () => ({ status: "found", owner: "pnpm", packageRoot }),
+		removeGlobalGslite: async ({ expected }) => { actions.push(`remove:${expected.owner}`); return failed ? { status: "failed", command: "npm uninstall -g @zhalker/gslite", detail: "fixture failure" } : { status: "removed" }; },
+		readMigrationState: () => ({ status: "found", state: { pendingRemoval: { owner: "pnpm", packageRoot } } }),
+		writeMigrationState: () => { actions.push("state"); return { status: "written" }; },
+	};
+	return { questions, actions, migration: { ...core, withScratch: async <T>(run: (scratch: string) => Promise<T>) => run(core.scratch) } };
+}
+
+for (const firstRun of [false, true]) test(`guided migration npm failure ${firstRun ? "still hands off first run" : "exits bundled-install 1"}`, async () => {
+	const migration = migrationFixture(true);
+	const d = deps({ migration: migration.migration, hasBundledInstall: async () => false });
+	assert.equal(await runGslite(firstRun ? [] : ["bundled-install"], d.value), firstRun ? 7 : 1);
+	assert.deepEqual(migration.questions, ["Remove the old global @zhalker/gslite with npm (npm uninstall -g @zhalker/gslite)? [y/N]"]);
+	assert.deepEqual(migration.actions, ["remove:npm"]);
+	assert.ok(d.err.includes("gslite: could not remove the global @zhalker/gslite with npm; it may be partially removed. The bundled GSLite launcher stays installed. Remove it manually with: npm uninstall -g @zhalker/gslite\n"));
+	assert.ok(d.err.includes("gslite: fixture failure\n"));
+	assert.equal(d.spawned.length, firstRun ? 1 : 0);
+	if (firstRun) assert.equal(d.out.join(""), "");
+});
+
+test("guided reports do not claim PATH/global were left unchanged before offering changes", async () => {
+	const migration = migrationFixture();
+	const d = deps({ migration: migration.migration });
+	assert.equal(await runGslite(["bundled-install"], d.value), 0);
+	assert.doesNotMatch(d.out.join(""), /no PATH or shell profile was changed|previous global gslite was left unchanged|SetEnvironmentVariable|export PATH=/);
+	assert.deepEqual(migration.actions, ["remove:npm", "state"]);
+});
+
+test("deferred owned-run removal failure exits 1 instead of starting pi", async () => {
+	const migration = migrationFixture(true);
+	const d = deps({ ownedLauncher: true, migration: migration.migration });
+	assert.equal(await runGslite([], d.value), 1);
+	assert.equal(d.spawned.length, 0); assert.deepEqual(migration.actions, ["remove:pnpm"]);
+});
+
+test("bundled-install verifies before prompting; verification failure leaves global untouched", async () => {
+	const migration = migrationFixture();
+	const d = deps({ migration: migration.migration, verifyBundledDispatcher: async () => { throw new Error("unverified dispatcher"); } });
+	assert.equal(await runGslite(["bundled-install"], d.value), 1);
+	assert.deepEqual(migration.actions, []); assert.deepEqual(migration.questions, []);
+	assert.deepEqual(d.err, ["gslite: Migration was not completed: unverified dispatcher; the bundled launcher stays installed. The old global installation was not removed\n"]);
+});
+
+test("noninteractive CLI migration prints stderr instructions and changes nothing", async () => {
+	for (const argv of [["bundled-install"], ["--mode", "rpc"], ["--mode", "json"], ["-p", "message"]]) {
+		const migration = migrationFixture(); migration.migration.stdinIsTTY = false;
+		const d = deps({ migration: migration.migration, hasBundledInstall: async () => false });
+		assert.equal(await runGslite(argv, d.value), argv[0] === "bundled-install" ? 0 : 7);
+		assert.deepEqual(migration.actions, []); assert.deepEqual(migration.questions, []);
+		assert.ok(d.err.includes("gslite: Remove the old global @zhalker/gslite manually with: npm uninstall -g @zhalker/gslite\n"));
+	}
+});
+
+test("deferred offer runs only locally with owned-wrapper evidence, and marker never reaches children", async () => {
+	for (const ownedLauncher of [false, true]) {
+		const migration = migrationFixture();
+		const d = deps({ ownedLauncher, migration: migration.migration });
+		assert.equal(await runGslite([], d.value), 7);
+		assert.deepEqual(migration.questions, ownedLauncher ? ["Remove the old global @zhalker/gslite with pnpm (pnpm remove -g @zhalker/gslite)? [y/N]"] : []);
+		assert.equal(d.spawned[0]!.env.GSLITE_OWNED_LAUNCHER, undefined);
+	}
+	const migration = migrationFixture();
+	const d = deps({ ownedLauncher: true, migration: migration.migration, resolveBundledHandoff: async () => "/verified/dispatcher.mjs", env: { GSLITE_OWNED_LAUNCHER: "v1" } });
+	assert.equal(await runGslite([], d.value), 7);
+	assert.deepEqual(migration.questions, []); assert.deepEqual(migration.actions, []);
+	assert.equal(d.spawned[0]!.env.GSLITE_OWNED_LAUNCHER, undefined);
+});
+
 // ---- first-run auto-provision of the bundled home (first-run bootstrap T2-T4) ----
 
 const stateRoot = join(userHome, ".gslite");
@@ -780,6 +878,46 @@ test("a first session run auto-provisions the release into the state root and ha
 	}
 });
 
+test("noninteractive owned run skips unavailable migration scratch", async () => {
+	const migration = migrationFixture();
+	let scratches = 0;
+	migration.migration.withScratch = async () => { scratches++; throw new Error("scratch unavailable"); };
+	for (const argv of [["--mode", "rpc"], ["-p", "message"]]) {
+		const d = deps({ ownedLauncher: true, migration: migration.migration });
+		assert.equal(await runGslite(argv, d.value), 7);
+		assert.equal(d.spawned.length, 1);
+		assert.deepEqual(d.err, []);
+		assert.deepEqual(d.out, []);
+	}
+	assert.equal(scratches, 0);
+	assert.deepEqual(migration.questions, []);
+	assert.deepEqual(migration.actions, []);
+});
+
+test("initial and subsequent bootstrap hand-offs cannot forward user-typed wrapper evidence", async () => {
+	const sentinel = "--gslite-owned-launcher-v1";
+	for (const initial of [false, true]) {
+		for (const target of [dispatcherPath, { path: dispatcherPath, nodeArgs: ["--input-type=module", "--eval", "trusted routing", "--"] }]) {
+			const env = { GSLITE_OWNED_LAUNCHER: dispatcherPath, KEEP: "yes" };
+			const d = deps({
+				env,
+				hasBundledInstall: async () => false,
+				resolveBundledHandoff: async () => initial ? undefined : target,
+				verifyBundledDispatcher: async () => target,
+				prepareLayout: forbidden.prepareLayout,
+				ensurePiRust: forbidden.ensurePiRust,
+			});
+			assert.equal(await runGslite([sentinel, sentinel, "--link", "-p", "message", sentinel], d.value), 7);
+			assert.deepEqual(d.spawned.map(s => [s.command, s.args, s.env]), [[nodeExec, [
+				...(typeof target === "string" ? [target] : target.nodeArgs), "--link", "-p", "message", sentinel,
+			], { KEEP: "yes" }]]);
+			assert.deepEqual(env, { GSLITE_OWNED_LAUNCHER: dispatcherPath, KEEP: "yes" }, "do not mutate the caller's environment");
+			assert.deepEqual(d.out, []);
+			if (!initial) assert.deepEqual(d.err, []);
+		}
+	}
+});
+
 test("the hand-off forwards a leading --isolated or --home so the bundled session keeps the chosen home", async () => {
 	const chosen = resolve("/work/agent-home");
 	for (const argv of [["--isolated", "-p", "hi"], ["--home", chosen, "-p", "hi"], [`--home=${chosen}`]]) {
@@ -791,7 +929,7 @@ test("the hand-off forwards a leading --isolated or --home so the bundled sessio
 	}
 });
 
-test("a run after the bundled install exists never re-provisions and keeps the bootstrap pi-rust path", async () => {
+test("a selected bundled entry never re-provisions and keeps its local pi-rust path", async () => {
 	const store = bundledStore();
 	const first = deps({ hasBundledInstall: store.hasBundledInstall, bundledInstall: async (home, channel) => { store.state.installed = true; return { ...fakeOutcome, binDir: join(home, "bin"), channel }; } });
 	assert.equal(await runGslite([], first.value), 7);
@@ -802,6 +940,23 @@ test("a run after the bundled install exists never re-provisions and keeps the b
 	assert.deepEqual(second.calls, [`prepare:${layout.home}`, `ensure:${layout.runtimeDir}`]);
 	assert.deepEqual(second.spawned.map((s) => [s.command, s.args]), [[piRustBin, ["--extension", packageRoot, "-p", "hi"]]]);
 	assert.deepEqual(second.err, []);
+});
+
+test("a bundle selected during bootstrap preflight still receives the original session", async () => {
+	let checks = 0;
+	const d = deps({
+		prepareLayout: forbidden.prepareLayout,
+		ensurePiRust: forbidden.ensurePiRust,
+		bundledInstall: forbidden.bundledInstall,
+		resolveBundledHandoff: async () => ++checks === 1 ? undefined : dispatcherPath,
+	});
+	const args = ["--mode", "rpc", "-p", "hi there"];
+	assert.equal(await runGslite(args, d.value), 7);
+	assert.equal(checks, 2);
+	assert.deepEqual(d.calls, []);
+	assert.deepEqual(d.out, []);
+	assert.deepEqual(d.err, []);
+	assert.deepEqual(d.spawned.map((s) => [s.command, s.args, s.env]), [[nodeExec, [dispatcherPath, ...args], d.value.env]]);
 });
 
 test("a linked run, a persisted link and every non-session command never auto-provision", async () => {
@@ -2689,10 +2844,9 @@ test("bin/gslite.mjs --link setup creates GSLite state but never the linked Pi h
 	assert.equal(conflict.stderr, "gslite: use only one of --link, --isolated or --home <dir>\n");
 });
 
-// The real bin wiring of the first-run check: an existing bundled pointer keeps
-// the bootstrap pi-rust path (Node stands in for pi-rust and rejects the injected
-// `--extension`), and an unreadable pointer fails closed before any install. A
-// missing pointer is never exercised here, because it would run the real install.
+// The real bin wiring: an existing bundled pointer delegates to the selected
+// entry without preparing bootstrap state; an invalid pointer fails closed.
+// A missing pointer is never exercised here: it would run the real install.
 test("bin/gslite.mjs checks the real bundled pointer before a session and fails closed on an invalid one", async (t) => {
 	const dir = await tempDir(t);
 	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
@@ -2723,12 +2877,16 @@ test("bin/gslite.mjs checks the real bundled pointer before a session and fails 
 	await assert.rejects(stat(join(home, "agent")), "a failed check prepares no agent home");
 	await assert.rejects(stat(join(home, "bin")), "a failed check installs no launcher");
 	await writeFile(pointer, `${JSON.stringify({ schema: "gslite.bundled-current/v1", version: "0.1.0" })}\n`);
+	const entry = join(home, "gslite", "versions", "0.1.0", "payload", "node_modules", "@zhalker", "gslite", "bin", "gslite.mjs");
+	await mkdir(path.dirname(entry), { recursive: true });
+	await writeFile(entry, 'process.stdout.write("selected bundle\\n");\n');
+	await installBundledLauncher({ home });
 	const installed = run();
 	assert.equal(installed.error, undefined);
-	assert.match(installed.stderr, /bad option: --extension/, "the bootstrap pi-rust path ran");
-	assert.doesNotMatch(installed.stderr, /no bundled GSLite install found/);
-	assert.ok((await stat(join(home, "agent"))).isDirectory(), "the bootstrap path prepared the isolated home");
-	await assert.rejects(stat(join(home, "bin")), "an existing install is never re-provisioned");
+	assert.equal(installed.status, 0, installed.stderr);
+	assert.equal(installed.stdout, "selected bundle\n");
+	assert.equal(installed.stderr, "");
+	await assert.rejects(stat(join(home, "agent")), "delegation never prepares the bootstrap agent home");
 });
 
 // Node stands in for pi-rust: it runs the probe only when the launcher passes

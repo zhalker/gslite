@@ -1,6 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rmdir, unlink } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { resolveBundledVersion } from "./gslite-bundled-store.ts";
+import type { GsliteBundledDispatcher } from "./gslite-launcher.ts";
+import { OWNED_LAUNCHER_ARG } from "./gslite-migration-flow.ts";
 
 /**
  * Bundled launcher generator (T5-T6): writes the stable entry points of a bundled
@@ -33,10 +36,13 @@ import { isAbsolute, join } from "node:path";
  *     terminal Ctrl+C already reaches the child through the foreground process
  *     group, so forwarding there would deliver it twice). Any refusal exits 1 with
  *     `gslite launcher: <reason>`.
- *   - `gslite`: a POSIX `sh` wrapper, `exec node '<home>/bin/gslite-dispatch.mjs' "$@"`.
- *   - `gslite.cmd`: a Windows wrapper, `node "%~dp0gslite-dispatch.mjs" %*`.
- *   Both wrappers run `node` found on PATH explicitly (the npm/pnpm shim convention)
- *   and never depend on a `.mjs` file association.
+ *   - `gslite`: a POSIX `sh` wrapper, using `exec node` and forwarding `"$@"`.
+ *   - `gslite.cmd`: a Windows wrapper, using `node` and forwarding `%*`.
+ *   Both pass the private `--gslite-owned-launcher-v1` first dispatcher argument;
+ *   it is consumed, never a selected-entry option or inheritable env marker.
+ *   Old wrappers without it keep working but opt out of deferred removal offers.
+ *   Both run `node` found on PATH explicitly (the npm/pnpm shim convention) and
+ *   never depend on a `.mjs` file association.
  *
  * Ownership: `<home>` must be an absolute real directory. `<home>/bin` is created
  * (non-recursively) when absent; when present it must be a real directory resolving
@@ -101,7 +107,7 @@ const DIGEST = /^[0-9a-f]{64}$/;
 // Control characters cannot be embedded safely in the wrappers or diagnostics.
 const CONTROL = /[\u0000-\u001f\u007f]/;
 
-export type BundledLauncherErrorCode = "invalid-request" | "foreign-directory" | "foreign-file" | "invalid-marker" | "install-lock-held" | "publish-failed" | "rollback-failed";
+export type BundledLauncherErrorCode = "invalid-request" | "foreign-directory" | "foreign-file" | "missing-dispatcher" | "invalid-marker" | "install-lock-held" | "publish-failed" | "rollback-failed";
 
 export class BundledLauncherError extends Error {
 	readonly code: BundledLauncherErrorCode;
@@ -161,8 +167,16 @@ import { spawn } from "node:child_process";
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const HOME = ${JSON.stringify(home)};
+// Only new owned wrappers supply this first-argument sentinel. Consume it before
+// forwarding argv; an inherited environment can NEVER establish provenance.
+// This is prompt provenance, not authentication against same-user code that can
+// invoke the dispatcher directly with the sentinel (or edit trusted files).
+const wrapperEvidence = process.argv[2] === ${JSON.stringify(OWNED_LAUNCHER_ARG)};
+if (wrapperEvidence) process.argv.splice(2, 1);
+delete process.env.GSLITE_OWNED_LAUNCHER;
 const POINTER_SCHEMA_V1 = "gslite.bundled-current/v1";
 const POINTER_SCHEMA_V2 = "gslite.bundled-current/v2";
 const DEV_BINARY_SCHEMA = "gentle-pi.dev-binary/v1";
@@ -361,7 +375,17 @@ function selectedEntry(id) {
 }
 
 function run(entry, args) {
-	const child = spawn(process.execPath, [entry, ...args], { stdio: "inherit" });
+	const env = { ...process.env };
+	// Use our own prelude, not stored code. Preserve argv exactly; -- prevents Node
+	// from interpreting pi flags. The symbol cannot propagate through a bootstrap
+	// hand-off, or leak to children of older entries that do not consume it.
+	// Older selected entries keep their direct-script semantics and opt out.
+	const ownedEntry = wrapperEvidence && readFileSync(entry, "utf8").includes("// GSLite owned-launcher evidence consumer v1.");
+	const prelude = 'globalThis[Symbol.for("gslite.owned-launcher/v1")] = ' + JSON.stringify(HOME)
+		+ '; process.argv = [process.execPath, ' + JSON.stringify(entry) + ', ...process.argv.slice(1)]; process.execArgv = []; await import('
+		+ JSON.stringify(pathToFileURL(entry).href) + ');';
+	const childArgs = ownedEntry ? ["--input-type=module", "--eval", prelude, "--", ...args] : [entry, ...args];
+	const child = spawn(process.execPath, childArgs, { env, stdio: "inherit" });
 	const handlers = [];
 	const listen = (signal, handler) => {
 		try {
@@ -413,7 +437,8 @@ try {
 
 /** POSIX `sh` wrapper running the dispatcher with `node` from PATH. */
 export function posixWrapperSource(dispatcher: string): string {
-	return `#!/bin/sh\nexec node '${dispatcher.replaceAll("'", "'\\''")}' "$@"\n`;
+	const quoted = dispatcher.replaceAll("'", "'\\''");
+	return `#!/bin/sh\nexec node '${quoted}' ${OWNED_LAUNCHER_ARG} "$@"\n`;
 }
 
 /** Windows batch wrapper running the dispatcher next to it with `node` from PATH. */
@@ -421,7 +446,7 @@ export function windowsWrapperSource(): string {
 	// `EXIT /B` with no argument returns the child's exit code without expanding
 	// `%ERRORLEVEL%`, so an inherited ERRORLEVEL environment variable cannot shadow
 	// the dynamic value node just set.
-	return ["@ECHO OFF", "SETLOCAL DisableDelayedExpansion", `node "%~dp0${DISPATCHER}" %*`, "EXIT /B", ""].join("\r\n");
+	return ["@ECHO OFF", "SETLOCAL DisableDelayedExpansion", `node "%~dp0${DISPATCHER}" ${OWNED_LAUNCHER_ARG} %*`, "EXIT /B", ""].join("\r\n");
 }
 
 interface Marker {
@@ -474,6 +499,92 @@ async function readOwned(path: string, code: "foreign-file" | "invalid-marker", 
 		fail(code, `launcher path is not a regular file owned by the GSLite launcher: ${path}`);
 	}
 	return { bytes: await readFile(path), mode: details.mode & 0o777 };
+}
+
+/**
+ * Read-only bootstrap verification: require a real owned launcher, a valid marker,
+ * its recorded dispatcher digest and the generated-format header. The header and
+ * digest establish the installation format/integrity, not executable-code trust.
+ * Run stored bytes only when they equal this bootstrap's known dispatcher source.
+ * For other owned generations, run our own generated routing via Node --eval;
+ * NEVER import/evaluate their stored bytes, even if someone forges their marker.
+ * This keeps recovery commands usable without repairing files during preflight.
+ * Same-user changes between verification and spawn remain outside the boundary.
+ */
+export async function verifyBundledDispatcher(home: string): Promise<GsliteBundledDispatcher> {
+	const homeDetails = await lstat(home);
+	if (!homeDetails.isDirectory() || homeDetails.isSymbolicLink()) fail("foreign-directory", `launcher home must be a real directory: ${home}`);
+	const bin = join(home, "bin");
+	const binDetails = await lstatOrUndefined(bin);
+	if (!binDetails?.isDirectory() || binDetails.isSymbolicLink() || await realpath(bin) !== join(await realpath(home), "bin")) {
+		fail("foreign-directory", `launcher directory must be a real directory owned by the GSLite launcher: ${bin}`);
+	}
+	const markerPath = join(bin, MARKER);
+	const markerFile = await readOwned(markerPath, "invalid-marker", MAX_MARKER_BYTES);
+	if (!markerFile) fail("invalid-marker", `launcher marker is not valid: ${markerPath}`);
+	const marker = parseMarker(markerPath, markerFile.bytes.toString("utf8"));
+	const dispatcher = join(bin, DISPATCHER);
+	const file = await readOwned(dispatcher, "foreign-file", MAX_OWNED_BYTES);
+	const knownSource = bundledDispatcherSource(home);
+	const header = Buffer.from(knownSource.slice(0, knownSource.indexOf("\n") + 1));
+	// Only this verified-directory/marker absence can reach explicit repair.
+	// Foreign files, links and invalid selections retain the fail-closed path.
+	if (!file && marker.files[DISPATCHER]?.length) fail("missing-dispatcher", `launcher dispatcher is not verified: ${dispatcher}`);
+	if (!file || !marker.files[DISPATCHER]?.includes(sha256(file.bytes)) || !file.bytes.subarray(0, header.length).equals(header)) {
+		fail("foreign-file", `launcher dispatcher is not verified: ${dispatcher}`);
+	}
+	if (file.bytes.equals(Buffer.from(knownSource))) return dispatcher;
+	// --eval leaves argv[1] as the first user argument. Supply the script slot
+	// expected by the same trusted standalone source; stdin stays the RPC stream.
+	// This routing is a bootstrap, never a wrapper. Strip the private sentinel even
+	// when this verified target is used without runBundledDispatcher.
+	return { path: dispatcher, nodeArgs: ["--input-type=module", "--eval", `const userArgs = process.argv.slice(1); while (userArgs[0] === ${JSON.stringify(OWNED_LAUNCHER_ARG)}) userArgs.shift(); process.argv = [process.argv[0], ${JSON.stringify(dispatcher)}, ...userArgs];\n${knownSource}`, "--"] };
+}
+
+/**
+ * Resolve a bootstrap hand-off without running any code from the home. A missing
+ * pointer keeps the old local behavior; an invalid selection fails closed. The
+ * selected entry itself stays local, identified by canonical file identity (not
+ * by a user-controlled environment flag or the name/version of its package).
+ * Store payloads retain the existing trusted-installed-code boundary; every path
+ * segment down to the selected entry must still be a real directory/file.
+ */
+export async function resolveBundledHandoff(home: string, invokedEntry: string): Promise<GsliteBundledDispatcher | undefined> {
+	// Bound the pointer before using the store's authoritative pointer parser.
+	const pointer = join(home, "gslite", "current.json");
+	const pointerDetails = await lstatOrUndefined(pointer);
+	if (pointerDetails && (!pointerDetails.isFile() || pointerDetails.isSymbolicLink() || pointerDetails.size > 4096)) {
+		throw new Error("invalid bundled current pointer");
+	}
+	const version = await resolveBundledVersion(home);
+	if (version === undefined) return undefined;
+	const segments = ["payload", "node_modules", "@zhalker", "gslite", "bin", "gslite.mjs"];
+	const entry = join(version, ...segments);
+	const refuse = () => new Error(`selected GSLite entry is not confined to a real file in the store: ${entry}`);
+	const homeDetails = await lstat(home);
+	if (!homeDetails.isDirectory() || homeDetails.isSymbolicLink()) throw refuse();
+	let current = version;
+	for (const [index, segment] of segments.entries()) {
+		current = join(current, segment);
+		const details = await lstatOrUndefined(current);
+		if (!details || details.isSymbolicLink() || (index === segments.length - 1 ? !details.isFile() : !details.isDirectory())) throw refuse();
+	}
+	const realHome = await realpath(home);
+	const canonicalEntry = await realpath(entry);
+	if (canonicalEntry !== join(realHome, "gslite", "versions", basename(version), ...segments)) throw refuse();
+	const canonicalInvoked = await realpath(invokedEntry);
+	if (relative(canonicalEntry, canonicalInvoked) === "") return undefined;
+	// A dispatcher may select v1, then an activation selects v2 before v1 starts.
+	// An actual stored bundled entry must not delegate again: alternating valid
+	// selections would otherwise grow an unbounded chain of Node processes.
+	// Recognize its canonical file identity, not an inherited environment flag.
+	const versions = join(realHome, "gslite", "versions");
+	const invokedVersion = relative(versions, canonicalInvoked).split(sep)[0];
+	if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(invokedVersion)
+		&& relative(join(versions, invokedVersion, ...segments), canonicalInvoked) === "") {
+		throw new Error("the bundled GSLite selection changed before startup; retry gslite");
+	}
+	return verifyBundledDispatcher(home);
 }
 
 async function writeExclusive(path: string, bytes: string | Buffer, mode: number): Promise<void> {

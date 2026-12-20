@@ -1,14 +1,69 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
-import { BundledLauncherError, bundledDispatcherSource, installBundledLauncher, windowsWrapperSource, type BundledLauncherErrorCode } from "../lib/gslite-bundled-launcher.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { BundledLauncherError, bundledDispatcherSource, installBundledLauncher, resolveBundledHandoff, verifyBundledDispatcher, windowsWrapperSource, posixWrapperSource, type BundledLauncherErrorCode } from "../lib/gslite-bundled-launcher.ts";
 import { activateBundledVersion, resolveBundledVersion } from "../lib/gslite-bundled-store.ts";
-import { GSLITE_BUNDLED_DISPATCHER, runGslite, type GsliteDeps, type PathKind } from "../lib/gslite-launcher.ts";
+import { bundledInstallReport, GSLITE_BUNDLED_DISPATCHER, runGslite, type GsliteDeps, type PathKind } from "../lib/gslite-launcher.ts";
+
+// Private wrapper protocol, deliberately pinned independently of the generator.
+const OWNED_SENTINEL = "--gslite-owned-launcher-v1";
+
+test("owned wrappers mark only their dispatcher invocation", () => {
+	const dispatcher = "/owned/bin/gslite-dispatch.mjs";
+	assert.equal(posixWrapperSource(dispatcher), `#!/bin/sh\nexec node '${dispatcher}' ${OWNED_SENTINEL} "$@"\n`);
+	assert.equal(windowsWrapperSource(), ["@ECHO OFF", "SETLOCAL DisableDelayedExpansion", `node "%~dp0gslite-dispatch.mjs" ${OWNED_SENTINEL} %*`, "EXIT /B", ""].join("\r\n"));
+});
+
+test("dispatcher consumes wrapper evidence; process-local home evidence cannot leak to children", async t => {
+	const root = await scratch(); t.after(() => rm(root, { recursive: true, force: true }));
+	const home = await fixtureHome(root);
+	await activateBundledVersion(home, "v1", async () => {});
+	await installBundledLauncher({ home });
+	await writeFile(join(home, "gslite", "versions", "v1", ...ENTRY), `// GSLite owned-launcher evidence consumer v1.
+import { spawnSync } from "node:child_process";
+if (process.env.GSLITE_OWNED_LAUNCHER !== undefined) throw new Error("leaked environment marker");
+if (process.execArgv.length !== 0) throw new Error("inheritable Node prelude");
+const child = spawnSync(process.execPath, ["--input-type=module", "--eval", 'process.stdout.write(String(globalThis[Symbol.for("gslite.owned-launcher/v1")] ?? process.env.GSLITE_OWNED_LAUNCHER ?? "absent"))'], { encoding: "utf8" });
+if (child.status !== 0 || child.stdout !== "absent") throw new Error("leaked child evidence");
+process.stdout.write(JSON.stringify({ evidence: globalThis[Symbol.for("gslite.owned-launcher/v1")] ?? "absent", args: process.argv.slice(2) }));`);
+	for (const [marker, sentinel, expected] of [[undefined, false, "absent"], ["v1", false, "absent"], [join(home, "bin", "gslite-dispatch.mjs"), false, "absent"], [join(home, "bin", "gslite-dispatch.mjs"), true, home]] as const) {
+		const env = isolatedEnv(root); if (marker) env.GSLITE_OWNED_LAUNCHER = marker;
+		const result = spawnSync(process.execPath, [join(home, "bin", "gslite-dispatch.mjs"), ...(sentinel ? [OWNED_SENTINEL] : []), "--mode", "json", "-p", "a message"], { cwd: root, env, encoding: "utf8", timeout: 20_000, windowsHide: true });
+		assert.equal(result.status, 0, result.stderr); assert.equal(result.stderr, "");
+		assert.deepEqual(JSON.parse(result.stdout), { evidence: expected, args: ["--mode", "json", "-p", "a message"] });
+	}
+});
+
+test("older selected entries opt out of owned evidence without inheriting the wrapper marker", async t => {
+	const root = await scratch(); t.after(() => rm(root, { recursive: true, force: true }));
+	const home = await fixtureHome(root);
+	await activateBundledVersion(home, "v1", async () => {}); await installBundledLauncher({ home });
+	await writeFile(join(home, "gslite", "versions", "v1", ...ENTRY), 'process.stdout.write(String(globalThis[Symbol.for("gslite.owned-launcher/v1")] ?? process.env.GSLITE_OWNED_LAUNCHER ?? "absent"));');
+	const env = { ...isolatedEnv(root), GSLITE_OWNED_LAUNCHER: join(home, "bin", "gslite-dispatch.mjs") };
+	const result = spawnSync(process.execPath, [join(home, "bin", "gslite-dispatch.mjs"), OWNED_SENTINEL], { cwd: root, env, encoding: "utf8", timeout: 20_000, windowsHide: true });
+	assert.equal(result.status, 0, result.stderr); assert.equal(result.stderr, ""); assert.equal(result.stdout, "absent");
+});
+
+test("real owned-launcher CLI non-TTY run leaves pending state and user configuration byte-identical", async t => {
+	const root = await scratch(); t.after(() => rm(root, { recursive: true, force: true }));
+	const home = await fixtureHome(root);
+	const pkg = join(home, "gslite", "versions", "v2", "payload", "node_modules", "@zhalker", "gslite");
+	await bootstrapFixture(root, pkg, "9.9.9");
+	await activateBundledVersion(home, "v2", async () => {}); await installBundledLauncher({ home });
+	await writeFile(join(home, "gslite", "migration.json"), JSON.stringify({ schema: "gslite.migration/v1", pendingRemoval: { owner: "pnpm", packageRoot: join(root, "global") } }) + "\n");
+	await writeFile(join(root, "user", ".profile"), "# user profile\n");
+	const before = await ledger(root);
+	const env = { ...isolatedEnv(root), GSLITE_HOME: home, GSLITE_OWNED_LAUNCHER: join(home, "bin", "gslite-dispatch.mjs") };
+	const result = spawnSync(process.execPath, [join(home, "bin", "gslite-dispatch.mjs"), OWNED_SENTINEL, "--version"], { cwd: root, env, encoding: "utf8", timeout: 20_000, windowsHide: true });
+	assert.equal(result.status, 0, result.stderr); assert.equal(result.stderr, ""); assert.equal(result.stdout, "gslite 9.9.9 (pi-rust 0.12.56)\n");
+	assert.deepEqual(await ledger(root), before);
+});
 
 const ENTRY = ["payload", "node_modules", "@zhalker", "gslite", "bin", "gslite.mjs"];
 const REPOSITORY = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -47,12 +102,21 @@ async function fixtureHome(root: string): Promise<string> {
 	return home;
 }
 
-/** Child environment limited to the fixture: no PATH, real home, config or package-manager variables. */
+/** Child environment limited to the fixture: no real PATH, home, config or package-manager variables. */
 function isolatedEnv(root: string): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = {
 		GSLITE_TEST_SENTINEL: "forwarded",
+		// An omitted PATH can inherit host lookup on Windows; use a fixture-only path.
+		PATH: join(root, "empty-path"),
 		HOME: join(root, "user"),
 		USERPROFILE: join(root, "user"),
+		APPDATA: join(root, "user", "AppData", "Roaming"),
+		LOCALAPPDATA: join(root, "user", "AppData", "Local"),
+		NPM_CONFIG_USERCONFIG: join(root, "user", "isolated.npmrc"),
+		NPM_CONFIG_GLOBALCONFIG: join(root, "user", "isolated-global.npmrc"),
+		NPM_CONFIG_CACHE: join(root, "tmp", "npm-cache"),
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_GLOBAL: join(root, "user", "isolated.gitconfig"),
 		TEMP: join(root, "tmp"),
 		TMP: join(root, "tmp"),
 		TMPDIR: join(root, "tmp"),
@@ -144,9 +208,9 @@ test("install writes only owned launcher files under <home>/bin and the wrappers
 		assert.deepEqual(Object.keys(after).filter((path) => !(path in before)).sort(), ["bin", join("bin", ".gslite-launcher.json"), join("bin", "gslite"), join("bin", "gslite-dispatch.mjs"), join("bin", "gslite.cmd")].sort());
 
 		const posix = await readFile(result.posixWrapper, "utf8");
-		assert.equal(posix, `#!/bin/sh\nexec node '${result.dispatcher.replaceAll("'", "'\\''")}' "$@"\n`);
+		assert.equal(posix, posixWrapperSource(result.dispatcher));
 		const windows = await readFile(result.windowsWrapper, "utf8");
-		assert.equal(windows, "@ECHO OFF\r\nSETLOCAL DisableDelayedExpansion\r\nnode \"%~dp0gslite-dispatch.mjs\" %*\r\nEXIT /B\r\n");
+		assert.equal(windows, windowsWrapperSource());
 		assert.equal(await readFile(result.dispatcher, "utf8"), bundledDispatcherSource(home));
 		const marker = JSON.parse(await readFile(result.marker, "utf8"));
 		assert.deepEqual(marker, {
@@ -240,6 +304,8 @@ test("a first gslite run hands off to the installed dispatcher, which runs the s
 			ensurePiRust: stop("ensurePiRust"),
 			upgradePiRust: stop("upgradePiRust"),
 			hasBundledInstall: async (state) => (await resolveBundledVersion(state)) !== undefined,
+			resolveBundledHandoff: (state) => resolveBundledHandoff(state, join(REPOSITORY, "bin", "gslite.mjs")),
+			verifyBundledDispatcher,
 			bundledInstall: async (state, channel) => {
 				installs.push(`${state}:${channel}`);
 				const launcher = await installBundledLauncher({ home: state });
@@ -268,11 +334,545 @@ test("a first gslite run hands off to the installed dispatcher, which runs the s
 		assert.match(err.join(""), /gslite: starting the bundled GSLite session\n$/);
 
 		err.length = 0;
-		assert.equal(await runGslite(["-p", "hi"], deps), 1);
+		assert.equal(await runGslite(["-p", "hi"], deps), 0);
 		assert.deepEqual(installs, [`${home}:release`], "the second run never provisions again");
-		assert.equal(err.join(""), "gslite: stop: ensurePiRust\n", "the second run takes the bootstrap pi-rust path");
+		assert.deepEqual(JSON.parse(await output).args, ["-p", "hi"], "the second run delegates to the selected bundled version");
 	} finally {
 		await rm(root, { recursive: true, force: true });
+	}
+});
+
+/** Real CLI/runtime wiring, but provisioning adapters fail locally instead of touching the network. */
+async function bootstrapFixture(root: string, name = "bootstrap", version = "0.1.0"): Promise<string> {
+	const pkg = resolve(root, name);
+	await mkdir(join(pkg, "bin"), { recursive: true });
+	await cp(join(REPOSITORY, "bin", "gslite.mjs"), join(pkg, "bin", "gslite.mjs"));
+	await cp(join(REPOSITORY, "runtime"), join(pkg, "runtime"), { recursive: true });
+	// Migration reuses upgrade primitives; include their inert installer imports.
+	await mkdir(join(pkg, "scripts"), { recursive: true });
+	for (const file of ["gentle-ai-installer.mjs", "gentle-ai-proxy.mjs", "installer-downloads.mjs"]) await cp(join(REPOSITORY, "scripts", file), join(pkg, "scripts", file));
+	// Never even probe a real manager or apply PATH in these CLI fixtures.
+	await cp(join(pkg, "runtime", "gslite-global-removal.mjs"), join(pkg, "runtime", "fixture-global-removal.mjs"));
+	await writeFile(join(pkg, "runtime", "gslite-global-removal.mjs"), `export * from "./fixture-global-removal.mjs";
+export async function locateGlobalGslite() { return { status: "absent" }; }
+export async function ownerOfPackageRoot() { return { status: "absent" }; }
+export async function removeGlobalGslite() { throw new Error("unexpected fixture global removal"); }
+`);
+	await cp(join(pkg, "runtime", "gslite-path-entry.mjs"), join(pkg, "runtime", "fixture-path-entry.mjs"));
+	await writeFile(join(pkg, "runtime", "gslite-path-entry.mjs"), `export * from "./fixture-path-entry.mjs";
+export function applyPathEntry() { throw new Error("unexpected fixture PATH change"); }
+`);
+	await writeFile(join(pkg, "package.json"), JSON.stringify({ type: "module", version }));
+	await writeFile(join(pkg, "runtime", "gslite-bundled-command.mjs"), `export async function runBundledInstall() { throw new Error("unexpected bootstrap install"); }\n`);
+	await writeFile(join(pkg, "runtime", "gslite-bundled-adapter.mjs"), `export function createExecFileRunner() { return async () => { throw new Error("unexpected bootstrap command"); }; }\n`);
+	await writeFile(join(pkg, "runtime", "gslite-pi-rust.mjs"), `export const PI_RUST_VERSION = "0.12.56";
+export async function selectPiRustRuntime() { throw new Error("no fixture runtime"); }
+export async function ensureActivePiRust() { throw new Error("unexpected bootstrap provisioning"); }
+export async function upgradePiRust() { throw new Error("unexpected bootstrap upgrade"); }
+`);
+	return pkg;
+}
+
+function bootstrap(root: string, home: string, pkg: string, args: string[], input = "", extraEnv: NodeJS.ProcessEnv = {}, nodeArgs: string[] = []) {
+	return spawnSync(process.execPath, [...nodeArgs, join(pkg, "bin", "gslite.mjs"), ...args], {
+		cwd: root,
+		env: { ...isolatedEnv(root), GSLITE_HOME: home, GSLITE_PI_RUST_BIN: process.execPath, ...extraEnv },
+		input,
+		encoding: "utf8",
+		timeout: 5_000,
+		windowsHide: true,
+	});
+}
+
+function fixtureReport(args: string[], input = ""): string {
+	return JSON.stringify({ label: "v2", args, input, sentinel: "forwarded" });
+}
+
+test("bootstrap hand-offs strip user-typed wrapper sentinels, including trusted eval routing", async t => {
+	const root = await scratch(); t.after(() => rm(root, { recursive: true, force: true }));
+	const home = await fixtureHome(root);
+	const pkg = await bootstrapFixture(root);
+	const launcher = await installBundledLauncher({ home });
+	await activateBundledVersion(home, "v2", async () => {});
+	await writeFile(join(home, "gslite", "versions", "v2", ...ENTRY), `// GSLite owned-launcher evidence consumer v1.
+process.stdout.write(JSON.stringify({ evidence: globalThis[Symbol.for("gslite.owned-launcher/v1")] ?? "absent", args: process.argv.slice(2), marker: process.env.GSLITE_OWNED_LAUNCHER ?? "absent" }));`);
+	for (const generation of ["current", "earlier owned"]) {
+		if (generation === "earlier owned") {
+			const earlier = bundledDispatcherSource(home) + "// earlier owned dispatcher\n";
+			await writeFile(launcher.dispatcher, earlier);
+			const marker = JSON.parse(await readFile(launcher.marker, "utf8"));
+			marker.files["gslite-dispatch.mjs"] = [sha256(earlier)];
+			await writeFile(launcher.marker, JSON.stringify(marker));
+		}
+		const before = await ledger(root);
+		for (const args of [[OWNED_SENTINEL], [OWNED_SENTINEL, OWNED_SENTINEL, "--link", "-p", "message"], ["--link", OWNED_SENTINEL, "-p", "message"], ["-p", OWNED_SENTINEL]]) {
+			const result = bootstrap(root, home, pkg, args, "", { GSLITE_OWNED_LAUNCHER: launcher.dispatcher });
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(result.stderr, "");
+			const firstUserArg = args.findIndex(arg => arg !== OWNED_SENTINEL);
+			assert.deepEqual(JSON.parse(result.stdout), { evidence: "absent", args: firstUserArg < 0 ? [] : args.slice(firstUserArg), marker: "absent" }, generation);
+		}
+		if (generation === "earlier owned") {
+			// Also exercise the verifier's trusted eval target without the runGslite adapter.
+			const verified = await verifyBundledDispatcher(home);
+			assert.notEqual(typeof verified, "string");
+			if (typeof verified === "string") assert.fail("expected trusted eval routing");
+			const result = spawnSync(process.execPath, [...verified.nodeArgs, OWNED_SENTINEL, "-p", OWNED_SENTINEL], { cwd: root, env: isolatedEnv(root), encoding: "utf8", timeout: 20_000 });
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(result.stderr, "");
+			assert.deepEqual(JSON.parse(result.stdout), { evidence: "absent", args: ["-p", OWNED_SENTINEL], marker: "absent" });
+		}
+		assert.deepEqual(await ledger(root), before);
+	}
+});
+
+test("bootstrap delegation forwards linked sessions, help, version and commands to the selected bundle", async (t) => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const pkg = await bootstrapFixture(root);
+		await installBundledLauncher({ home });
+		await activateBundledVersion(home, "v2", async () => {});
+		await writeFile(join(home, "config.json"), '{"home":"link"}\n');
+		const before = await ledger(root);
+		const cases = [
+			[], ["--link", "--session", "linked session"], ["--home", join(root, "chosen"), "-p", "hi"],
+			["--help"], ["-h"], ["--version"], ["-v"], ["--link", "--help"], ["--link", "--version"],
+			["setup"], ["update", "v0.12.57"], ["extensions", "list"], ["update", "--extensions"],
+			["home"], ["home", "link"], ["bundled-install"], ["upgrade", "--channel", "main"],
+			["selected-version-command", "--new-option"],
+		];
+		for (const args of cases) await t.test(JSON.stringify(args), () => {
+			// Environment flags cannot suppress delegation, even when inherited from a caller.
+			const result = bootstrap(root, home, pkg, args, "", { GSLITE_BUNDLED: "1", GSLITE_BUNDLED_LAUNCHER: "1" });
+			assert.equal(result.error, undefined);
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(result.stdout, fixtureReport(args));
+			assert.equal(result.stderr, "stderr-v2");
+		});
+		assert.deepEqual(await ledger(root), before, "no home, PATH/profile or global-install writes");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("bootstrap delegation preserves RPC streams, arguments, environment and exit status", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const pkg = await bootstrapFixture(root);
+		await installBundledLauncher({ home });
+		await activateBundledVersion(home, "v2", async () => {});
+		const before = await ledger(root);
+		const args = ["--exit", "7", "--mode", "rpc", "with space", "", "quote\"d", "back\\slash\\", "percent%PATH%", "ünïcode", "a&b|c"];
+		const result = bootstrap(root, home, pkg, args, '{"id":"rpc","type":"get_state"}\n', { CI: "true" });
+		assert.equal(result.error, undefined);
+		assert.equal(result.status, 7, result.stderr);
+		assert.equal(result.stdout, fixtureReport(args, '{"id":"rpc","type":"get_state"}\n'));
+		assert.equal(result.stderr, "stderr-v2", "no prompt or migration instructions contaminate RPC");
+		assert.deepEqual(await ledger(root), before);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("bootstrap delegation refuses malformed pointers without side effects for every invocation kind", async (t) => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const pkg = await bootstrapFixture(root);
+		await installBundledLauncher({ home });
+		await writeFile(join(home, "gslite", "current.json"), "not json");
+		const before = await ledger(root);
+		for (const args of [["--help"], ["--version"], ["--link", "-p", "hi"], ["--mode", "rpc"], ["extensions", "list"]]) await t.test(JSON.stringify(args), () => {
+			const result = bootstrap(root, home, pkg, args);
+			assert.equal(result.error, undefined);
+			assert.equal(result.status, 1);
+			assert.equal(result.stdout, "");
+			assert.equal(result.stderr, `gslite: could not check the bundled GSLite install in ${home} (invalid bundled current pointer); nothing was installed or started\n`);
+		});
+		assert.deepEqual(await ledger(root), before);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("bootstrap delegation refuses unowned or changed dispatchers without running them", async (t) => {
+	for (const scenario of ["missing marker", "invalid marker", "changed dispatcher", "forged marker", "missing dispatcher"]) await t.test(scenario, async () => {
+		const root = await scratch();
+		try {
+			const home = await fixtureHome(root);
+			const pkg = await bootstrapFixture(root);
+			const launcher = await installBundledLauncher({ home });
+			await activateBundledVersion(home, "v2", async () => {});
+			if (scenario === "missing marker") await rm(launcher.marker);
+			if (scenario === "invalid marker") await writeFile(launcher.marker, "{}");
+			if (scenario === "changed dispatcher" || scenario === "forged marker") {
+				const foreign = 'process.stdout.write("UNTRUSTED DISPATCHER");\n';
+				await writeFile(launcher.dispatcher, foreign);
+				if (scenario === "forged marker") {
+					const marker = JSON.parse(await readFile(launcher.marker, "utf8"));
+					marker.files["gslite-dispatch.mjs"] = [sha256(foreign)];
+					await writeFile(launcher.marker, JSON.stringify(marker));
+				}
+			}
+			if (scenario === "missing dispatcher") await rm(launcher.dispatcher);
+			const before = await ledger(root);
+			const result = bootstrap(root, home, pkg, ["--version"]);
+			assert.equal(result.error, undefined);
+			assert.equal(result.status, 1);
+			assert.equal(result.stdout, "");
+			const reason = scenario.includes("marker") && scenario !== "forged marker"
+				? `launcher marker is not valid: ${launcher.marker}`
+				: `launcher dispatcher is not verified: ${launcher.dispatcher}`;
+			assert.equal(result.stderr, `gslite: could not check the bundled GSLite install in ${home} (${reason}); nothing was installed or started\n`);
+			assert.deepEqual(await ledger(root), before);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+});
+
+test("bootstrap delegation recognizes the selected entry without an environment recursion marker", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const pkg = join(home, "gslite", "versions", "v2", "payload", "node_modules", "@zhalker", "gslite");
+		await bootstrapFixture(root, pkg, "9.9.9");
+		await installBundledLauncher({ home });
+		await activateBundledVersion(home, "v2", async () => {});
+		const before = await ledger(root);
+		for (const args of [["--version"], ["--link", "--version"], ["--help"]]) {
+			const result = bootstrap(root, home, pkg, args);
+			assert.equal(result.error, undefined);
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(result.stderr, "");
+			if (args.includes("--version")) assert.equal(result.stdout, "gslite 9.9.9 (pi-rust 0.12.56)\n");
+			else assert.match(result.stdout, /^gslite 9\.9\.9 - GSLite on pi-rust/);
+		}
+		assert.deepEqual(await ledger(root), before);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("bootstrap delegation compares canonical entry identity through an invocation directory alias", async (t) => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const pkg = join(home, "gslite", "versions", "v2", "payload", "node_modules", "@zhalker", "gslite");
+		await bootstrapFixture(root, pkg, "9.9.9");
+		await installBundledLauncher({ home });
+		await activateBundledVersion(home, "v2", async () => {});
+		const alias = join(root, "selected-alias");
+		if (!await linkOrSkip(t, pkg, alias, process.platform === "win32" ? "junction" : "dir")) return;
+		const before = await ledger(root);
+		const result = bootstrap(root, home, alias, ["--version"], "", {}, ["--preserve-symlinks-main"]);
+		assert.equal(result.error, undefined);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stdout, "gslite 9.9.9 (pi-rust 0.12.56)\n");
+		assert.equal(result.stderr, "");
+		assert.deepEqual(await ledger(root), before);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("bootstrap delegation keeps no-bundle help, version and linked setup local and ignores an unowned dispatcher", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const pkg = await bootstrapFixture(root);
+		await mkdir(join(home, "bin"));
+		await writeFile(join(home, "bin", "gslite-dispatch.mjs"), 'process.stdout.write("UNTRUSTED DISPATCHER");\n');
+		const before = await ledger(root);
+		for (const args of [["--version"], ["--help"]]) {
+			const result = bootstrap(root, home, pkg, args);
+			assert.equal(result.error, undefined);
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(result.stderr, "");
+			if (args.includes("--version")) assert.equal(result.stdout, "gslite 0.1.0 (pi-rust 0.12.56)\n");
+			else assert.match(result.stdout, /^gslite 0\.1\.0 - GSLite on pi-rust/);
+		}
+		assert.deepEqual(await ledger(root), before);
+		const linked = bootstrap(root, home, pkg, ["--link", "setup"]);
+		assert.equal(linked.error, undefined);
+		assert.equal(linked.status, 0, linked.stderr);
+		assert.equal(linked.stdout, `gslite: pi-rust 0.12.56 ready at ${process.execPath}\n`);
+		assert.equal(linked.stderr, "");
+		assert.deepEqual(await readdir(join(root, "user")), [], "never creates the linked Pi home");
+		await assert.rejects(stat(join(home, "gslite", "current.json")));
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+/** Local composition using the actual installer/store APIs; no network or package manager. */
+async function fixtureComposition(pkg: string): Promise<void> {
+	await writeFile(join(pkg, "runtime", "gslite-bundled-command.mjs"), `import { installBundledLauncher } from "./gslite-bundled-launcher.mjs";
+import { activateBundledVersion } from "./gslite-bundled-store.mjs";
+export async function runBundledInstall({ home, channel }) {
+	const launcher = await installBundledLauncher({ home });
+	await activateBundledVersion(home, "v2", async () => {});
+	return { launcher, target: { channel, spec: "@zhalker/gslite@2.0.0", expectedVersion: "2.0.0" }, cleanupIssues: [], createdHome: false };
+}
+`);
+}
+
+function fixtureInstallReport(home: string, guided = false): string {
+	const binDir = join(home, "bin");
+	return bundledInstallReport({ channel: "release", spec: "@zhalker/gslite@2.0.0", version: "2.0.0", binDir,
+		launcherPath: join(binDir, process.platform === "win32" ? "gslite.cmd" : "gslite"), cleanupIssues: [], createdHome: false }, process.platform, guided)
+		.map((line) => `gslite: ${line}\n`).join("");
+}
+
+function fixtureMigrationInstructions(root: string, home: string): string {
+	const bin = join(home, "bin");
+	return process.platform === "win32"
+		? `gslite: Add the owned launcher to your user PATH, then open a new terminal (PowerShell): [Environment]::SetEnvironmentVariable('Path', '${bin};' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')\n`
+		: `gslite: Add this line to ${join(root, "user", ".profile")}, then open a new terminal: export PATH="${bin}:$PATH" # gslite bundled install\n`;
+}
+
+/** A previous generation installs and records its own differing dispatcher via its real CLI. */
+async function olderOwnedDispatcher(root: string, home: string): Promise<void> {
+	const older = await bootstrapFixture(root, "older-bootstrap");
+	const module = join(older, "runtime", "gslite-bundled-launcher.mjs");
+	const source = await readFile(module, "utf8");
+	const previous = source.replace("// Standalone: imports Node built-ins only", "// Previous release dispatcher generation.\n// Standalone: imports Node built-ins only");
+	assert.notEqual(previous, source);
+	await writeFile(module, previous);
+	await fixtureComposition(older);
+	const result = bootstrap(root, home, older, ["bundled-install"]);
+	assert.equal(result.error, undefined);
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stdout, fixtureInstallReport(home, true));
+	assert.equal(result.stderr, fixtureMigrationInstructions(root, home));
+	const dispatcher = await readFile(join(home, "bin", "gslite-dispatch.mjs"), "utf8");
+	assert.notEqual(dispatcher, bundledDispatcherSource(home));
+	assert.ok(dispatcher.includes("// Previous release dispatcher generation."));
+	const marker = JSON.parse(await readFile(join(home, "bin", ".gslite-launcher.json"), "utf8"));
+	assert.deepEqual(marker.files["gslite-dispatch.mjs"], [sha256(dispatcher)], "the real installer recorded the older bytes");
+}
+
+test("real CLI prompt treats EOF as No, including the second question after stdin has ended", async t => {
+	const root = await scratch(); t.after(() => rm(root, { recursive: true, force: true }));
+	const home = await fixtureHome(root);
+	const pkg = await bootstrapFixture(root); await fixtureComposition(pkg);
+	const preload = join(root, "tty.mjs");
+	await writeFile(preload, 'Object.defineProperty(process.stdin, "isTTY", { value: true }); Object.defineProperty(process.stderr, "isTTY", { value: true });');
+	const profile = join(root, "user", ".profile");
+	await writeFile(join(pkg, "runtime", "gslite-path-entry.mjs"), `export * from "./fixture-path-entry.mjs";
+export function planPathEntry() { return ${JSON.stringify({ kind: "profile", path: profile, line: "# fixture PATH line", create: true })}; }
+export function applyPathEntry() { throw new Error("EOF must not change PATH"); }
+`);
+	await writeFile(join(pkg, "runtime", "gslite-global-removal.mjs"), `export * from "./fixture-global-removal.mjs";
+export async function ownerOfPackageRoot() { return ${JSON.stringify({ status: "found", owner: "npm", packageRoot: pkg })}; }
+export async function removeGlobalGslite() { throw new Error("EOF must not remove anything"); }
+`);
+	const result = bootstrap(root, home, pkg, ["bundled-install"], "", {}, ["--import", pathToFileURL(preload).href]);
+	assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stdout, fixtureInstallReport(home, true));
+	assert.equal(result.stderr, "gslite: Complete the migration to the verified bundled GSLite launcher\n"
+		+ `Add ${join(home, "bin")} to your PATH (${profile})? [y/N] \n`
+		+ `gslite: Add this line to ${profile}, then open a new terminal: # fixture PATH line\n`);
+	assert.equal(await readFile(join(home, "gslite", "migration.json"), "utf8"), '{"schema":"gslite.migration/v1","removalDeclined":true}\n');
+	await assert.rejects(lstat(profile));
+});
+
+test("bundled-install repairs only a missing owned dispatcher after selection", async t => {
+	for (const scenario of ["missing", "foreign", "invalid marker"]) await t.test(scenario, async () => {
+		const root = await scratch(); t.after(() => rm(root, { recursive: true, force: true }));
+		const home = await fixtureHome(root), pkg = await bootstrapFixture(root);
+		await fixtureComposition(pkg);
+		const launcher = await installBundledLauncher({ home });
+		await activateBundledVersion(home, "v2", async () => {});
+		if (scenario === "foreign") await writeFile(launcher.dispatcher, "throw new Error('must not execute');\n");
+		else await rm(launcher.dispatcher);
+		if (scenario === "invalid marker") await writeFile(launcher.marker, "{}");
+		const before = await ledger(root);
+		const result = bootstrap(root, home, pkg, ["bundled-install"]);
+		assert.equal(result.error, undefined);
+		assert.equal(result.status, scenario === "missing" ? 0 : 1, result.stderr);
+		if (scenario === "missing") {
+			assert.equal(result.stdout, fixtureInstallReport(home, true));
+			assert.equal(result.stderr, fixtureMigrationInstructions(root, home));
+			assert.equal(await readFile(launcher.dispatcher, "utf8"), bundledDispatcherSource(home));
+			assert.equal(await verifyBundledDispatcher(home), launcher.dispatcher);
+		} else {
+			assert.equal(result.stdout, "");
+			assert.match(result.stderr, /nothing was installed or started/);
+			assert.deepEqual(await ledger(root), before);
+		}
+	});
+});
+
+test("real CLI prompt read error reaches migration failure handling without storing decline", async t => {
+	const root = await scratch(); t.after(() => rm(root, { recursive: true, force: true }));
+	const home = await fixtureHome(root), pkg = await bootstrapFixture(root); await fixtureComposition(pkg);
+	const preload = join(root, "read-error.mjs");
+	await writeFile(preload, `import { syncBuiltinESMExports } from 'node:module';
+import readline from 'node:readline';
+const createInterface = readline.createInterface;
+Object.defineProperty(process.stdin, 'isTTY', { value: true });
+Object.defineProperty(process.stderr, 'isTTY', { value: true });
+readline.createInterface = (...args) => { const line = createInterface(...args); queueMicrotask(() => line.emit('error', new Error('fixture read failure'))); return line; };
+syncBuiltinESMExports();`);
+	const profile = join(root, "user", ".profile");
+	await writeFile(join(pkg, "runtime", "gslite-path-entry.mjs"), `export * from './fixture-path-entry.mjs';
+export function planPathEntry() { return ${JSON.stringify({ kind: "profile", path: profile, line: "# fixture PATH line", create: true })}; }
+export function applyPathEntry() { throw new Error('must not write'); }`);
+	const result = bootstrap(root, home, pkg, ["bundled-install"], "", {}, ["--import", pathToFileURL(preload).href]);
+	assert.equal(result.error, undefined);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, fixtureInstallReport(home, true));
+	assert.equal(result.stderr, "gslite: Complete the migration to the verified bundled GSLite launcher\n"
+		+ `Add ${join(home, "bin")} to your PATH (${profile})? [y/N] `
+		+ "gslite: Migration was not completed: fixture read failure; the bundled launcher stays installed. The old global installation was not removed\n");
+	await assert.rejects(lstat(profile));
+	await assert.rejects(lstat(join(home, "gslite", "migration.json")));
+});
+
+test("bootstrap compatibility delegates RPC through an owned older dispatcher without changing streams", async () => {
+	const root = await scratch();
+	try {
+		const home = await fixtureHome(root);
+		const pkg = await bootstrapFixture(root);
+		await olderOwnedDispatcher(root, home);
+		const before = await ledger(root);
+		const args = ["--exit", "7", "--mode", "rpc", "with space", "", "quote\"d", "back\\slash\\", "percent%PATH%", "ünïcode", "a&b|c", "--help"];
+		const input = '{"id":"probe","type":"get_state"}\n';
+		const result = bootstrap(root, home, pkg, args, input, { CI: "true" });
+		assert.equal(result.error, undefined);
+		assert.equal(result.status, 7, result.stderr);
+		assert.equal(result.stdout, fixtureReport(args, input));
+		assert.equal(result.stderr, "stderr-v2");
+		assert.deepEqual(await ledger(root), before, "compatibility routing is read-only");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("bootstrap compatibility lets upgrade and bundled-install recover an owned older dispatcher", async (t) => {
+	for (const command of ["upgrade", "bundled-install"]) await t.test(command, async () => {
+		const root = await scratch();
+		try {
+			const home = await fixtureHome(root);
+			const pkg = await bootstrapFixture(root);
+			const selected = join(home, "gslite", "versions", "v2", "payload", "node_modules", "@zhalker", "gslite");
+			await bootstrapFixture(root, selected, "2.0.0");
+			await fixtureComposition(selected);
+			await olderOwnedDispatcher(root, home);
+			const userBefore = await ledger(join(root, "user"));
+			const result = bootstrap(root, home, pkg, [command], "", { CI: "true" });
+			assert.equal(result.error, undefined);
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(result.stdout, fixtureInstallReport(home, command === "bundled-install"));
+			assert.equal(result.stderr, command === "bundled-install" ? fixtureMigrationInstructions(root, home) : "");
+			assert.equal(await readFile(join(home, "bin", "gslite-dispatch.mjs"), "utf8"), bundledDispatcherSource(home));
+			assert.deepEqual(await ledger(join(root, "user")), userBefore);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+});
+
+test("bootstrap compatibility never executes differing stored dispatcher code and still requires its recorded digest", async (t) => {
+	for (const recorded of [true, false]) await t.test(recorded ? "recorded differing bytes" : "digest mismatch", async () => {
+		const root = await scratch();
+		try {
+			const home = await fixtureHome(root);
+			const pkg = await bootstrapFixture(root);
+			const launcher = await installBundledLauncher({ home });
+			await activateBundledVersion(home, "v2", async () => {});
+			const header = bundledDispatcherSource(home).split("\n")[0] + "\n";
+			const foreign = header + 'process.stdout.write("UNTRUSTED DISPATCHER CODE"); process.exitCode = 23;\n';
+			await writeFile(launcher.dispatcher, foreign);
+			if (recorded) {
+				const marker = JSON.parse(await readFile(launcher.marker, "utf8"));
+				marker.files["gslite-dispatch.mjs"] = [sha256(foreign)];
+				await writeFile(launcher.marker, JSON.stringify(marker));
+			}
+			const before = await ledger(root);
+			const args = ["--mode", "rpc"];
+			const input = '{"type":"get_state"}\n';
+			const result = bootstrap(root, home, pkg, args, input, { CI: "true" });
+			assert.equal(result.error, undefined);
+			assert.equal(result.status, recorded ? 0 : 1, result.stderr);
+			assert.equal(result.stdout, recorded ? fixtureReport(args, input) : "");
+			assert.equal(result.stderr, recorded ? "stderr-v2" : `gslite: could not check the bundled GSLite install in ${home} (launcher dispatcher is not verified: ${launcher.dispatcher}); nothing was installed or started\n`);
+			assert.deepEqual(await ledger(root), before);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+});
+
+test("bootstrap selection changes during entry startup fail closed after one selected launch", async (t) => {
+	for (const generation of ["current", "older"]) await t.test(generation, async () => {
+		const root = await scratch();
+		try {
+			const home = await fixtureHome(root);
+			const pkg = await bootstrapFixture(root);
+			const entries: Record<string, string> = {};
+			for (const id of ["v1", "v2"]) {
+				const selected = join(home, "gslite", "versions", id, "payload", "node_modules", "@zhalker", "gslite");
+				await bootstrapFixture(root, selected, id === "v1" ? "1.0.0" : "2.0.0");
+				entries[id] = join(selected, "bin", "gslite.mjs");
+			}
+			if (generation === "older") await olderOwnedDispatcher(root, home);
+			else await installBundledLauncher({ home });
+			await activateBundledVersion(home, "v1", async () => {});
+			const trace = join(root, "launches.json");
+			const pointer = join(home, "gslite", "current.json");
+			const hook = join(root, "switch-selection.mjs");
+			// Mutate exactly at spawn(entry), after the dispatcher's selection/checks.
+			// The fixture budget stops the old recursive behavior deterministically;
+			// even a RED run cannot leave an unbounded descendant process tree.
+			await writeFile(hook, `import childProcess from "node:child_process";
+	import { existsSync, readFileSync, writeFileSync } from "node:fs";
+	import { syncBuiltinESMExports } from "node:module";
+	const entries = ${JSON.stringify(entries)};
+	const trace = ${JSON.stringify(trace)};
+	const pointer = ${JSON.stringify(pointer)};
+	const original = childProcess.spawn;
+	childProcess.spawn = function(command, args, options) {
+		const id = Object.keys(entries).find((key) => entries[key] === args?.[0]);
+		if (command === process.execPath && id) {
+			const launches = existsSync(trace) ? JSON.parse(readFileSync(trace, "utf8")) : [];
+			launches.push(id);
+			writeFileSync(trace, JSON.stringify(launches));
+			if (launches.length > 3) throw new Error("fixture selected-launch budget exceeded");
+			writeFileSync(pointer, JSON.stringify({ schema: "gslite.bundled-current/v1", version: id === "v1" ? "v2" : "v1" }) + "\\n");
+		}
+		return original.call(this, command, args, options);
+	};
+	syncBuiltinESMExports();
+	`);
+			const before = await ledger(root);
+			const result = bootstrap(root, home, pkg, ["--mode", "rpc"], '{"type":"get_state"}\n', { CI: "true", NODE_OPTIONS: `--import=${pathToFileURL(hook).href}` });
+			assert.equal(result.error, undefined);
+			assert.equal(result.status, 1, result.stderr);
+			assert.deepEqual(JSON.parse(await readFile(trace, "utf8")), ["v1"], result.stderr);
+			assert.equal(result.stdout, "");
+			assert.equal(result.stderr, `gslite: could not check the bundled GSLite install in ${home} (the bundled GSLite selection changed before startup; retry gslite); nothing was installed or started\n`);
+			const after = await ledger(root);
+			delete after["launches.json"];
+			after[join("home", "gslite", "current.json")] = before[join("home", "gslite", "current.json")];
+			assert.deepEqual(after, before, "only the test hook changed its pointer and trace");
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+});
+
+test("bootstrap runtime mirrors match their TypeScript sources", async () => {
+	for (const name of ["gslite-launcher", "gslite-bundled-launcher"]) {
+		const source = await readFile(join(REPOSITORY, "lib", `${name}.ts`), "utf8");
+		const expected = "// Generated by scripts/build-runtime-modules.mjs. Do not edit.\n" + stripTypeScriptTypes(source, { mode: "strip" })
+			.replace(/\.ts(["'])/g, ".mjs$1")
+			.replace(/[ \t]+$/gm, "")
+			.replace(/\s+$/u, "") + "\n";
+		assert.equal(await readFile(join(REPOSITORY, "runtime", `${name}.mjs`), "utf8"), expected, name);
 	}
 });
 
@@ -418,7 +1018,10 @@ test("the dispatcher is standalone: Node built-ins only, no repository path, run
 	try {
 		const home = await fixtureHome(root);
 		const source = bundledDispatcherSource(home);
-		const specifiers = [...source.matchAll(/\bfrom\s+(["'])([^"']+)\1|\bimport\s*\(\s*(["'])([^"']+)\3/g)].map((match) => match[2] ?? match[4]);
+		// The optional owned-evidence prelude dynamically imports ONLY the selected
+		// confined entry in a separate Node child; dispatcher imports stay built-in.
+		assert.ok(source.includes("JSON.stringify(pathToFileURL(entry).href)"));
+		const specifiers = [...source.matchAll(/^import .*?from\s+(["'])([^"']+)\1/gm)].map(match => match[2]);
 		assert.ok(specifiers.length > 0);
 		for (const specifier of specifiers) assert.match(specifier, /^node:/);
 		assert.doesNotMatch(source, /\brequire\s*\(/);
@@ -648,7 +1251,7 @@ test("the Windows wrapper returns the child exit code without expanding a litera
 	const wrapper = windowsWrapperSource();
 	assert.ok(!wrapper.includes("%ERRORLEVEL%"), "the wrapper must not expand a literal ERRORLEVEL environment variable");
 	assert.match(wrapper, /EXIT \/B\r\n$/);
-	assert.match(wrapper, /node "%~dp0gslite-dispatch\.mjs" %\*/);
+	assert.match(wrapper, /node "%~dp0gslite-dispatch\.mjs" --gslite-owned-launcher-v1 %\*/);
 });
 
 test("an unchanged POSIX wrapper that lost its execute bit is repaired, not silently accepted", { skip: process.platform === "win32" ? "POSIX modes only" : false }, async () => {
