@@ -173,6 +173,40 @@ for (const owner of [npm, { status: "absent" } as const, { status: "unverified",
 	assert.equal(await f.run({ kind: "owned-run", ownedLauncher: true }), true); assert.deepEqual(f.questions, []);
 });
 
+const winPnpmRoot = "C:\\Users\\Tony\\AppData\\Local\\pnpm\\global\\5\\node_modules\\@zhalker\\gslite";
+for (const answer of ["no", "yes"]) test(`Windows case-equivalent pending pnpm root still offers deferred removal, answer ${answer}`, async () => {
+	const pending = { pendingRemoval: { owner: "pnpm", packageRoot: winPnpmRoot.toLowerCase() } } as const;
+	const f = fixture({ owner: { ...pnpm, packageRoot: winPnpmRoot } as unknown as typeof pnpm, state: pending, answers: [answer] });
+	f.deps.platform = "win32";
+	const expected: unknown[] = [];
+	const remove = f.deps.removeGlobalGslite;
+	f.deps.removeGlobalGslite = async input => { expected.push(input.expected); return remove(input); };
+	assert.equal(await f.run({ kind: "owned-run", ownedLauncher: true }), true);
+	assert.deepEqual(f.questions, [globalRemovalQuestion("pnpm")]);
+	if (answer === "no") {
+		assert.deepEqual(f.calls, ["read-state", "verify", "locate", "write-state"]);
+		assert.deepEqual(f.state(), { removalDeclined: true });
+		assert.deepEqual(f.stderr, []);
+	} else {
+		// The rediscovered identity, not the persisted text, reaches the primitive that re-verifies ownership.
+		assert.deepEqual(expected, [{ owner: "pnpm", packageRoot: winPnpmRoot }]);
+		assert.deepEqual(f.state(), {});
+	}
+});
+
+for (const item of [
+	{ platform: "linux", pending: "/pnpm/GSLite", found: "/pnpm/gslite" },
+	{ platform: "win32", pending: winPnpmRoot.toLowerCase(), found: winPnpmRoot.replace("gslite", "gslite-other") },
+]) test(`deferred pending root must be the same path on ${item.platform}: ${item.pending} vs ${item.found}`, async () => {
+	const pending = { pendingRemoval: { owner: "pnpm", packageRoot: item.pending } } as const;
+	const f = fixture({ owner: { ...pnpm, packageRoot: item.found } as unknown as typeof pnpm, state: pending, answers: ["yes"] });
+	f.deps.platform = item.platform;
+	assert.equal(await f.run({ kind: "owned-run", ownedLauncher: true }), true);
+	assert.deepEqual(f.questions, []);
+	assert.deepEqual(f.calls, ["read-state", "verify", "locate"]);
+	assert.deepEqual(f.state(), pending);
+});
+
 test("non-interactive deferred run does not even read state", async () => {
 	const f = fixture({ tty: false, state: { pendingRemoval: pnpm } });
 	assert.equal(await f.run({ kind: "owned-run", ownedLauncher: true }), true);

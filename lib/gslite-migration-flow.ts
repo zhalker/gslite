@@ -74,6 +74,12 @@ function binOnPath(input: MigrationFlowInput, deps: MigrationFlowDeps): boolean 
 	return (key ? deps.env[key] ?? "" : "").split(windows ? ";" : ":").some(entry => normalize(entry) === normalize(input.binDir));
 }
 
+/** Same path identity as gslite-global-removal's samePath (resolved; case-insensitive only on win32). */
+function samePath(a: string, b: string, platform: string): boolean {
+	const flavor = platform === "win32" ? path.win32 : path.posix;
+	return platform === "win32" ? flavor.resolve(a).toLowerCase() === flavor.resolve(b).toLowerCase() : flavor.resolve(a) === flavor.resolve(b);
+}
+
 /** The installer/verifier and all OS boundaries are injected. No import-time work.
  * false is a migration failure, not a session failure: first-run callers still
  * hand off; explicit bundled-install reports exit 1. applyPathEntry owns receipt
@@ -113,7 +119,7 @@ export async function runMigrationFlow(input: MigrationFlowInput, deps: Migratio
 			if (pending?.owner !== "pnpm") return true;
 			await input.verifyLauncher();
 			const found = await deps.locateGlobalGslite(deps);
-			if (found.status !== "found" || found.owner !== "pnpm" || found.packageRoot !== pending.packageRoot) return true;
+			if (found.status !== "found" || found.owner !== "pnpm" || !samePath(found.packageRoot, pending.packageRoot, deps.platform)) return true;
 			return await askRemoval({ owner: found.owner, packageRoot: found.packageRoot });
 		}
 		await input.verifyLauncher();
