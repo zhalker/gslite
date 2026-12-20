@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import nodePath from "node:path";
 import {
 	GSLITE_PACKAGE_NAME, installOwner, pnpmHomeDir, writeFileAtomic,
@@ -14,8 +14,9 @@ export interface GlobalRemovalFs {
 	realpath(path: string): string;
 	lstat(path: string): { isDirectory(): boolean; isSymbolicLink(): boolean };
 	readdir?(path: string): string[];
+	readlink?(path: string): string;
 }
-const nativeFs: GlobalRemovalFs = { realpath: realpathSync.native, lstat: lstatSync, readdir: readdirSync };
+const nativeFs: GlobalRemovalFs = { realpath: realpathSync.native, lstat: lstatSync, readdir: readdirSync, readlink: readlinkSync };
 
 export interface GlobalRemovalOptions {
 	platform: string;
@@ -54,6 +55,76 @@ function managerOptions(options: GlobalRemovalOptions, timeoutMs: number): Upgra
 	return { cwd: options.scratch, env: options.env, timeoutMs, shell: options.platform === "win32" };
 }
 
+/** pnpm 11 ownership proof, shared by discovery and the removal-time locate.
+ * G must be a real global-version directory strictly inside real PNPM_HOME.
+ * I must be a direct non-link child of G, or a hash link with exactly one hop
+ * to such a child. E = I/node_modules/@zhalker/gslite must itself be a link
+ * into I/node_modules/.pnpm. All directories from I to E's parent, its link
+ * target and its real target must be non-links: containment alone is not proof.
+ * Return canonical entries so aliases of one install do not create ambiguity;
+ * distinct real installs remain distinct. Any malformed shape throws closed.
+ */
+function pnpm11OwnedEntries(options: GlobalRemovalOptions, root: string): Map<string, string> {
+	const path = pathFor(options.platform), fs = options.fs ?? nativeFs;
+	if (!fs.readdir || !fs.readlink) throw new Error("pnpm 11 global links cannot be inspected");
+	const fail = (): never => { throw new Error("pnpm 11 global install does not satisfy the owned directory/link layout"); };
+	const inside = (parent: string, child: string): boolean => {
+		const relative = path.relative(parent, child);
+		return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+	};
+	const directory = (file: string): void => {
+		const stat = fs.lstat(file);
+		if (!stat.isDirectory() || stat.isSymbolicLink()) fail();
+	};
+	const home = fs.realpath(pnpmHomeDir(options.env, options.homeDir, options.platform));
+	directory(home);
+	directory(root);
+	if (!inside(home, root)) fail();
+	const entries = new Map<string, string>();
+	for (const name of fs.readdir(root)) {
+		if (name === "." || name === ".." || /[/\\\0]/.test(name)) fail();
+		const isolated = path.join(root, name), stat = fs.lstat(isolated);
+		if (!stat.isDirectory() && !stat.isSymbolicLink()) continue;
+		let install = isolated;
+		if (stat.isSymbolicLink()) {
+			if (!/^[a-f0-9]{64}$/i.test(name)) fail();
+			// readlink, not realpath alone: an alias -> alias -> dir chain
+			// otherwise loses the forbidden intermediate hop.
+			install = path.resolve(root, fs.readlink(isolated));
+			if (!samePath(path.dirname(install), root, options.platform)) fail();
+			directory(install);
+		}
+		const realInstall = fs.realpath(isolated);
+		if (!samePath(install, realInstall, options.platform) || !samePath(path.dirname(realInstall), root, options.platform)) fail();
+		directory(realInstall);
+		const entry = path.join(realInstall, "node_modules", ...GSLITE_PACKAGE_NAME.split("/"));
+		let entryStat: ReturnType<GlobalRemovalFs["lstat"]>;
+		try { entryStat = fs.lstat(entry); } catch (error) {
+			if (missing(error)) continue;
+			throw error;
+		}
+		if (!entryStat.isSymbolicLink()) fail();
+		const store = path.join(realInstall, "node_modules", ".pnpm");
+		const target = path.resolve(path.dirname(entry), fs.readlink(entry));
+		const packageRoot = fs.realpath(entry);
+		if (!inside(store, target) || !inside(store, packageRoot)) fail();
+		const realDirectoriesTo = (end: string): void => {
+			if (!inside(realInstall, end)) fail();
+			let current = realInstall;
+			for (const part of path.relative(realInstall, end).split(path.sep)) {
+				current = path.join(current, part);
+				directory(current);
+			}
+		};
+		realDirectoriesTo(path.dirname(entry));
+		realDirectoriesTo(target);
+		realDirectoriesTo(packageRoot);
+		if (!samePath(target, packageRoot, options.platform)) fail();
+		entries.set(entry, packageRoot);
+	}
+	return entries;
+}
+
 async function locate(options: GlobalRemovalOptions): Promise<Located> {
 	const path = pathFor(options.platform), fs = options.fs ?? nativeFs;
 	const unverified = (reason: string): Located => ({ location: { status: "unverified", reason } });
@@ -85,21 +156,9 @@ async function locate(options: GlobalRemovalOptions): Promise<Located> {
 			}
 			if (probe.owner === "npm") npmRoot = root;
 			const entries = new Set([path.join(root, ...GSLITE_PACKAGE_NAME.split("/"))]);
-			// pnpm 11: a sha256-named junction points to the plain install
-			// directory beside it. Resolve that directory BEFORE constructing its
-			// entry/store paths; aliases of one install must not count twice.
-			const pnpm11 = probe.owner === "pnpm" && path.basename(root) === "v11" && path.basename(path.dirname(root)) === "global";
-			if (pnpm11) {
-				if (!fs.readdir) return unverified("pnpm 11 global root cannot be inspected");
-				for (const name of fs.readdir(root)) {
-					if (name === "." || name === ".." || /[/\\\0]/.test(name)) continue;
-					const isolated = path.join(root, name);
-					const stat = fs.lstat(isolated);
-					if (!stat.isDirectory() && !stat.isSymbolicLink()) continue;
-					const install = fs.realpath(isolated);
-					if (fs.lstat(install).isDirectory()) entries.add(path.join(install, "node_modules", ...GSLITE_PACKAGE_NAME.split("/")));
-				}
-			}
+			const pnpm11 = probe.owner === "pnpm" && [probe.root, root].some(value => path.basename(value) === "v11" && path.basename(path.dirname(value)) === "global");
+			const ownedEntries = pnpm11 ? pnpm11OwnedEntries(options, root) : undefined;
+			for (const entry of ownedEntries?.keys() ?? []) entries.add(entry);
 			for (const entry of entries) {
 				let stat: ReturnType<GlobalRemovalFs["lstat"]>;
 				try { stat = fs.lstat(entry); } catch (error) {
@@ -108,14 +167,16 @@ async function locate(options: GlobalRemovalOptions): Promise<Located> {
 				}
 				const packageRoot = fs.realpath(entry); // Broken links fail closed.
 				if (!fs.lstat(packageRoot).isDirectory()) return unverified(`${probe.owner} global package is not a directory`);
-				if (probe.owner === "pnpm") {
+				if (ownedEntries) {
+					const ownedRoot = ownedEntries.get(entry);
+					if (!ownedRoot || !samePath(ownedRoot, packageRoot, options.platform)) return unverified("pnpm 11 global entry is not in a verified isolated install");
+				} else if (probe.owner === "pnpm") {
 					// PNPM_HOME also contains unrelated checkouts and other global
 					// installs. A linked entry must resolve into THIS install's store,
 					// not a sibling hash/version (nor an externally linked .pnpm).
 					const store = path.join(path.dirname(path.dirname(entry)), ".pnpm");
 					const relative = path.relative(store, packageRoot);
 					const inStore = relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-					if (pnpm11 && !stat.isSymbolicLink()) return unverified("pnpm 11 global @zhalker/gslite entry is not a link");
 					const direct = !stat.isSymbolicLink() && stat.isDirectory() && samePath(packageRoot, entry, options.platform);
 					if (!direct && !inStore) return unverified("pnpm global @zhalker/gslite resolves outside this global install's virtual store");
 				}

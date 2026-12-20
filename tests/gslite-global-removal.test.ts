@@ -413,6 +413,87 @@ test("pnpm 11 discovery still rejects an isolated link outside PNPM_HOME", async
 	assert.ok(f.calls.every(call => call.args[0] === "root"));
 });
 
+test("pnpm 11 refuses a hash junction to a foreign install", async t => {
+	const f = fixture(t);
+	const root = f.dir("pnpm", "global", "v11");
+	const checkout = f.dir("pnpm", "checkout");
+	const scope = f.dir("pnpm", "checkout", "node_modules", "@zhalker");
+	const pkg = f.dir("pnpm", "checkout", "node_modules", ".pnpm", "item", "node_modules", "@zhalker", "gslite");
+	const kind = process.platform === "win32" ? "junction" : "dir";
+	symlinkSync(pkg, path.join(scope, "gslite"), kind);
+	symlinkSync(checkout, path.join(root, "a".repeat(64)), kind);
+	f.setHandler(command => command === "pnpm" ? { stdout: root } : undefined);
+	assert.notEqual((await removal.locateGlobalGslite(f.options)).status, "found");
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: pkg } });
+	assert.equal(result.status, "refused");
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+});
+
+for (const mode of ["outside-home", "grandchild", "alias-chain"] as const) test(`pnpm 11 refuses install alias ${mode}`, async t => {
+	const f = fixture(t), root = f.dir("pnpm", "global", "v11");
+	const parts = mode === "outside-home" ? ["checkout"] : ["pnpm", "global", "v11", "container", "nested-install"];
+	const install = f.dir(...parts);
+	const scope = f.dir(...parts, "node_modules", "@zhalker");
+	const packageRoot = f.dir(...parts, "node_modules", ".pnpm", "item", "node_modules", "@zhalker", "gslite");
+	const kind = process.platform === "win32" ? "junction" : "dir";
+	symlinkSync(packageRoot, path.join(scope, "gslite"), kind);
+	let target = install;
+	if (mode === "alias-chain") {
+		// Use a valid direct install as the ultimate target, so only the extra
+		// link hop makes this invalid (not grandchild/outside containment).
+		const direct = pnpm11Install(f);
+		target = direct.alias;
+	}
+	symlinkSync(target, path.join(root, "c".repeat(64)), kind);
+	f.setHandler(command => command === "pnpm" ? { stdout: root } : undefined);
+	assert.equal((await removal.locateGlobalGslite(f.options)).status, "unverified");
+	const expectedRoot = mode === "alias-chain" ? realpathSync.native(path.join(target, "node_modules", "@zhalker", "gslite")) : packageRoot;
+	assert.equal((await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: expectedRoot } })).status, "refused");
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+	assert.ok(lstatSync(packageRoot).isDirectory());
+});
+
+for (const mode of ["node_modules", "store-intermediate", "entry-scope"] as const) test(`pnpm 11 refuses linked ${mode}, including on the removal recheck`, async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot };
+	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", ...expected });
+	let linked: string, target: string;
+	if (mode === "node_modules") {
+		linked = path.join(first.install, "node_modules");
+		target = path.join(first.install, "modules");
+	} else if (mode === "store-intermediate") {
+		linked = path.join(first.store, "@zhalker+gslite@github+fixture");
+		target = path.join(first.store, "real-item");
+	} else {
+		linked = path.dirname(first.entry);
+		target = path.join(first.install, "node_modules", "real-scope");
+	}
+	renameSync(linked, target);
+	symlinkSync(target, linked, first.linkType);
+	const resolved = realpathSync.native(first.entry);
+	assert.equal((await removal.locateGlobalGslite(f.options)).status, "unverified");
+	assert.equal((await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: resolved } })).status, "refused");
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+	assert.ok(lstatSync(resolved).isDirectory());
+});
+
+test("pnpm 11 direct non-link install without a hash alias stays found", async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	renameSync(first.alias, path.join(f.temp, "unused-alias"));
+	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", owner: "pnpm", packageRoot: first.packageRoot });
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+});
+
+test("pnpm 11 version root must resolve inside PNPM_HOME", async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	const foreignHome = f.dir("foreign-home");
+	const options = { ...f.options, env: { ...f.options.env, PNPM_HOME: foreignHome } };
+	assert.equal((await removal.locateGlobalGslite(options)).status, "unverified");
+	assert.equal((await removal.removeGlobalGslite({ ...options, expected: { owner: "pnpm", packageRoot: first.packageRoot } })).status, "refused");
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+	assert.ok(lstatSync(first.packageRoot).isDirectory());
+});
+
 test("atomic state publication uses one complete schema-bearing write", (t) => {
 	const f = fixture(t), writes: [string, string][] = [];
 	const fs = { readFile: () => "", writeFileAtomic: (file: string, text: string) => { writes.push([file, text]); } };
