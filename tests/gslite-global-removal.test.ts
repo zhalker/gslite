@@ -500,3 +500,29 @@ test("atomic state publication uses one complete schema-bearing write", (t) => {
 	assert.deepEqual(removal.writeMigrationState(f.options.homeDir, { removalDeclined: true }, fs), { status: "written" });
 	assert.deepEqual(writes, [[path.join(f.options.homeDir, "gslite", "migration.json"), '{"schema":"gslite.migration/v1","removalDeclined":true}\n']]);
 });
+
+test("Windows v11 root casing cannot bypass the pnpm 11 ownership proof", { skip: process.platform !== "win32" && "case-insensitive spelling only applies to Windows" }, async t => {
+	const f = fixture(t);
+	const root = f.dir("pnpm", "GLOBAL", "V11");
+	const entry = f.dir("pnpm", "GLOBAL", "V11", "@zhalker", "gslite");
+	f.setHandler(command => command === "pnpm" ? { stdout: root } : undefined);
+	assert.notEqual((await removal.locateGlobalGslite(f.options)).status, "found");
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: entry } });
+	assert.equal(result.status, "refused");
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+});
+
+test("Windows: a valid pnpm 11 layout under GLOBAL\\V11 is still found", { skip: process.platform !== "win32" && "case-insensitive spelling only applies to Windows" }, async t => {
+	const f = fixture(t);
+	const parts = ["pnpm", "GLOBAL", "V11", "1234-0123456789abcdef-0"];
+	const root = f.dir("pnpm", "GLOBAL", "V11");
+	const install = f.dir(...parts);
+	const parent = f.dir(...parts, "node_modules", "@zhalker");
+	const packageRoot = f.dir(...parts, "node_modules", ".pnpm", "@zhalker+gslite@github+fixture", "node_modules", "@zhalker", "gslite");
+	symlinkSync(install, path.join(root, "a".repeat(64)), "junction");
+	symlinkSync(packageRoot, path.join(parent, "gslite"), "junction");
+	f.setHandler(command => command === "pnpm" ? { stdout: root + "\n" } : undefined);
+	const location = await removal.locateGlobalGslite(f.options);
+	assert.equal(location.status, "found");
+	assert.ok(location.status === "found" && location.owner === "pnpm" && location.packageRoot.toLowerCase() === packageRoot.toLowerCase());
+});

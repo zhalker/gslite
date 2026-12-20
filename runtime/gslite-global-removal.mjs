@@ -157,7 +157,10 @@ async function locate(options                      )                   {
 			}
 			if (probe.owner === "npm") npmRoot = root;
 			const entries = new Set([path.join(root, ...GSLITE_PACKAGE_NAME.split("/"))]);
-			const pnpm11 = probe.owner === "pnpm" && [probe.root, root].some(value => path.basename(value) === "v11" && path.basename(path.dirname(value)) === "global");
+			// Windows paths are case-insensitive: GLOBAL\V11 is the same directory and
+			// must not skip the pnpm 11 ownership proof.
+			const named = (value        , name        ) => options.platform === "win32" ? value.toLowerCase() === name : value === name;
+			const pnpm11 = probe.owner === "pnpm" && [probe.root, root].some(value => named(path.basename(value), "v11") && named(path.basename(path.dirname(value)), "global"));
 			const ownedEntries = pnpm11 ? pnpm11OwnedEntries(options, root) : undefined;
 			for (const entry of ownedEntries?.keys() ?? []) entries.add(entry);
 			for (const entry of entries) {
