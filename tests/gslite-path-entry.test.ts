@@ -395,6 +395,31 @@ for (const receiptFails of [false, true]) test(`legacy profile bytes survive rol
 	assert.equal(fs.existsSync(f.receiptPath), !receiptFails);
 });
 
+for (const original of ["original", "x".repeat(80) + "original", Buffer.from([35, 0xe9, 0xff, 13])]) test(`rollback removes only its separator after a user prepends a line (${Buffer.byteLength(original)} original bytes)`, t => {
+	const f = fixture(t), target = path.join(f.home, ".bashrc");
+	const bytes = Buffer.from(original);
+	fs.writeFileSync(target, bytes);
+	const plan = profilePlan(f.input);
+	changed(applyPathEntry(plan, { home: f.home }));
+	const receipt = JSON.parse(fs.readFileSync(f.receiptPath, "utf8"));
+	const prefix = Buffer.from("prefix\n");
+	fs.writeFileSync(target, Buffer.concat([prefix, fs.readFileSync(target)]));
+	assert.deepEqual(revertPathEntry(receipt, {}), { status: "removed" });
+	assert.deepEqual(fs.readFileSync(target), Buffer.concat([prefix, bytes]));
+});
+
+test("legacy separator receipts without tail context keep conservative prefix matching", t => {
+	const f = fixture(t), target = path.join(f.home, ".bashrc");
+	fs.writeFileSync(target, "original");
+	const plan = profilePlan(f.input);
+	const { receipt } = changed(applyPathEntry(plan, { home: f.home }));
+	const legacy = JSON.parse(JSON.stringify(receipt));
+	delete legacy.tail;
+	fs.writeFileSync(target, `prefix\noriginal\n${plan.line}\n`);
+	assert.deepEqual(revertPathEntry(legacy, {}), { status: "removed" });
+	assert.equal(fs.readFileSync(target, "utf8"), "prefix\noriginal\n");
+});
+
 test("rollback preserves an inserted line's newline when original had no newline", t => {
 	const f = fixture(t), target = path.join(f.home, ".bashrc");
 	fs.writeFileSync(target, "first");

@@ -98,12 +98,23 @@ async function locate(options                      )                   {
 				}
 			}
 			for (const entry of entries) {
-				try { fs.lstat(entry); } catch (error) {
+				let stat                                      ;
+				try { stat = fs.lstat(entry); } catch (error) {
 					if (missing(error)) continue;
 					throw error;
 				}
 				const packageRoot = fs.realpath(entry); // Broken links fail closed.
 				if (!fs.lstat(packageRoot).isDirectory()) return unverified(`${probe.owner} global package is not a directory`);
+				if (probe.owner === "pnpm") {
+					// PNPM_HOME also contains unrelated checkouts and other global
+					// installs. A linked entry must resolve into THIS install's store,
+					// not a sibling hash/version (nor an externally linked .pnpm).
+					const store = path.join(path.dirname(path.dirname(entry)), ".pnpm");
+					const relative = path.relative(store, packageRoot);
+					const inStore = relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+					const direct = !stat.isSymbolicLink() && stat.isDirectory() && samePath(packageRoot, entry, options.platform);
+					if (!direct && !inStore) return unverified("pnpm global @zhalker/gslite resolves outside this global install's virtual store");
+				}
 				candidates.push({ owner: probe.owner, root, entry, packageRoot });
 			}
 		}

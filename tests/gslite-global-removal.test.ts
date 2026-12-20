@@ -214,7 +214,8 @@ test("malformed/unreadable migration state is reported as absent data without th
 for (const platform of ["win32", "linux"] as const) test(`${platform}: injected filesystem proves pnpm symlink ownership and manager shell convention`, async () => {
 	const p = platform === "win32" ? path.win32 : path.posix;
 	const base = platform === "win32" ? "C:\\isolated" : "/isolated";
-	const npmRoot = p.join(base, "npm"), pnpmRoot = p.join(base, "pnpm-root"), pnpmHome = p.join(base, "pnpm-home"), realHome = p.join(base, "real-home"), packageRoot = p.join(realHome, "store", "gslite");
+	const npmRoot = p.join(base, "npm"), pnpmHome = p.join(base, "pnpm-home"), realHome = p.join(base, "real-home");
+	const pnpmRoot = p.join(realHome, "global", "node_modules"), packageRoot = p.join(pnpmRoot, ".pnpm", "gslite", "node_modules", "@zhalker", "gslite");
 	const entry = p.join(pnpmRoot, "@zhalker", "gslite");
 	const enoent = () => Object.assign(new Error("missing fixture path"), { code: "ENOENT" });
 	let present = true;
@@ -246,7 +247,7 @@ for (const platform of ["win32", "linux"] as const) test(`${platform}: injected 
 });
 
 test("saved canonical identity is refused after pnpm entry retargets", async (t) => {
-	const f = fixture(t), first = f.dir("pnpm", "store", "first"), second = f.dir("pnpm", "store", "second");
+	const f = fixture(t), first = f.dir("pnpm", "global", "node_modules", ".pnpm", "first"), second = f.dir("pnpm", "global", "node_modules", ".pnpm", "second");
 	const entry = path.join(f.pnpmRoot, "@zhalker", "gslite");
 	let target = first;
 	const fs = {
@@ -307,6 +308,49 @@ for (const mode of ["remove", "retarget", "ambiguous"] as const) test(`pnpm 11 i
 	assert.equal(result.status, mode === "remove" ? "removed" : "refused");
 	assert.equal(f.calls.filter(call => call.args[0] !== "root").length, mode === "remove" ? 1 : 0);
 	if (mode !== "remove") assert.ok(lstatSync(packageRoot).isDirectory());
+});
+
+test("pnpm 11 refuses a global junction to a foreign checkout inside PNPM_HOME", async t => {
+	const f = fixture(t);
+	const root = f.dir("pnpm", "global", "v11");
+	const parent = f.dir("pnpm", "global", "v11", "hash", "node_modules", "@zhalker");
+	const checkout = f.dir("pnpm", "my-checkout");
+	symlinkSync(checkout, path.join(parent, "gslite"), process.platform === "win32" ? "junction" : "dir");
+	f.setHandler(command => command === "pnpm" ? { stdout: root } : undefined);
+	assert.notEqual((await removal.locateGlobalGslite(f.options)).status, "found");
+	const result = await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: checkout } });
+	assert.equal(result.status, "refused");
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+});
+
+for (const target of ["sibling-hash", "other-version"] as const) test(`pnpm 11 refuses a junction into ${target}'s store`, async t => {
+	const f = fixture(t), root = f.dir("pnpm", "global", "v11");
+	const parent = f.dir("pnpm", "global", "v11", "hash", "node_modules", "@zhalker");
+	const packageRoot = target === "sibling-hash"
+		? f.dir("pnpm", "global", "v11", "other-hash", "node_modules", ".pnpm", "gslite", "node_modules", "@zhalker", "gslite")
+		: f.dir("pnpm", "global", "v10", "node_modules", ".pnpm", "gslite", "node_modules", "@zhalker", "gslite");
+	symlinkSync(packageRoot, path.join(parent, "gslite"), process.platform === "win32" ? "junction" : "dir");
+	f.setHandler(command => command === "pnpm" ? { stdout: root } : undefined);
+	assert.equal((await removal.locateGlobalGslite(f.options)).status, "unverified");
+	assert.equal((await removal.ownerOfPackageRoot({ ...f.options, packageRoot })).status, "unverified");
+	assert.equal((await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot } })).status, "refused");
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+	assert.ok(lstatSync(packageRoot).isDirectory());
+});
+
+for (const layout of ["v11", "v9", "v10"] as const) test(`pnpm ${layout}: junction into the same global install's virtual store stays found`, async t => {
+	const f = fixture(t);
+	const rootParts = ["pnpm", "global", layout];
+	const root = f.dir(...rootParts);
+	const modules = [...rootParts, ...(layout === "v11" ? ["hash"] : []), "node_modules"];
+	const parent = f.dir(...modules, "@zhalker");
+	const packageRoot = f.dir(...modules, ".pnpm", "@zhalker+gslite@1.0.0", "node_modules", "@zhalker", "gslite");
+	symlinkSync(packageRoot, path.join(parent, "gslite"), process.platform === "win32" ? "junction" : "dir");
+	f.setHandler(command => command === "pnpm" ? { stdout: layout === "v11" ? root : path.join(root, "node_modules") } : undefined);
+	const expected = { status: "found", owner: "pnpm", packageRoot };
+	assert.deepEqual(await removal.locateGlobalGslite(f.options), expected);
+	assert.deepEqual(await removal.ownerOfPackageRoot({ ...f.options, packageRoot }), expected);
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
 });
 
 test("pnpm 11 discovery still rejects an isolated link outside PNPM_HOME", async t => {
