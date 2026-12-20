@@ -1912,7 +1912,7 @@ test("pi-pretty wrapper uses cached ESM loading for compiled and pnpm symlink in
 test("the GSLite package manifest declares the release version", () => {
 	const packageJson = readPackageJson();
 	assert.equal(packageJson.name, "@zhalker/gslite", "the published name is the scoped GSLite package");
-	assert.equal(packageJson.version, "0.2.0", "the release manifest must be explicitly pinned to v0.2.0");
+	assert.equal(packageJson.version, "0.3.0", "the release manifest must be explicitly pinned to v0.3.0");
 	assert.equal(packageJson.scripts?.test, "node scripts/run-test-suite.mjs");
 	assert.ok(packageJson.files?.includes("assets/"));
 	assert.ok(packageJson.files?.includes("contracts/"));
