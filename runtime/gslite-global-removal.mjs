@@ -85,16 +85,20 @@ async function locate(options                      )                   {
 				throw error;
 			}
 			if (probe.owner === "npm") npmRoot = root;
-			const entries = [path.join(root, ...GSLITE_PACKAGE_NAME.split("/"))];
-			// pnpm 11's reported root contains isolated hash directories, not
-			// packages. Use this same discovery for the immediate removal recheck.
-			if (probe.owner === "pnpm" && path.basename(root) === "v11" && path.basename(path.dirname(root)) === "global") {
+			const entries = new Set([path.join(root, ...GSLITE_PACKAGE_NAME.split("/"))]);
+			// pnpm 11: a sha256-named junction points to the plain install
+			// directory beside it. Resolve that directory BEFORE constructing its
+			// entry/store paths; aliases of one install must not count twice.
+			const pnpm11 = probe.owner === "pnpm" && path.basename(root) === "v11" && path.basename(path.dirname(root)) === "global";
+			if (pnpm11) {
 				if (!fs.readdir) return unverified("pnpm 11 global root cannot be inspected");
 				for (const name of fs.readdir(root)) {
 					if (name === "." || name === ".." || /[/\\\0]/.test(name)) continue;
 					const isolated = path.join(root, name);
 					const stat = fs.lstat(isolated);
-					if (stat.isDirectory() && !stat.isSymbolicLink()) entries.push(path.join(isolated, "node_modules", ...GSLITE_PACKAGE_NAME.split("/")));
+					if (!stat.isDirectory() && !stat.isSymbolicLink()) continue;
+					const install = fs.realpath(isolated);
+					if (fs.lstat(install).isDirectory()) entries.add(path.join(install, "node_modules", ...GSLITE_PACKAGE_NAME.split("/")));
 				}
 			}
 			for (const entry of entries) {
@@ -112,6 +116,7 @@ async function locate(options                      )                   {
 					const store = path.join(path.dirname(path.dirname(entry)), ".pnpm");
 					const relative = path.relative(store, packageRoot);
 					const inStore = relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+					if (pnpm11 && !stat.isSymbolicLink()) return unverified("pnpm 11 global @zhalker/gslite entry is not a link");
 					const direct = !stat.isSymbolicLink() && stat.isDirectory() && samePath(packageRoot, entry, options.platform);
 					if (!direct && !inStore) return unverified("pnpm global @zhalker/gslite resolves outside this global install's virtual store");
 				}

@@ -24,6 +24,22 @@ function fixture(t: { after(fn: () => void): void }) {
 	return { temp, dir, options, npmRoot, pnpmRoot, pnpmHome, packageAt, calls, setHandler(fn: typeof handler) { handler = fn; } };
 }
 
+function pnpm11Install(f: ReturnType<typeof fixture>, label: "first" | "second" = "first", linkEntry = true) {
+	const parts = ["pnpm", "global", "v11", label === "first" ? "1234-0123456789abcdef-0" : "5678-fedcba9876543210-0"];
+	const root = f.dir("pnpm", "global", "v11");
+	const install = f.dir(...parts);
+	const parent = f.dir(...parts, "node_modules", "@zhalker");
+	const store = f.dir(...parts, "node_modules", ".pnpm");
+	const packageRoot = f.dir(...parts, "node_modules", ".pnpm", "@zhalker+gslite@github+fixture", "node_modules", "@zhalker", "gslite");
+	const entry = path.join(parent, "gslite");
+	const alias = path.join(root, (label === "first" ? "a" : "b").repeat(64));
+	const linkType: "junction" | "dir" = process.platform === "win32" ? "junction" : "dir";
+	symlinkSync(install, alias, linkType);
+	if (linkEntry) symlinkSync(packageRoot, entry, linkType);
+	f.setHandler(command => command === "pnpm" ? { stdout: root + "\n" } : undefined);
+	return { root, install, store, packageRoot, entry, alias, linkType };
+}
+
 for (const owner of ["npm", "pnpm"] as const) test(`${owner}: locate and bootstrap owner proofs; probes are bounded and isolated`, async (t) => {
 	const f = fixture(t), packageRoot = f.packageAt(owner);
 	const expected = { status: "found", owner, packageRoot };
@@ -286,28 +302,61 @@ test("broken global entries and filesystem permission errors cannot be mistaken 
 	assert.ok(f.calls.every(call => call.args[0] === "root"));
 });
 
-for (const mode of ["remove", "retarget", "ambiguous"] as const) test(`pnpm 11 isolated discovery and removal recheck: ${mode}`, async t => {
-	const f = fixture(t);
-	const root = f.dir("pnpm", "global", "v11");
-	const packageRoot = f.dir("pnpm", "global", "v11", "hash-one", "node_modules", "@zhalker", "gslite");
-	f.dir("pnpm", "global", "v11", "irrelevant");
-	let reportedRoot = root;
+for (const mode of ["remove", "retarget-entry", "retarget-install", "ambiguous"] as const) test(`pnpm 11 real two-link layout and removal recheck: ${mode}`, async t => {
+	const f = fixture(t), first = pnpm11Install(f);
+	const expected = { owner: "pnpm" as const, packageRoot: first.packageRoot };
+	assert.ok(lstatSync(first.alias).isSymbolicLink());
+	assert.equal(realpathSync.native(first.alias), first.install);
+	assert.ok(lstatSync(first.install).isDirectory() && !lstatSync(first.install).isSymbolicLink());
+	assert.ok(lstatSync(first.entry).isSymbolicLink());
+	assert.equal(realpathSync.native(path.join(first.alias, "node_modules", "@zhalker", "gslite")), first.packageRoot);
+	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", ...expected });
+	assert.deepEqual(await removal.ownerOfPackageRoot({ ...f.options, packageRoot: first.packageRoot }), { status: "found", ...expected });
+	if (mode !== "remove") {
+		const second = pnpm11Install(f, "second");
+		if (mode === "retarget-entry") {
+			renameSync(first.entry, path.join(f.temp, "old-entry"));
+			symlinkSync(second.packageRoot, first.entry, first.linkType);
+		} else if (mode === "retarget-install") {
+			renameSync(first.alias, path.join(f.temp, "old-alias"));
+			symlinkSync(second.install, first.alias, first.linkType);
+		}
+	}
 	f.setHandler((command, args) => {
 		if (command !== "pnpm") return;
-		if (args[0] === "root") return { stdout: reportedRoot + "\n" };
-		renameSync(packageRoot, path.join(f.temp, "removed"));
+		if (args[0] === "root") return { stdout: first.root + "\n" };
+		renameSync(first.entry, path.join(f.temp, "removed"));
 	});
-	const expected = { owner: "pnpm" as const, packageRoot };
-	assert.deepEqual(await removal.locateGlobalGslite(f.options), { status: "found", ...expected });
-	assert.deepEqual(await removal.ownerOfPackageRoot({ ...f.options, packageRoot }), { status: "found", ...expected });
-	if (mode === "retarget") {
-		reportedRoot = f.dir("pnpm", "global", "node_modules");
-		f.packageAt("pnpm");
-	} else if (mode === "ambiguous") f.dir("pnpm", "global", "v11", "hash-two", "node_modules", "@zhalker", "gslite");
 	const result = await removal.removeGlobalGslite({ ...f.options, expected });
 	assert.equal(result.status, mode === "remove" ? "removed" : "refused");
 	assert.equal(f.calls.filter(call => call.args[0] !== "root").length, mode === "remove" ? 1 : 0);
-	if (mode !== "remove") assert.ok(lstatSync(packageRoot).isDirectory());
+	assert.ok(lstatSync(first.packageRoot).isDirectory());
+});
+
+for (const mode of ["direct", "sibling-store", "linked-store", "nested-escape"] as const) test(`pnpm 11 real layout refuses ${mode} before the removal runner`, async t => {
+	const f = fixture(t), first = pnpm11Install(f, "first", false);
+	let packageRoot = first.packageRoot;
+	if (mode === "direct") mkdirSync(first.entry);
+	else {
+		if (mode === "sibling-store") packageRoot = pnpm11Install(f, "second", false).packageRoot;
+		else if (mode === "linked-store") {
+			const foreign = f.dir("pnpm", "foreign-store");
+			renameSync(first.store, path.join(f.temp, "old-store"));
+			symlinkSync(foreign, first.store, first.linkType);
+			packageRoot = f.dir("pnpm", "foreign-store", "gslite", "node_modules", "@zhalker", "gslite");
+		} else if (mode === "nested-escape") {
+			packageRoot = f.dir("pnpm", "foreign-tree", "node_modules", "@zhalker", "gslite");
+			symlinkSync(path.dirname(path.dirname(path.dirname(packageRoot))), path.join(first.store, "escape"), first.linkType);
+			packageRoot = path.join(first.store, "escape", "node_modules", "@zhalker", "gslite");
+		}
+		symlinkSync(packageRoot, first.entry, first.linkType);
+	}
+	const resolved = realpathSync.native(first.entry);
+	assert.equal((await removal.locateGlobalGslite(f.options)).status, "unverified");
+	assert.equal((await removal.ownerOfPackageRoot({ ...f.options, packageRoot: resolved })).status, "unverified");
+	assert.equal((await removal.removeGlobalGslite({ ...f.options, expected: { owner: "pnpm", packageRoot: resolved } })).status, "refused");
+	assert.ok(f.calls.every(call => call.args[0] === "root"));
+	assert.ok(lstatSync(resolved).isDirectory());
 });
 
 test("pnpm 11 refuses a global junction to a foreign checkout inside PNPM_HOME", async t => {
@@ -338,15 +387,15 @@ for (const target of ["sibling-hash", "other-version"] as const) test(`pnpm 11 r
 	assert.ok(lstatSync(packageRoot).isDirectory());
 });
 
-for (const layout of ["v11", "v9", "v10"] as const) test(`pnpm ${layout}: junction into the same global install's virtual store stays found`, async t => {
+for (const layout of ["v9", "v10"] as const) test(`pnpm ${layout}: junction into the same global install's virtual store stays found`, async t => {
 	const f = fixture(t);
 	const rootParts = ["pnpm", "global", layout];
 	const root = f.dir(...rootParts);
-	const modules = [...rootParts, ...(layout === "v11" ? ["hash"] : []), "node_modules"];
+	const modules = [...rootParts, "node_modules"];
 	const parent = f.dir(...modules, "@zhalker");
 	const packageRoot = f.dir(...modules, ".pnpm", "@zhalker+gslite@1.0.0", "node_modules", "@zhalker", "gslite");
 	symlinkSync(packageRoot, path.join(parent, "gslite"), process.platform === "win32" ? "junction" : "dir");
-	f.setHandler(command => command === "pnpm" ? { stdout: layout === "v11" ? root : path.join(root, "node_modules") } : undefined);
+	f.setHandler(command => command === "pnpm" ? { stdout: path.join(root, "node_modules") } : undefined);
 	const expected = { status: "found", owner: "pnpm", packageRoot };
 	assert.deepEqual(await removal.locateGlobalGslite(f.options), expected);
 	assert.deepEqual(await removal.ownerOfPackageRoot({ ...f.options, packageRoot }), expected);

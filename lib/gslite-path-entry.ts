@@ -111,8 +111,8 @@ export interface PathEntryDeps {
 }
 export type PathEntryReceipt = { schema: typeof PATH_ENTRY_SCHEMA } & (
 	| { kind: "registry"; key: string; name: "Path"; entry: string; systemRoot: string }
-	// Older v1 receipts have no separator metadata: never guess ownership of a newline.
-	| { kind: "profile"; path: string; line: string; created: boolean; separator?: "" | "\n"; prefix?: { length: number; sha256: string }; tail?: { length: number; sha256: string }; identity: { dev: number; ino: number } }
+	// A separator needs a full-prefix proof. Legacy tail metadata is ignored.
+	| { kind: "profile"; path: string; line: string; created: boolean; separator?: "" | "\n"; prefix?: { length: number; sha256: string }; identity: { dev: number; ino: number } }
 );
 export type PathEntryResult =
 	| { status: "unchanged" }
@@ -274,9 +274,8 @@ export function applyPathEntry(plan: PathEntryPlan, deps: PathEntryDeps & { home
 			if (!stat.isFile() || (before && !sameFile(stat, before))) throw new Error("Profile changed before append");
 			const previous = before ? readRegular(io, plan.path, stat) : Buffer.alloc(0);
 			const separator = previous.length && previous[previous.length - 1] !== 10 ? "\n" : "";
-			const tail = previous.subarray(-64);
 			receipt = { schema: PATH_ENTRY_SCHEMA, kind: "profile", path: plan.path, line: plan.line, created: plan.create, separator,
-				prefix: { length: previous.length, sha256: digest(previous) }, tail: { length: tail.length, sha256: digest(tail) }, identity: identity(stat) };
+				prefix: { length: previous.length, sha256: digest(previous) }, identity: identity(stat) };
 			const appended = Buffer.from(separator + plan.line + "\n");
 			try { io.writeFileSync(fd, appended); }
 			catch (error) { appendFailure = { error, previous, appended, stat }; }
@@ -340,17 +339,13 @@ export function revertPathEntry(receipt: PathEntryReceipt, deps: PathEntryDeps):
 	if (receipt.separator !== undefined && receipt.separator !== "" && receipt.separator !== "\n") throw new Error("Invalid profile receipt separator");
 	const { start, end } = matches[0];
 	let prefix = before.subarray(0, start);
-	// Own the separator only while its immediate original byte context matches
-	// and our line is last. Earlier prepends are harmless; an inserted line or a
-	// later append must keep its newline. Legacy receipts retain the stricter proof.
+	// Never infer ownership from a repeated tail: concurrent lines may have the
+	// same bytes. Remove our separator only with the entire original prefix
+	// unchanged and our line still last. Without that proof, keep the newline.
 	if (receipt.separator && end === before.length && prefix[prefix.length - 1] === 10) {
 		const original = prefix.subarray(0, -1);
-		const contextMatches = receipt.tail
-			? Number.isSafeInteger(receipt.tail.length) && receipt.tail.length > 0 && receipt.tail.length <= 64
-				&& original.length >= receipt.tail.length && digest(original.subarray(-receipt.tail.length)) === receipt.tail.sha256
-			: receipt.prefix && Number.isSafeInteger(receipt.prefix.length) && receipt.prefix.length >= 0
-				&& original.length === receipt.prefix.length && digest(original) === receipt.prefix.sha256;
-		if (contextMatches) prefix = original;
+		if (receipt.prefix && Number.isSafeInteger(receipt.prefix.length) && receipt.prefix.length >= 0
+			&& original.length === receipt.prefix.length && digest(original) === receipt.prefix.sha256) prefix = original;
 	}
 	const after = Buffer.concat([prefix, before.subarray(end)]);
 	const check = () => {

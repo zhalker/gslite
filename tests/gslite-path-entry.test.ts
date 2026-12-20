@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import {
 	planPathEntry, applyPathEntry, revertPathEntry, predictShadow,
@@ -395,7 +395,19 @@ for (const receiptFails of [false, true]) test(`legacy profile bytes survive rol
 	assert.equal(fs.existsSync(f.receiptPath), !receiptFails);
 });
 
-for (const original of ["original", "x".repeat(80) + "original", Buffer.from([35, 0xe9, 0xff, 13])]) test(`rollback removes only its separator after a user prepends a line (${Buffer.byteLength(original)} original bytes)`, t => {
+test("receipt failure preserves an identical concurrent line's newline", t => {
+	const f = fixture(t);
+	const profile = path.join(f.home, ".bashrc");
+	fs.writeFileSync(profile, "same");
+	const plan = profilePlan(f.input);
+	const io: typeof fs = { ...fs, mkdirSync: ((dir: fs.PathLike, ...args: unknown[]) => {
+		if (dir === path.join(f.home, "gslite")) { const bytes = fs.readFileSync(profile, "utf8"); fs.writeFileSync(profile, bytes.replace(plan.line, `same\n${plan.line}`)); throw new Error("receipt failure"); }
+		return (fs.mkdirSync as (...a: unknown[]) => unknown)(dir, ...args); }) as typeof fs.mkdirSync };
+	assert.throws(() => applyPathEntry(plan, { home: f.home, fs: io }), /receipt failure/);
+	assert.equal(fs.readFileSync(profile, "utf8"), "same\nsame\n");
+});
+
+for (const original of ["original", "x".repeat(80) + "original", Buffer.from([35, 0xe9, 0xff, 13])]) test(`rollback keeps the separator after a user prepends a line (${Buffer.byteLength(original)} original bytes)`, t => {
 	const f = fixture(t), target = path.join(f.home, ".bashrc");
 	const bytes = Buffer.from(original);
 	fs.writeFileSync(target, bytes);
@@ -405,16 +417,32 @@ for (const original of ["original", "x".repeat(80) + "original", Buffer.from([35
 	const prefix = Buffer.from("prefix\n");
 	fs.writeFileSync(target, Buffer.concat([prefix, fs.readFileSync(target)]));
 	assert.deepEqual(revertPathEntry(receipt, {}), { status: "removed" });
-	assert.deepEqual(fs.readFileSync(target), Buffer.concat([prefix, bytes]));
+	assert.deepEqual(fs.readFileSync(target), Buffer.concat([prefix, bytes, Buffer.from("\n")]));
 });
 
-test("legacy separator receipts without tail context keep conservative prefix matching", t => {
+test("full-prefix proof records all original bytes and rejects same-length edits with an identical tail", t => {
+	const f = fixture(t), target = path.join(f.home, ".bashrc");
+	const original = "a" + "x".repeat(80), edited = "b" + "x".repeat(80);
+	fs.writeFileSync(target, original);
+	const plan = profilePlan(f.input);
+	changed(applyPathEntry(plan, { home: f.home }));
+	const receipt = JSON.parse(fs.readFileSync(f.receiptPath, "utf8"));
+	assert.deepEqual(receipt.prefix, { length: Buffer.byteLength(original), sha256: createHash("sha256").update(original).digest("hex") });
+	assert.equal(Object.hasOwn(receipt, "tail"), false);
+	fs.writeFileSync(target, `${edited}\n${plan.line}\n`);
+	assert.deepEqual(revertPathEntry(receipt, {}), { status: "removed" });
+	assert.equal(fs.readFileSync(target, "utf8"), edited + "\n");
+});
+
+for (const metadata of ["none", "tail-only", "prefix-and-tail"] as const) test(`legacy ${metadata} receipt keeps unproven separator bytes`, t => {
 	const f = fixture(t), target = path.join(f.home, ".bashrc");
 	fs.writeFileSync(target, "original");
 	const plan = profilePlan(f.input);
 	const { receipt } = changed(applyPathEntry(plan, { home: f.home }));
 	const legacy = JSON.parse(JSON.stringify(receipt));
-	delete legacy.tail;
+	if (metadata !== "prefix-and-tail") delete legacy.prefix;
+	if (metadata === "none") delete legacy.tail;
+	else legacy.tail = { length: 8, sha256: createHash("sha256").update("original").digest("hex") };
 	fs.writeFileSync(target, `prefix\noriginal\n${plan.line}\n`);
 	assert.deepEqual(revertPathEntry(legacy, {}), { status: "removed" });
 	assert.equal(fs.readFileSync(target, "utf8"), "prefix\noriginal\n");
