@@ -243,6 +243,37 @@ test("a deferred old slot factory does not unset the newer owner's active state"
 	}
 });
 
+test("a section rendered before the side factory mounts re-renders once the side attaches", () => {
+	const host = slotHost("fullscreen", 160);
+	const shared = deferredSlots();
+	let renders = 0;
+	// Like Gentle Shell's Status section: its digest tracks session state only,
+	// while what it shows depends on whether the rail owns the host (attached).
+	const part = sidebarPart(host.tui, "footer", { render: () => ["bottom fallback"], invalidate() {}, dispose() {} }, {
+		digest: () => "same",
+		render: () => {
+			renders++;
+			return sidebarState(host.tui).ownsHost?.() ? ["STATUS", "INTEGRATIONS", "PERMISSION"] : ["STATUS"];
+		},
+		invalidate() {},
+	});
+	const uninstall = installSidebar(host.tui, theme, () => "auto", () => "top", () => "comfortable", shared.slots);
+	try {
+		// pi-rust may run the bottom factory first: the section renders unattached.
+		shared.invokeBottom()!.render(160);
+		const side = shared.invokeSide()!;
+		const attachedRail = side.render(SIDEBAR_RAIL_COLUMNS).join("\n");
+		assert.match(attachedRail, /INTEGRATIONS/, "the attached rail does not reuse the unattached section lines");
+		assert.match(attachedRail, /PERMISSION/, "the attached rail shows the attached-only rows");
+		const afterAttach = renders;
+		side.render(SIDEBAR_RAIL_COLUMNS);
+		assert.equal(renders, afterAttach, "an unchanged attached frame keeps reusing the section cache");
+	} finally {
+		uninstall();
+		part.dispose?.();
+	}
+});
+
 test("a superseded but not disposed stale render does not corrupt the newer owner when it fails", () => {
 	const host = slotHost("fullscreen", 160);
 	const a = makeSlots();
