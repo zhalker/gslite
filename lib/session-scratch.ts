@@ -505,15 +505,39 @@ export async function checkArtifact(artifact: ScratchArtifact, keep: readonly st
 	return commonDir ? { state: "removable", commonDir, identity } : { state: "kept", reason: "Git repository unavailable" };
 }
 
+/**
+ * The checked common directory of a worktree, or undefined (fail closed) when it is
+ * missing, relative, not a directory, inside the worktree, or no longer the one Git
+ * reports for the worktree.
+ */
+async function verifiedCommonDir(path: string, checked: string | undefined, git: Git): Promise<string | undefined> {
+	if (!checked || !isAbsolute(checked)) return undefined;
+	const commonDir = resolve(checked);
+	if (isWithin(commonDir, path)) return undefined;
+	try { if (!statSync(commonDir).isDirectory()) return undefined; } catch { return undefined; }
+	const current = await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], path);
+	return current && isAbsolute(current) && resolve(current) === commonDir ? commonDir : undefined;
+}
+
 /** Removes a checked artifact: a worktree through git (which refuses dirty ones), a clone by its recorded path only. */
 export async function removeArtifact(artifact: ScratchArtifact, check: Extract<ArtifactCheck, { state: "removable" }>, git: Git = runGit): Promise<string | undefined> {
 	if (!sameDirectory(artifact.path)) return "not the recorded directory";
 	// The directory checked must be the one removed, not a replacement at the same path.
-	const now = identityOf(artifact.path);
-	if (!check.identity || !now || now.dev !== check.identity.dev || now.ino !== check.identity.ino) return "replaced after the check";
+	const unchanged = () => {
+		const now = identityOf(artifact.path);
+		return !!check.identity && !!now && now.dev === check.identity.dev && now.ino === check.identity.ino;
+	};
+	if (!unchanged()) return "replaced after the check";
 	if (artifact.kind === "worktree") {
-		if (await git(["worktree", "remove", artifact.path], artifact.path) === undefined) return "git worktree remove failed";
-		if (check.commonDir) await git([`--git-dir=${check.commonDir}`, "worktree", "prune"], dirname(check.commonDir));
+		const commonDir = await verifiedCommonDir(artifact.path, check.commonDir, git);
+		if (!commonDir) return "Git repository unavailable";
+		// Checked again after the Git call above.
+		if (!sameDirectory(artifact.path) || !unchanged()) return "replaced after the check";
+		// Git runs from the common directory, never inside the worktree: Windows cannot
+		// delete a process's current directory. Without --force Git still refuses a
+		// worktree with modified or untracked files.
+		if (await git([`--git-dir=${commonDir}`, "worktree", "remove", artifact.path], commonDir) === undefined) return "git worktree remove failed";
+		await git([`--git-dir=${commonDir}`, "worktree", "prune"], dirname(commonDir));
 		return undefined;
 	}
 	try {
