@@ -10,7 +10,7 @@ import { downloadGentleAiAsset, extractGentleAiArchive } from "../scripts/gentle
 // use, verified against the pinned archive SHA-256 before extraction and never
 // resolved from the user's PATH.
 
-export const PI_RUST_VERSION = "0.12.56";
+export const PI_RUST_VERSION = "0.12.77";
 export const PI_RUST_TAG = `v${PI_RUST_VERSION}`;
 export const PI_RUST_RELEASES_BASE_URL = "https://github.com/yannelli/pi-rust/releases";
 export const PI_RUST_RELEASE_BASE_URL = `${PI_RUST_RELEASES_BASE_URL}/download/${PI_RUST_TAG}/`;
@@ -29,12 +29,12 @@ function asset(target: string, extension: string, sha256: string, binary: string
 }
 
 export const PI_RUST_ASSETS: Readonly<Record<string, PiRustAsset>> = Object.freeze({
-	"win32/x64": asset("x86_64-pc-windows-msvc", "zip", "f87bdf6a76c708f5d811f88e5baf8433b240b4e0cec481043cdaca669d3a0534", "pi.exe"),
-	"win32/arm64": asset("aarch64-pc-windows-msvc", "zip", "47eef06228dbc4af90c8a1f5dea18ed6131100acc1f860f230b2e6073089565a", "pi.exe"),
-	"darwin/x64": asset("x86_64-apple-darwin", "tar.gz", "4993883e2a531ebe10aa520b03c308c8e73db842e3e91b01167b8300e570999e", "pi"),
-	"darwin/arm64": asset("aarch64-apple-darwin", "tar.gz", "ca85c6b8096dc1732df7632903dff717eb6e21fac1be94c5b38397b39b8503cc", "pi"),
-	"linux/x64": asset("x86_64-unknown-linux-musl", "tar.gz", "03376322ab6bfc0cf1a3e05683c73db46116246cac46e4a71a04c66d0a858248", "pi"),
-	"linux/arm64": asset("aarch64-unknown-linux-musl", "tar.gz", "ac1fd81e30eed1ffb51b7e42c07846b1df8e906145ad277b3b73481c6d80bcc9", "pi"),
+	"win32/x64": asset("x86_64-pc-windows-msvc", "zip", "d884dd3d0da6cc726725f453bd60723a3ccbc54a097ccd53c0a9bd30d9701d6a", "pi.exe"),
+	"win32/arm64": asset("aarch64-pc-windows-msvc", "zip", "1d20581283a3c13f193bc0a396c55564916b58020e1b74e242b47d93e25e853a", "pi.exe"),
+	"darwin/x64": asset("x86_64-apple-darwin", "tar.gz", "bd80251293e8cc4f868c9419607193b9b15e9b03f7940910b360e856067d74be", "pi"),
+	"darwin/arm64": asset("aarch64-apple-darwin", "tar.gz", "ce36959468dd43d9ee44b0ef9d3a189b9c3c316d2d6e6eb187f4d21805da746a", "pi"),
+	"linux/x64": asset("x86_64-unknown-linux-musl", "tar.gz", "2526af5c476e316aaff9bab6aca44db558b05e0cc560f062972c4470a6ca7a6c", "pi"),
+	"linux/arm64": asset("aarch64-unknown-linux-musl", "tar.gz", "abeead8268f632eff9adc6bbca7f95521c3b19bd027163cc88d4409881db7dca", "pi"),
 });
 
 export function resolvePiRustAsset(platform: string = process.platform, arch: string = process.arch): PiRustAsset {
