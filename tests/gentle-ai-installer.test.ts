@@ -1152,7 +1152,12 @@ test("Darwin/Linux signed bundles retain their four-field manifest and reusable 
 	const manifestPath = join(packageRoot, ".gentle-ai", "v5.3.0", "integrity.json");
 	const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as Record<string, string>;
 	assert.deepEqual(Object.keys(manifest), ["version", "asset", "assetSha256", "binarySha256"]);
-	assert.equal((await installGentleAi({ ...options, download: async () => { throw new Error("signed bundle must be reused"); } })).installed, false);
+	// Reuse requires the promoted binary to carry POSIX executable mode bits, which
+	// Windows filesystems do not represent; a simulated Darwin/Linux install cannot
+	// set them there. The four-field manifest check above still runs everywhere.
+	if (process.platform !== "win32") {
+		assert.equal((await installGentleAi({ ...options, download: async () => { throw new Error("signed bundle must be reused"); } })).installed, false);
+	}
 });
 
 test("a pinned asset falls back to its gentle-pi mirror only on download failure, and a stable pin declares no mirror", async () => {
@@ -1222,9 +1227,17 @@ test("unsupported platform pairs fail clearly before download", () => {
 });
 
 test("extractors use only absolute trusted system paths, never lifecycle PATH or SystemRoot", () => {
-	const extractor = trustedSystemExtractor("archive.tar.gz", "linux", (path) => path === "/usr/bin/tar");
-	assert.equal(extractor.command, "/usr/bin/tar");
-	assert.ok(extractor.command.startsWith("/"));
+	// The Darwin/Linux branch resolves candidates through node:path join, whose
+	// separator follows the host platform. Match the production candidate with the
+	// same join so the trusted-path resolution and the fail-closed rejection hold on
+	// every host; only the POSIX absolute-path spelling (leading "/") is asserted
+	// off-Windows, where join yields a host-relative "\usr\bin\tar".
+	const trustedTar = join("/usr/bin", "tar");
+	const extractor = trustedSystemExtractor("archive.tar.gz", "linux", (path) => path === trustedTar);
+	assert.equal(extractor.command, trustedTar);
+	if (process.platform !== "win32") {
+		assert.ok(extractor.command.startsWith("/"));
+	}
 	assert.throws(() => trustedSystemExtractor("archive.zip", "linux", () => false), /trusted system unzip/);
 	const originalSystemRoot = process.env.SystemRoot;
 	try {
@@ -1331,8 +1344,13 @@ test("installer promotes only the expected regular executable with executable PO
 	const binary = join(packageRoot, ".gentle-ai", "v5.3.0", "gentle-ai");
 	assert.equal(existsSync(binary), true);
 	assert.equal(await readFile(binary, "utf8"), "native executable");
-	assert.ok(((await stat(binary)).mode & 0o111) !== 0);
-	assert.equal((await installGentleAi({ packageRoot, platform: "linux", arch: "x64", releaseAssets: { "linux/amd64": asset } })).installed, false);
+	// Windows filesystems cannot represent POSIX executable mode bits, and reuse of a
+	// simulated Darwin/Linux bundle depends on those bits; the content promotion check
+	// above still runs everywhere.
+	if (process.platform !== "win32") {
+		assert.ok(((await stat(binary)).mode & 0o111) !== 0);
+		assert.equal((await installGentleAi({ packageRoot, platform: "linux", arch: "x64", releaseAssets: { "linux/amd64": asset } })).installed, false);
+	}
 });
 
 test("installer rejects an extracted binary that differs from its pinned digest", async () => {
