@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { sourcePalettePreview } from "../lib/theme-customization.ts";
 import { colorToRgb, parseColor } from "@earendil-works/pi-tui";
 
@@ -15,7 +16,8 @@ test("Pi 0.99.1 source palette matches the public host OKHSL conversion", () => 
 	assert.match(text, /^okhsl\(/);
 	const a = colorToRgb(parseColor(accent));
 	const b = colorToRgb(parseColor(text));
-	assert.equal(sourcePalettePreview("dark", source.pathname).sample,
+	// URL.pathname is "/C:/..." on Windows, not a filesystem path.
+	assert.equal(sourcePalettePreview("dark", fileURLToPath(source)).sample,
 		`\x1b[48;2;${a.r};${a.g};${a.b}m  \x1b[0m \x1b[38;2;${b.r};${b.g};${b.b}mAa  sample text\x1b[0m`);
 });
 

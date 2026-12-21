@@ -10,7 +10,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
 	SNAPSHOT_CLEANUP_ACTION,
@@ -107,7 +107,10 @@ test("complete snapshot captures the repository root from a nested cwd without m
 		policyHash: "a".repeat(64),
 	});
 
-	assert.equal(snapshot.repository_root, repository);
+	// The root keeps Git's own spelling (forward slashes on Windows) and names
+	// the repository, not the nested cwd.
+	assert.equal(snapshot.repository_root, git("rev-parse", "--show-toplevel"));
+	assert.equal(resolve(snapshot.repository_root), repository);
 	assert.equal(snapshot.base_tree, git("rev-parse", "HEAD^{tree}"));
 	assert.equal(snapshot.initial_review_tree, snapshot.complete_snapshot_tree);
 	assert.deepEqual(snapshot.review_projection, { kind: "complete" });

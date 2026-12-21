@@ -1252,11 +1252,22 @@ test("node execFile adapter still enforces the timeout on Windows when the tree 
 test("node execFile adapter enforces the Windows timeout when a descendant holds the inherited pipes", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "gentle-pi-tree-kill-"));
 	const pidFile = join(directory, "descendant.pid");
-	const script = `const { spawn } = require("node:child_process"); const d = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "inherit" }); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(d.pid)); d.unref();`;
+	// On Windows, a Node grandchild spawned with `stdio: "inherit"` does not
+	// propagate the piped stdio handles it inherited from a piped parent, so it
+	// never holds the pipes and the timeout path is never reached. A native parent
+	// spawning a native child does: cmd.exe (the OS command interpreter, not a
+	// `.cmd` shim) starts a detached PowerShell Start-Sleep in the same console and
+	// exits at once, while that native child keeps the inherited stdout/stderr pipes
+	// open for a bounded two seconds — no network, no file association, and it
+	// self-terminates. The node-grandchild fixture still holds the pipes on POSIX.
+	const nodeScript = `const { spawn } = require("node:child_process"); const d = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "inherit" }); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(d.pid)); d.unref();`;
+	const request = process.platform === "win32"
+		? { file: "cmd.exe", arguments: ["/c", "start /b powershell.exe -NoProfile -Command Start-Sleep -Seconds 2"], cwd: process.cwd(), maxBufferBytes: 1024, timeoutMs: 300 }
+		: { file: process.execPath, arguments: ["-e", nodeScript], cwd: process.cwd(), maxBufferBytes: 1024, timeoutMs: 300 };
 	try {
 		const adapter = createNodeExecFileAdapter({ platform: "win32", killProcessTree: () => {} });
 		const startedAt = Date.now();
-		const pending = adapter({ file: process.execPath, arguments: ["-e", script], cwd: process.cwd(), maxBufferBytes: 1024, timeoutMs: 300 });
+		const pending = adapter(request);
 		const result = await Promise.race([pending, new Promise<"unsettled">((resolve) => setTimeout(() => resolve("unsettled"), 6_000).unref())]);
 		assert.notEqual(result, "unsettled", "the call settles while the descendant still holds the pipes");
 		if (result === "unsettled") return;

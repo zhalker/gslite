@@ -318,12 +318,18 @@ const snapshot = { tmp: env.TMPDIR, home: env.GENTLE_PI_CONFIG_HOME, marker: env
   gitGlobal: env.GIT_CONFIG_GLOBAL, gitNoSystem: env.GIT_CONFIG_NOSYSTEM, xdg: env.XDG_CONFIG_HOME };
 if (name === "unit") {
   snapshot.mode = statSync(env.TMPDIR).mode & 0o777;
-  snapshot.socket = join(mkdtempSync(join(tmpdir(), "pulse-client-")), "native");
+  if (process.platform === "win32") {
+    const sep = String.fromCharCode(92);
+    snapshot.pipe = sep + sep + "." + sep + "pipe" + sep + "gentle-pi-" + process.pid;
+  } else {
+    snapshot.socket = join(mkdtempSync(join(tmpdir(), "pulse-client-")), "native");
+  }
   console.log("UNIT=" + JSON.stringify(snapshot));
+  const endpoint = process.platform === "win32" ? snapshot.pipe : snapshot.socket;
   const server = createServer(socket => socket.end("connected"));
   server.once("error", error => { console.error("SOCKET_ERROR=" + error.code); process.exitCode = 7; });
-  server.listen(snapshot.socket, () => {
-    const client = createConnection(snapshot.socket);
+  server.listen(endpoint, () => {
+    const client = createConnection(endpoint);
     let response = "";
     client.on("data", chunk => { response += chunk; });
     client.once("error", error => { console.error("CLIENT_ERROR=" + error.code); server.close(); process.exitCode = 7; });
@@ -367,8 +373,15 @@ process.exitCode = results.some(result => result.code !== 0) ? 1 : 0;
 	const results = value("RESULTS");
 	assert.deepEqual(results, [{ name: "unit-tests", code: 3 }, { name: "provider-contract", code: 4 }, { name: "runtime-harness", code: 0 }]);
 	assert.notEqual(unit.tmp, inherited);
-	assert.equal(dirname(dirname(unit.socket)), unit.tmp, "the socket uses the unit's private temp directory");
-	assert.ok(Buffer.byteLength(unit.socket) < 104, "the fixture socket path fits the shortest Unix socket limit");
+	if (process.platform === "win32") {
+		assert.ok(Buffer.byteLength(unit.tmp) < Buffer.byteLength(inherited), "the unit temp directory shortens the inherited long TMPDIR");
+		const sep = String.fromCharCode(92);
+		assert.ok(unit.pipe.startsWith(sep + sep + "." + sep + "pipe" + sep), "the unit uses a Windows named pipe endpoint");
+		assert.ok(!("socket" in unit), "no filesystem socket path is used on Windows");
+	} else {
+		assert.equal(dirname(dirname(unit.socket)), unit.tmp, "the socket uses the unit's private temp directory");
+		assert.ok(Buffer.byteLength(unit.socket) < 104, "the fixture socket path fits the shortest Unix socket limit");
+	}
 	assert.ok(process.platform === "win32" || (unit.mode & 0o077) === 0, "the unit temp directory is private on POSIX");
 	assert.equal(existsSync(unit.tmp), false, "the unit temp directory and socket fixture are removed after failure");
 	assert.equal(existsSync(unit.home), false, "the isolated config is removed after failure");

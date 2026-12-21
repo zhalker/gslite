@@ -2148,7 +2148,7 @@ for (const matching of [true, false]) {
   ctx.sessionManager.getBranch=(()=>h.entries) as any;
   d.deps.resolveWorktree=(path,base)=>{
    const full=resolve(base,path);
-   return full===target||full.startsWith(target+"/")?{root:target,commonDir:"/fixture/common"}:undefined;
+   return containsResolvedPath(target, full)?{root:target,commonDir:"/fixture/common"}:undefined;
   };
   const spawn=d.deps.spawn!;
   d.deps.spawn=(...args)=>{
@@ -2498,7 +2498,7 @@ test("a mutation dropped for lacking any session-change evidence explains itself
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === cwd || full.startsWith(cwd + "/") ? { root: cwd, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(cwd, full) ? { root: cwd, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2532,7 +2532,7 @@ test("a mutation dropped for evidence pointing at a different worktree root expl
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2569,7 +2569,7 @@ test("a mutation dropped for an unreadable evidence target explains itself once"
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2605,7 +2605,7 @@ test("a mutation dropped for mismatched session-change evidence explains itself 
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2640,7 +2640,7 @@ test("a successfully attributed mutation adds no drop note", async () => {
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {

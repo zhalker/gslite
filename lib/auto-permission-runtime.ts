@@ -121,6 +121,14 @@ function canonical(path: string): string {
  while (!lstatSync(ancestor,{throwIfNoEntry:false})) { const parent = dirname(ancestor); if (parent === ancestor) break; ancestor = parent; }
  return resolve(realpathSync.native(ancestor), relative(ancestor, absolute));
 }
+/** A `path` argument is never local when it is a URL scheme (`file:`, `http:`, ...). A single drive letter followed by a real
+ * separator is a Windows absolute path, not a scheme: exempt it on win32 so in-project absolute reads still reach the
+ * realpath/within containment checks below. Drive-relative `C:foo` (no separator) and multi-letter schemes stay rejected;
+ * POSIX behavior is unchanged. */
+function isUrlSchemePath(path: string): boolean {
+ if (process.platform === "win32" && /^[a-z]:[\\/]/i.test(path)) return false;
+ return /^[a-z][a-z0-9+.-]*:/i.test(path);
+}
 /** S5: a read whose every target is inside the project (symlinks resolved), inside no Gentle config home, and containing neither
  * the config home nor the user's home (a directory walk would reach them). URL-scheme paths are never local. Any doubt is false. */
 function localRead(toolName: string, input: unknown, cwd: string, configHome: string): boolean {
@@ -132,7 +140,7 @@ function localRead(toolName: string, input: unknown, cwd: string, configHome: st
  for(const key of ["glob","pattern"])
   if(typeof args[key]==="string" && toolName!=="read" && (/^[/~\\]/.test(args[key]) || args[key].split(/[\\/]/).includes("..")))return false;
  if(args.path===undefined) { if(toolName==="read")return false; }
- else if(typeof args.path!=="string" || !args.path || /^[~@]/.test(args.path) || /^[a-z][a-z0-9+.-]*:/i.test(args.path))return false;
+ else if(typeof args.path!=="string" || !args.path || /^[~@]/.test(args.path) || isUrlSchemePath(args.path))return false;
  try {
   const root=canonical(cwd),home=canonical(configHome),user=canonical(homedir());
   const target=args.path===undefined ? root : canonical(resolve(cwd,args.path as string));

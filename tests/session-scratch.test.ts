@@ -2,18 +2,24 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension, SCRATCH_COMMAND_USAGE } from "../extensions/session-scratch.ts";
 import * as scratchLib from "../lib/session-scratch.ts";
 import { isTempTarget } from "../lib/path-consent-fence.ts";
-import { gitArtifactTargets, LEDGER_ARTIFACTS_CAP, LEDGER_VERSION, type ScratchLedger } from "../lib/session-scratch.ts";
+import { gitArtifactTargets, LEDGER_ARTIFACTS_CAP, LEDGER_VERSION, type ArtifactCheck, type ScratchArtifact, type ScratchLedger } from "../lib/session-scratch.ts";
 
 // Session scratch and artifact ledger (odd/tasks/session-scratch-ledger.md):
 // the runtime owns the parent session's TMPDIR and the clones/worktrees it
 // creates, records them in a per-session ledger, and removes only what it
 // created and recorded. Every fixture lives under one private test root.
+
+// On win32 the session also owns TMP and TEMP, so the ledger records them too.
+const windows = process.platform === "win32";
+const inheritedTemp = (TMPDIR: string | null, other: string | null = null) => (windows ? { TMPDIR, TMP: other, TEMP: other } : { TMPDIR });
+// A path separator in output patterns: Windows paths use backslashes.
+const SEP = String.raw`[\\/]`;
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 type Command = { description?: string; handler: (args: string, ctx: ExtensionContext) => Promise<void> };
@@ -140,7 +146,7 @@ test("S9: TMPDIR keeps the inherited spelling while the ledger records real path
 	const ledger = readLedger(fx, "s-1");
 	assert.equal(ledger.scratchDir, join(fx.base, basename(scratch)));
 	assert.equal(ledger.tempRoot, fx.base);
-	assert.deepEqual(ledger.inherited, { TMPDIR: link });
+	assert.deepEqual(ledger.inherited, inheritedTemp(link));
 	writeFileSync(join(scratch, "work.txt"), "x");
 	await first.shutdown("reload");
 	const second = session(fx, { env, factory: await loadInstance("spelling-b") });
@@ -161,7 +167,16 @@ test("S2: a primary session points TMPDIR at a private session scratch under the
 	assert.match(basename(scratch), SCRATCH_NAME);
 	assert.ok(statSync(scratch).isDirectory());
 	if (process.platform !== "win32") assert.equal(statSync(scratch).mode & 0o777, 0o700);
-	assert.equal(s.env.TMP, undefined, "TMP/TEMP are only set on win32");
+	assert.equal(s.env.TMP, windows ? scratch : undefined, "TMP/TEMP are only set on win32");
+	assert.equal(s.env.TEMP, windows ? scratch : undefined, "TMP/TEMP are only set on win32");
+	await s.shutdown();
+	// The POSIX rule holds whatever OS runs the test.
+	const posix = session(fx, { platform: "linux" });
+	await posix.start();
+	assert.equal(dirname(posix.env.TMPDIR!), fx.base);
+	assert.equal(posix.env.TMP, undefined, "TMP/TEMP are only set on win32");
+	assert.equal(posix.env.TEMP, undefined, "TMP/TEMP are only set on win32");
+	await posix.shutdown();
 });
 
 test("Darwin shell scripts create bare mktemp directories inside the active session scratch", { skip: process.platform !== "darwin" }, async t => {
@@ -361,18 +376,21 @@ test("S3: the ledger records the session, owning process, cwd and scratch, writt
 
 test("S4: clone and worktree destinations resolve against cd segments and git -C", () => {
 	const cwd = "/w";
+	// Targets are native absolute paths: "/w/repo" stays as is on POSIX and is "C:\w\repo" on Windows.
 	const paths = (command: string) => gitArtifactTargets(command, cwd).map(({ kind, path }) => `${kind}:${path}`);
-	assert.deepEqual(paths("git clone https://example.com/org/repo.git"), ["clone:/w/repo"]);
-	assert.deepEqual(paths("git clone --depth 1 -b main git@github.com:org/tool.git dest"), ["clone:/w/dest"]);
-	assert.deepEqual(paths("git clone --origin=up ../a/"), ["clone:/w/a"]);
-	assert.deepEqual(paths("cd sub && git clone ../origin"), ["clone:/w/sub/origin"]);
-	assert.deepEqual(paths("cd sub && git clone ../o here"), ["clone:/w/sub/here"]);
-	assert.deepEqual(paths("git -C sub clone ../o d 2>&1 | tail -1"), ["clone:/w/sub/d"]);
-	assert.deepEqual(paths("GIT_TERMINAL_PROMPT=0 git clone x/b.bundle"), ["clone:/w/b"]);
-	assert.deepEqual(paths("git worktree add -b feat ../wt main"), ["worktree:/wt"]);
-	assert.deepEqual(paths("git worktree add --detach wt2 HEAD; git worktree add -B x \"with space\""), ["worktree:/w/wt2", "worktree:/w/with space"]);
+	const native = (expected: string[]) => expected.map((entry) => entry.replace(/^(\w+):(.*)$/, (_, kind: string, path: string) => `${kind}:${resolve(path)}`));
+	const deepEqual = (actual: string[], expected: string[], message?: string) => assert.deepEqual(actual, native(expected), message);
+	deepEqual(paths("git clone https://example.com/org/repo.git"), ["clone:/w/repo"]);
+	deepEqual(paths("git clone --depth 1 -b main git@github.com:org/tool.git dest"), ["clone:/w/dest"]);
+	deepEqual(paths("git clone --origin=up ../a/"), ["clone:/w/a"]);
+	deepEqual(paths("cd sub && git clone ../origin"), ["clone:/w/sub/origin"]);
+	deepEqual(paths("cd sub && git clone ../o here"), ["clone:/w/sub/here"]);
+	deepEqual(paths("git -C sub clone ../o d 2>&1 | tail -1"), ["clone:/w/sub/d"]);
+	deepEqual(paths("GIT_TERMINAL_PROMPT=0 git clone x/b.bundle"), ["clone:/w/b"]);
+	deepEqual(paths("git worktree add -b feat ../wt main"), ["worktree:/wt"]);
+	deepEqual(paths("git worktree add --detach wt2 HEAD; git worktree add -B x \"with space\""), ["worktree:/w/wt2", "worktree:/w/with space"]);
 	for (const none of ["echo git clone x y", "git worktree list", "git clone", "git log --grep clone", "printf 'git worktree add z'"]) {
-		assert.deepEqual(paths(none), [], none);
+		deepEqual(paths(none), [], none);
 	}
 });
 
@@ -573,9 +591,11 @@ test("S9: a dead forged ledger never removes the scratch a live session's ledger
 
 test("S5: a recorded temp root inside the home is accepted only when it is the session's own temp root", async (t) => {
 	const fx = fixture(t);
-	const home = process.env.HOME;
+	// os.homedir() reads HOME on POSIX and USERPROFILE on Windows.
+	const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
 	process.env.HOME = fx.root;
-	t.after(() => { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; });
+	process.env.USERPROFILE = fx.root;
+	t.after(() => { for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
 	// fx.base and fx.work are now inside the home; fx.base is this session's inherited TMPDIR.
 	const foreign = join(fx.work, "gpHomeAb");
 	mkdirSync(foreign);
@@ -635,9 +655,9 @@ test("S6: list shows the session scratch with its size and the artifacts of this
 	await s.bash(`cd ${fx.work} && git clone ${source} mine`, () => git(fx.work, "clone", "-q", source, "mine"));
 	const out = await s.run("list");
 	assert.match(out, new RegExp(`Session scratch: ${s.env.TMPDIR!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(2\\.0 KiB\\)`));
-	assert.match(out, /clone .*\/work\/mine \(this session\)/);
-	assert.match(out, /clone .*\/work\/dead \(session dead-1, ended\)/);
-	assert.doesNotMatch(out, /work\/live/);
+	assert.match(out, new RegExp(`clone .*${SEP}work${SEP}mine \\(this session\\)`));
+	assert.match(out, new RegExp(`clone .*${SEP}work${SEP}dead \\(session dead-1, ended\\)`));
+	assert.doesNotMatch(out, new RegExp(`work${SEP}live`));
 	assert.equal(await s.run(""), out, "no argument lists");
 	await s.shutdown();
 });
@@ -665,9 +685,9 @@ test("S6: clean removes scratch without asking and, after one confirmation, only
 	assert.match(s.confirms[0], /pushed/);
 	assert.match(s.confirms[0], /wt-clean/);
 	assert.match(s.confirms[0], /ignored files inside these paths are deleted too/);
-	assert.doesNotMatch(s.confirms[0], /work\/(unpushed|dirty-clone|wt-dirty)/);
-	assert.equal(existsSync(join(fx.work, "pushed")), false);
-	assert.equal(existsSync(join(fx.work, "wt-clean")), false);
+	assert.doesNotMatch(s.confirms[0], new RegExp(`work${SEP}(unpushed|dirty-clone|wt-dirty)`));
+	assert.equal(existsSync(join(fx.work, "pushed")), false, out);
+	assert.equal(existsSync(join(fx.work, "wt-clean")), false, out);
 	assert.doesNotMatch(git(source, "worktree", "list"), /wt-clean/, "the worktree is removed and pruned");
 	assert.ok(existsSync(join(fx.work, "unpushed", "a.txt")));
 	assert.ok(existsSync(join(fx.work, "dirty-clone", "new.txt")));
@@ -789,8 +809,8 @@ test("S6: a recorded clone whose parent is no longer a directory is reported gon
 	rmSync(join(fx.work, "nest"), { recursive: true, force: true });
 	writeFileSync(join(fx.work, "nest"), "now a file\n");
 	const first = await s.run("clean");
-	assert.match(first, /Already gone: clone .*nest\/c/);
-	assert.doesNotMatch(await s.run("list"), /nest\/c/, "the stale entry is dropped");
+	assert.match(first, new RegExp(`Already gone: clone .*nest${SEP}c`));
+	assert.doesNotMatch(await s.run("list"), new RegExp(`nest${SEP}c`), "the stale entry is dropped");
 });
 
 test("S6: clean keeps a detached worktree whose commits are on no branch", async (t) => {
@@ -805,6 +825,157 @@ test("S6: clean keeps a detached worktree whose commits are on no branch", async
 	assert.ok(existsSync(join(fx.work, "detached", "a.txt")));
 	assert.match(out, /detached: commits on no branch/);
 	await s.shutdown();
+});
+
+// Windows cannot delete a process's current directory, so `git worktree remove` run
+// from inside the worktree failed there and clean kept every clean worktree.
+type GitCall = { args: string[]; cwd: string };
+const recordingGit = (calls: GitCall[]) => async (args: string[], cwd: string): Promise<string | undefined> => {
+	calls.push({ args, cwd });
+	try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); } catch { return undefined; }
+};
+const worktreeArtifact = (path: string): ScratchArtifact => ({ kind: "worktree", path, command: "git worktree add", recordedAt: new Date().toISOString() });
+const isInside = (dir: string, path: string) => { const rel = relative(dir, path); return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel)); };
+const removable = async (artifact: ScratchArtifact) => {
+	const check = await scratchLib.checkArtifact(artifact, []);
+	assert.equal(check.state, "removable", `${artifact.path}: ${check.state === "kept" ? check.reason : check.state}`);
+	return check as Extract<ArtifactCheck, { state: "removable" }>;
+};
+const worktreeRows = (source: string) => git(source, "worktree", "list", "--porcelain").split(/\n\s*\n/).length;
+
+test("S6: a clean worktree is removed by Git run outside it, without --force, and the repository is kept", async (t) => {
+	const fx = fixture(t);
+	const source = origin(fx);
+	const path = join(fx.work, "clean-wt");
+	git(source, "worktree", "add", "-q", "-b", "clean-wt", path);
+	const artifact = worktreeArtifact(path);
+	const check = await removable(artifact);
+	const before = readFileSync(join(source, "a.txt"));
+	const calls: GitCall[] = [];
+	assert.equal(await scratchLib.removeArtifact(artifact, check, recordingGit(calls)), undefined);
+	assert.equal(existsSync(path), false, "the clean worktree is removed");
+	const remove = calls.filter(({ args }) => args.includes("remove"));
+	assert.equal(remove.length, 1);
+	assert.equal(isInside(path, remove[0].cwd), false, `git worktree remove runs outside the worktree, not in ${remove[0].cwd}`);
+	assert.ok(!remove[0].args.some((arg) => arg === "--force" || arg === "-f"), "Git keeps refusing dirty worktrees");
+	assert.equal(remove[0].args.at(-1), path, "the checked path is one argument, never shell text");
+	assert.deepEqual(readFileSync(join(source, "a.txt")), before, "the repository's files are untouched");
+	assert.equal(git(source, "status", "--porcelain", "--untracked-files=all"), "");
+	assert.equal(worktreeRows(source), 1, "the removed worktree is pruned from the repository");
+});
+
+test("S6: a worktree that became dirty or untracked after the check is kept and Git's refusal is reported", async (t) => {
+	const fx = fixture(t);
+	const source = origin(fx);
+	const changes: [string, string, string][] = [["dirty-wt", "a.txt", "changed\n"], ["untracked-wt", "new.txt", "new\n"]];
+	for (const [name, file, content] of changes) {
+		const path = join(fx.work, name);
+		git(source, "worktree", "add", "-q", "-b", name, path);
+		const artifact = worktreeArtifact(path);
+		const check = await removable(artifact);
+		writeFileSync(join(path, file), content);
+		// The check itself keeps it (unchanged behavior)...
+		assert.deepEqual(await scratchLib.checkArtifact(artifact, []), { state: "kept", reason: "uncommitted changes" }, name);
+		// ...and a removal racing the change is refused by Git.
+		const calls: GitCall[] = [];
+		assert.equal(await scratchLib.removeArtifact(artifact, check, recordingGit(calls)), "git worktree remove failed", name);
+		assert.equal(calls.filter(({ args }) => args.includes("remove")).length, 1, name);
+		assert.equal(readFileSync(join(path, file), "utf8"), content, `${name} keeps its work`);
+	}
+	assert.equal(worktreeRows(source), 3, "both worktrees stay registered");
+});
+
+test("S6: a missing, relative, foreign, or inner common directory fails closed without running a removal", async (t) => {
+	const fx = fixture(t);
+	const source = origin(fx);
+	const other = join(fx.work, "other");
+	mkdirSync(other);
+	git(other, "init", "-q");
+	writeFileSync(join(other, "b.txt"), "other\n");
+	git(other, "add", "b.txt");
+	git(other, "commit", "-q", "-m", "other");
+	const path = join(fx.work, "guarded-wt");
+	git(source, "worktree", "add", "-q", "-b", "guarded-wt", path);
+	const artifact = worktreeArtifact(path);
+	const check = await removable(artifact);
+	assert.ok(check.commonDir, "the check records the verified common directory");
+	const otherBefore = git(other, "worktree", "list", "--porcelain");
+	const invalid: [string, string | undefined][] = [
+		["missing", undefined],
+		["empty", ""],
+		["relative", join("..", "origin", ".git")],
+		["nonexistent", join(fx.work, "gone", ".git")],
+		["another repository", join(other, ".git")],
+		["inside the worktree", path],
+	];
+	for (const [label, commonDir] of invalid) {
+		const calls: GitCall[] = [];
+		assert.equal(await scratchLib.removeArtifact(artifact, { ...check, commonDir }, recordingGit(calls)), "Git repository unavailable", label);
+		assert.deepEqual(calls.filter(({ args }) => args.includes("remove") || args.includes("prune")), [], `${label}: nothing is removed or pruned`);
+		assert.ok(existsSync(join(path, "a.txt")), `${label}: the worktree stays`);
+	}
+	assert.equal(worktreeRows(source), 2, "the worktree stays registered");
+	assert.equal(git(other, "worktree", "list", "--porcelain"), otherBefore, "the other repository is untouched");
+	assert.equal(readFileSync(join(other, "b.txt"), "utf8"), "other\n");
+	// Control: the verified common directory removes it.
+	assert.equal(await scratchLib.removeArtifact(artifact, check), undefined);
+	assert.equal(existsSync(path), false);
+});
+
+test("S6: a worktree replaced while its common directory is verified again is kept and nothing is removed or pruned", async (t) => {
+	const fx = fixture(t);
+	const source = origin(fx);
+	const path = join(fx.work, "swapped-wt");
+	git(source, "worktree", "add", "-q", "-b", "swapped-wt", path);
+	const artifact = worktreeArtifact(path);
+	const check = await removable(artifact);
+	const calls: GitCall[] = [];
+	const record = recordingGit(calls);
+	// The swap lands right after the --git-common-dir answer, before the removal.
+	const swappingGit = async (args: string[], cwd: string) => {
+		const result = await record(args, cwd);
+		if (args.includes("--git-common-dir")) {
+			renameSync(path, join(fx.work, "swapped-wt-old"));
+			mkdirSync(path);
+			writeFileSync(join(path, "replacement.txt"), "replacement bytes\n");
+		}
+		return result;
+	};
+	assert.equal(await scratchLib.removeArtifact(artifact, check, swappingGit), "replaced after the check");
+	assert.equal(calls.filter(({ args }) => args.includes("--git-common-dir")).length, 1, "the swap happened during the verification");
+	assert.deepEqual(calls.filter(({ args }) => args.includes("remove") || args.includes("prune")), [], "nothing is removed or pruned");
+	assert.equal(readFileSync(join(path, "replacement.txt"), "utf8"), "replacement bytes\n", "the replacement is untouched");
+	assert.deepEqual(readdirSync(path), ["replacement.txt"]);
+	assert.ok(existsSync(join(fx.work, "swapped-wt-old", "a.txt")), "the moved worktree is untouched");
+	assert.equal(worktreeRows(source), 2, "the worktree stays registered");
+});
+
+test("S6: a worktree path with shell metacharacters, Unicode, and spaces is one final Git argument and only that worktree is removed", async (t) => {
+	const fx = fixture(t);
+	const source = origin(fx);
+	// Characters every supported filesystem accepts; a shell would expand or split them.
+	const name = "wt $(touch pwned) ; & 'q' `touch bt` %HOME% ! ñ 日本 end";
+	const path = join(fx.work, name);
+	const sibling = join(fx.work, "wt");
+	git(source, "worktree", "add", "-q", "-b", "odd-name", path);
+	git(source, "worktree", "add", "-q", "-b", "sibling", sibling);
+	const artifact = worktreeArtifact(path);
+	const check = await removable(artifact);
+	const before = readFileSync(join(source, "a.txt"));
+	const calls: GitCall[] = [];
+	assert.equal(await scratchLib.removeArtifact(artifact, check, recordingGit(calls)), undefined);
+	const remove = calls.filter(({ args }) => args.includes("remove"));
+	assert.equal(remove.length, 1);
+	assert.deepEqual(remove[0].args.slice(1), ["worktree", "remove", path], "the whole path is the one final argument");
+	assert.match(remove[0].args[0], /^--git-dir=/);
+	assert.equal(isInside(path, remove[0].cwd), false);
+	assert.equal(existsSync(path), false, "the intended worktree is removed");
+	assert.ok(existsSync(join(sibling, "a.txt")), "a worktree sharing the path's prefix stays");
+	assert.deepEqual(readdirSync(fx.work).sort(), ["origin", "wt"], "no file was created by shell expansion");
+	assert.ok(!["pwned", "bt"].some((file) => existsSync(join(source, file)) || existsSync(join(sibling, file))));
+	assert.deepEqual(readFileSync(join(source, "a.txt")), before);
+	assert.equal(worktreeRows(source), 2, "only the intended worktree is pruned");
+	assert.match(git(source, "worktree", "list", "--porcelain"), /[\\/]wt\n/);
 });
 
 test("S6/S8: the command help names list and clean", async (t) => {
@@ -954,7 +1125,7 @@ test("advisories S6: a reload that cannot recover the scratch restores the ledge
 	await second.start("reload");
 	assert.equal(dirname(env.TMPDIR!), fx.base, "the new scratch nests under the inherited TMPDIR, not the old scratch");
 	assert.match(basename(env.TMPDIR!), SCRATCH_NAME);
-	assert.deepEqual(readLedger(fx, "s-1").inherited, { TMPDIR: fx.base });
+	assert.deepEqual(readLedger(fx, "s-1").inherited, inheritedTemp(fx.base));
 	await second.shutdown("quit");
 	assert.equal(env.TMPDIR, fx.base);
 });
@@ -996,7 +1167,8 @@ test("advisories S6: a reload without a readable ledger never inherits a gpXXXXX
 	await second.start("reload");
 	assert.equal(dirname(env.TMPDIR!), fx.base, "the new scratch is not nested in the old one");
 	assert.notEqual(env.TMPDIR, old);
-	assert.deepEqual(readLedger(fx, "s-1").inherited, { TMPDIR: fx.base });
+	// Without a ledger every temp variable that names the old scratch falls back to its parent.
+	assert.deepEqual(readLedger(fx, "s-1").inherited, inheritedTemp(fx.base, fx.base));
 	await second.shutdown("quit");
 	assert.equal(env.TMPDIR, fx.base);
 	// Control: at startup a gpXXXXXX TMPDIR (a Pi started inside another session) is inherited as it is.
@@ -1072,12 +1244,16 @@ test("perf: a failed ledger write leaves the previous ledger file intact", async
 	const path = ledgerFile(fx, "intact");
 	const ledger: ScratchLedger = { version: LEDGER_VERSION, sessionId: "intact", pid: 1, processStartedAt: new Date(0).toISOString(), cwd: fx.cwd, tempRoot: null, inherited: {}, scratchDir: null, artifacts: [{ kind: "clone", path: join(fx.work, "kept"), command: "git clone", recordedAt: new Date(0).toISOString() }] };
 	await scratchLib.writeLedger(path, ledger);
-	chmodSync(dirname(path), 0o500);
+	// Windows ignores a directory's write bits, so there the rename fails through the fs seam instead.
+	const rename = scratchLib.ledgerFs.rename;
+	if (windows) scratchLib.ledgerFs.rename = async () => { throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" }); };
+	else chmodSync(dirname(path), 0o500);
 	try {
 		await assert.rejects(() => scratchLib.writeLedger(path, { ...ledger, sessionId: "lost" }));
 		assert.equal(scratchLib.readLedger(path)?.sessionId, "intact", "the previous ledger file survives the failed write");
 		assert.deepEqual(readdirSync(dirname(path)).filter((name) => name.endsWith(".tmp")), [], "no temp file is left behind");
 	} finally {
-		chmodSync(dirname(path), 0o700);
+		if (windows) scratchLib.ledgerFs.rename = rename;
+		else chmodSync(dirname(path), 0o700);
 	}
 });

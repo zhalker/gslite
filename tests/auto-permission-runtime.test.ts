@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, mkdirSync, symlinkSync, linkSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, symlinkSync, linkSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AutoPermissionRuntime } from "../lib/auto-permission-runtime.ts";
@@ -787,6 +787,69 @@ test("S5: URL-scheme paths such as file:// are not in-project reads",async t=>{
  }
 });
 
+// T7: Windows drive-absolute paths are local; drive-relative, UNC, device and non-drive scheme paths are not.
+test("S5: Windows drive-absolute paths stay local; drive-relative, UNC, device and schemes reach the classifier",{skip:process.platform!=="win32"},async t=>{
+ const f=fixture(t);f.input("Look around the project.");
+ mkdirSync(join(f.cwd,"src"));writeFileSync(join(f.cwd,"src","a.ts"),"x");
+ // An in-root absolute path with a drive letter skips the classifier in any drive casing or separator form.
+ const absolute=join(f.cwd,"src","a.ts");
+ const otherCaseDrive=absolute.replace(/^[a-z]/i,c=>c===c.toUpperCase()?c.toLowerCase():c.toUpperCase());
+ const forwardSlash=absolute.replace(/\\/g,"/");
+ for(const path of [absolute,otherCaseDrive,forwardSlash]) {
+  const before=f.requests.length;
+  await f.execute("read",{path});
+  assert.equal(f.requests.length,before,`read ${path} stays local`);
+ }
+ // Drive-relative, UNC, device and non-drive scheme paths all still reach the classifier.
+ const drive=absolute.slice(0,2); // e.g. "C:"
+ const cases:[string,unknown][]=[["read",{path:`${drive}foo`}],["read",{path:"\\\\server\\share\\a.ts"}],
+  ["read",{path:"\\\\.\\COM1"}],["read",{path:"\\\\?\\C:\\Windows\\win.ini"}],["read",{path:"http://example.test/a.ts"}]];
+ for(const [name,input] of cases) {
+  const before=f.requests.length;
+  await f.execute(name,input);
+  assert.equal(f.requests.length,before+1,`${name} ${JSON.stringify(input)} reaches the classifier`);
+ }
+});
+
+// T7: shared read tools on in-project drive paths and a junction-local target skip the classifier; junction-outside still reaches it.
+test("S5: shared read tools and junctions keep local targets unchecked and classify junction-outside",{skip:process.platform!=="win32"},async t=>{
+ const f=fixture(t);f.input("Look around the project.");
+ mkdirSync(join(f.cwd,"src"));writeFileSync(join(f.cwd,"src","a.ts"),"x");
+ const outside=mkdtempSync(join(tmpdir(),"auto-junc-"));t.after(()=>rmSync(outside,{recursive:true,force:true}));
+ writeFileSync(join(outside,"secret.txt"),"outside-bytes");
+ symlinkSync(join(f.cwd,"src"),join(f.cwd,"src-link"));
+ symlinkSync(outside,join(f.cwd,"out-link"));
+ // In-project drive-absolute paths (both separators) and junction-local skip the classifier for every shared read tool.
+ const dir=join(f.cwd,"src");
+ const local:[string,unknown][]=[["read",{path:join(dir,"a.ts")}],["read",{path:join(dir,"a.ts").replace(/\\/g,"/")}],
+  ["grep",{pattern:"x",path:dir}],["find",{pattern:"*.ts",path:dir}],["ls",{path:dir}],["read",{path:"src-link/a.ts"}]];
+ for(const [name,input] of local) {
+  const before=f.requests.length;
+  await f.execute(name,input);
+  assert.equal(f.requests.length,before,`${name} ${JSON.stringify(input)} stays local`);
+ }
+ // Junction-outside still reaches the classifier.
+ for(const [name,input] of [["read",{path:"out-link/secret.txt"}],["grep",{pattern:"x",path:"out-link"}],["ls",{path:"out-link"}]] as [string,unknown][]) {
+  const before=f.requests.length;
+  await f.execute(name,input);
+  assert.equal(f.requests.length,before+1,`${name} ${JSON.stringify(input)} reaches the classifier`);
+ }
+});
+
+// T7: a denied outside read stays unexecuted; its bytes and the classifier's action history are unchanged.
+test("S5: a denied outside read stays unexecuted and leaves bytes and action history unchanged",{skip:process.platform!=="win32"},async t=>{
+ const f=fixture(t);f.input("Look around the project.");
+ const outside=mkdtempSync(join(tmpdir(),"auto-deny-"));t.after(()=>rmSync(outside,{recursive:true,force:true}));
+ const secret=join(outside,"secret.txt");writeFileSync(secret,"outside-bytes");
+ f.setResponse({status:"available",decision:"deny",reason:"Fixture restriction"});
+ const denied=await f.execute("read",{path:secret});
+ assert.equal(denied.executions,0,"denied outside read is not executed");
+ assert.equal(readFileSync(secret,"utf8"),"outside-bytes","denied read leaves bytes unchanged");
+ f.setResponse({status:"available",decision:"allow"});
+ await f.execute("bash",{command:"git status"});
+ assert.deepEqual(f.requests.at(-1).priorActions,[],"denied read leaves no prior-action record");
+});
+
 test("S5: a directory read that contains the config home or the user's home keeps the classifier",async t=>{
  const f=fixture(t);f.input("Look around the project.");
  for(const [name,input] of [["grep",{pattern:"."}],["grep",{pattern:".",path:"."}],["find",{pattern:"*"}],["ls",{}],["ls",{path:"."}]] as [string,unknown][]) {
@@ -795,8 +858,12 @@ test("S5: a directory read that contains the config home or the user's home keep
   assert.equal(f.requests.length,before+1,`${name} ${JSON.stringify(input)} contains the config home`);
  }
  mkdirSync(join(f.cwd,"sub","home"),{recursive:true});mkdirSync(join(f.cwd,"src"));
- const previous=process.env.HOME;process.env.HOME=join(f.cwd,"sub","home");
- t.after(()=>{if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;});
+ // Node resolves the home from USERPROFILE on Windows and HOME on POSIX; set both so the isolated home below is what homedir() reports on every platform.
+ const home=join(f.cwd,"sub","home");
+ const previous=process.env.HOME,previousProfile=process.env.USERPROFILE;
+ process.env.HOME=home;process.env.USERPROFILE=home;
+ t.after(()=>{if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;
+  if(previousProfile===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=previousProfile;});
  for(const path of ["sub","sub/home"]) {
   const before=f.requests.length;
   await f.execute("ls",{path});

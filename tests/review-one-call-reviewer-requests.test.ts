@@ -37,6 +37,24 @@ const MATERIALIZER = [
 	"env | LC_ALL=C sort",
 	"",
 ].join("\n");
+// Windows cannot spawn an extensionless shell script (CreateProcess needs a PE
+// image, and spawn with shell:false never runs .cmd/.bat), so there the
+// dev-binary override names the real Node executable and NODE_OPTIONS preloads
+// this equivalent JavaScript materializer. It acts only on the relay's
+// `review ...` invocation (Node has already resolved that first argument to an
+// absolute path, so it is recovered by basename) and ends the process itself,
+// so Node never loads it as a main module; any other Node child that inherits
+// NODE_OPTIONS runs unchanged.
+const NODE_FAKE_MARKER_ENV = "GENTLE_PI_TEST_NODE_FAKE";
+const WINDOWS_MATERIALIZER = `if (process.env.${NODE_FAKE_MARKER_ENV} === "1" && process.argv[1] !== undefined && require("node:path").basename(process.argv[1]) === "review") {
+	const fs = require("node:fs");
+	const lines = ["fixture materialized prompt; not real review content", "cwd=" + fs.realpathSync.native(process.cwd())];
+	for (const argument of ["review", ...process.argv.slice(2)]) lines.push("arg=" + argument);
+	for (const entry of Object.entries(process.env).map(([key, value]) => key + "=" + value).sort()) lines.push(entry);
+	fs.writeSync(1, lines.join("\\n") + "\\n");
+	process.exit(0);
+}
+`;
 
 let root: string | undefined;
 let repo = "";
@@ -52,10 +70,19 @@ before(() => {
 	writeFileSync(join(config, "models.json"), `${JSON.stringify(ROUTING, null, 2)}\n`);
 	const agentHome = join(root, "agent");
 	mkdirSync(agentHome);
-	const materializer = join(root, "gentle-ai-materializer");
-	writeFileSync(materializer, MATERIALIZER);
-	chmodSync(materializer, 0o755);
-	const environment = { GENTLE_PI_CONFIG_HOME: config, GENTLE_PI_AGENT_HOME: agentHome, [GENTLE_AI_DEV_BINARY_ENV]: materializer };
+	let materializer: string;
+	let materializerEnvironment: Record<string, string> = {};
+	if (process.platform === "win32") {
+		const script = join(root, "gentle-ai-materializer.cjs");
+		writeFileSync(script, WINDOWS_MATERIALIZER);
+		materializer = process.execPath;
+		materializerEnvironment = { NODE_OPTIONS: `--require ${JSON.stringify(script)}`, [NODE_FAKE_MARKER_ENV]: "1" };
+	} else {
+		materializer = join(root, "gentle-ai-materializer");
+		writeFileSync(materializer, MATERIALIZER);
+		chmodSync(materializer, 0o755);
+	}
+	const environment = { GENTLE_PI_CONFIG_HOME: config, GENTLE_PI_AGENT_HOME: agentHome, [GENTLE_AI_DEV_BINARY_ENV]: materializer, ...materializerEnvironment };
 	for (const [key, value] of Object.entries(environment)) { previous[key] = process.env[key]; process.env[key] = value; }
 });
 after(() => {
