@@ -122,7 +122,11 @@ test("native bootstrap compares HOME case-insensitively on Windows only", t => {
 	mkdirSync(join(home, "project"), { recursive: true });
 	const differentlyCasedHome = home.toUpperCase();
 	assert.equal(safeBootstrapDirectory(home, { home: differentlyCasedHome, platform: "win32" }), undefined);
-	assert.equal(safeBootstrapDirectory(home, { home: differentlyCasedHome, platform: "linux" }), home);
+	// Case-sensitive comparison is only observable where the filesystem itself is case-sensitive:
+	// `node:path.relative` is case-insensitive on win32, so this control cannot run there.
+	if (process.platform !== "win32") {
+		assert.equal(safeBootstrapDirectory(home, { home: differentlyCasedHome, platform: "linux" }), home);
+	}
 	assert.equal(safeBootstrapDirectory(join(home, "project"), { home: differentlyCasedHome, platform: "win32" }), join(home, "project"));
 });
 
