@@ -246,17 +246,9 @@ The launcher resolves the release, downloads the archive for the current platfor
 
 GSLite's fullscreen layout shows the live-work rail (Todos, Jobs, Agents) in a side panel beside the transcript and the Status bar in a bottom panel below the dock. On pi-rust these mount on the host's native fullscreen slots (`setSidePanel` and `setBottomBar`), which pi-rust first ships in v0.12.72. pi-rust owns the slot layout: GSLite hands it a fixed-width side component and a bottom component instead of replacing the whole fullscreen layout tree, so the side panel sits beside the transcript (not the whole dock) and the bottom panel sits below the dock. With header placement set to `top`, its model, context, cost, and usage information is shown in that bottom panel rather than above the transcript; this leaves the host's startup header intact.
 
-The bundled runtime is pinned to pi-rust v0.12.56, which predates the slot API. GSLite detects the slots when the host loads and installs the panels only when both are present; on an older host it keeps the earlier behavior, so the fullscreen layout shows no side or bottom panels and the regular-mode dock is unchanged. The pin stays at v0.12.56 here — a separate step updates it just before the next release.
+The bundled runtime is pinned to pi-rust v0.12.77, which ships the slot API, so the fullscreen panels appear on the default runtime. GSLite still detects the slots when the host loads and installs the panels only when both are present; on an older host it keeps the earlier behavior, so the fullscreen layout shows no side or bottom panels and the regular-mode dock is unchanged.
 
-To run the fullscreen panels now, activate a newer pi-rust with the existing update command:
-
-```sh
-gslite update 0.12.72
-```
-
-That installs v0.12.72 into the active runtime slot and writes `current.json`, so later `gslite` launches use it; the packaged pin is unchanged, and a later bare `gslite update` still moves to the latest published release.
-
-Current limitation: pi-rust v0.12.72 does not forward mouse input to the JavaScript components mounted in its slots, so the fullscreen panels are visual only there. Handling mouse input in the slots is a separate follow-up and is not addressed here.
+Current limitation: pi-rust does not forward mouse input to the JavaScript components mounted in its slots, so the fullscreen panels are visual only there. Handling mouse input in the slots is a separate follow-up and is not addressed here.
 
 ## Upgrade GSLite
 
