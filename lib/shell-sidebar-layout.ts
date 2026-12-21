@@ -488,7 +488,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		}, { width: SIDEBAR_RAIL_COLUMNS });
 		slots.setBottomBar(() => ({
 			render(width: number) {
-				prepare(tui.terminal.columns, slotRoot);
+				if (!prepare(tui.terminal.columns, slotRoot)) return [];
 				return statusLines.map((line) => truncateToWidth(line, width, "…"));
 			},
 			invalidate: statusBar.invalidate.bind(statusBar),

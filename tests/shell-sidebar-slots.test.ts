@@ -364,6 +364,29 @@ test("a throwing rail part falls back to an empty side and the native footer", (
 	}
 });
 
+test("a failing rail frame does not leak the previous bottom status lines", () => {
+	const host = slotHost("fullscreen", 160);
+	const slots = makeSlots();
+	let throwing = false;
+	const disposeStatus = sidebarStatusBar(host.tui, { render: () => ["STATUS LINE"], invalidate() {} });
+	const part = sidebarPart(host.tui, "todo", { render: () => ["bottom fallback"], invalidate() {}, dispose() {} }, {
+		render: () => { if (throwing) throw new Error("boom"); return ["TODO one"]; },
+		invalidate() {},
+	});
+	const uninstall = installSidebar(host.tui, theme, () => "auto", () => "split", () => "comfortable", slots.slots);
+	try {
+		assert.match(slots.side!.render(SIDEBAR_RAIL_COLUMNS).join("\n"), /TODO one/);
+		assert.match(slots.bottom!.render(160).join(""), /STATUS LINE/, "a successful frame populates the bottom status");
+		throwing = true;
+		invalidateSidebar(host.tui);
+		assert.deepEqual(slots.bottom!.render(160), [], "a failing frame must not return the previous bottom status");
+	} finally {
+		uninstall();
+		part.dispose?.();
+		disposeStatus();
+	}
+});
+
 test("bottom and hidden placements leave the rail empty and publish the right ownership", () => {
 	for (const placement of ["bottom", "hidden"] as const) {
 		const host = slotHost("fullscreen", 160);
