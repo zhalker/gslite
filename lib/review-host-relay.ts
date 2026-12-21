@@ -811,6 +811,22 @@ export async function runReviewHostRelayReviewerGroup(
 	return settled.map((result) => (result as PromiseFulfilledResult<ReviewHostRelayPreparedResult>).value);
 }
 
+// Test seam: replaces only the removal of the relay's own result staging
+// directory, so a test can reproduce a cleanup failure where directory
+// permissions cannot (Windows ignores a directory's read-only attribute when
+// its entries are deleted). Module-local and set only by in-process callers;
+// no environment variable or request field reaches it.
+type ReviewHostRelayStagingCleanup = (directory: string) => Promise<void>;
+let stagingCleanupForTesting: ReviewHostRelayStagingCleanup | undefined;
+
+export function setReviewHostRelayStagingCleanupForTesting(cleanup: ReviewHostRelayStagingCleanup | undefined): void {
+	stagingCleanupForTesting = cleanup;
+}
+
+function removeResultStaging(directory: string): Promise<void> {
+	return stagingCleanupForTesting === undefined ? rm(directory, { recursive: true, force: true }) : stagingCleanupForTesting(directory);
+}
+
 /**
  * Submits one already-reviewed opaque result through the exact provider-owned
  * completing form. Only the provider-declared artifact slot is substituted.
@@ -871,7 +887,7 @@ export async function submitReviewHostRelayPreparedResult(prepared: ReviewHostRe
 		throw error;
 	} finally {
 		try {
-			await observeReviewRelayPhase(request.observePhase, "cleanup", () => rm(stagingDirectory, { recursive: true, force: true }));
+			await observeReviewRelayPhase(request.observePhase, "cleanup", () => removeResultStaging(stagingDirectory));
 		} catch (error) {
 			if (!primaryFailure) {
 				throw new ReviewHostRelayError(

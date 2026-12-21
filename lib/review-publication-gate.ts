@@ -142,6 +142,49 @@ function runGateGit(cwd: string, args: readonly string[]): string {
 	return result.stdout.trim();
 }
 
+// The push-destination advertisement probes (`git ls-remote --refs <url> ...`).
+// The default runner is the only production path: `git` resolved from PATH,
+// shell:false, the gate's own argv, cwd and publication probe environment.
+// The test seam sees exactly those inputs plus the default runner, so a test
+// can answer one probe deterministically (a duplicated advertisement that no
+// real Git server produces) and delegate the rest. It is module-local and set
+// only by in-process callers; no environment variable reaches it, and every
+// caller keeps its own fail-closed checks on the returned result.
+export type PublicationLsRemoteRunnerV1 = (
+	args: readonly string[],
+	options: { cwd: string; env: NodeJS.ProcessEnv },
+) => { status: number | null; stdout: string; error?: Error };
+
+export type PublicationLsRemoteTestRunnerV1 = (
+	args: readonly string[],
+	options: { cwd: string; env: NodeJS.ProcessEnv },
+	runDefault: PublicationLsRemoteRunnerV1,
+) => { status: number | null; stdout: string; error?: Error };
+
+let publicationLsRemoteRunnerForTesting: PublicationLsRemoteTestRunnerV1 | undefined;
+
+export function setPublicationLsRemoteRunnerForTestingV1(runner: PublicationLsRemoteTestRunnerV1 | undefined): void {
+	publicationLsRemoteRunnerForTesting = runner;
+}
+
+const defaultPublicationLsRemoteRunner: PublicationLsRemoteRunnerV1 = (args, options) => {
+	const result = spawnSync("git", args, {
+		cwd: options.cwd,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+		env: options.env,
+		windowsHide: true,
+	});
+	return { status: result.status, stdout: result.stdout ?? "", ...(result.error === undefined ? {} : { error: result.error }) };
+};
+
+function runPublicationLsRemote(cwd: string, args: readonly string[]): { status: number | null; stdout: string; error?: Error } {
+	const options = { cwd, env: publicationProbeGitEnvironment() };
+	return publicationLsRemoteRunnerForTesting === undefined
+		? defaultPublicationLsRemoteRunner(args, options)
+		: publicationLsRemoteRunnerForTesting(args, options, defaultPublicationLsRemoteRunner);
+}
+
 function repositoryRootForGate(cwd: string): string {
 	return runGateGit(cwd, ["rev-parse", "--show-toplevel"]);
 }
@@ -204,13 +247,7 @@ export function resolvePushRemoteRefV1(
 		throw publicationError(`${label} publication destination changed or does not match`);
 	}
 	if (!isFullRef(ref)) throw publicationError(`${label} is not a full ref`);
-	const result = spawnSync("git", ["ls-remote", "--refs", destination.url, ref], {
-		cwd,
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-		env: publicationProbeGitEnvironment(),
-		windowsHide: true,
-	});
+	const result = runPublicationLsRemote(cwd, ["ls-remote", "--refs", destination.url, ref]);
 	if (result.error || result.status !== 0) throw publicationError(`${label} could not be resolved`);
 	if (result.stdout.length === 0) return { destination, object_id: null };
 	const rows = result.stdout.split(/\r?\n/).filter(Boolean);
@@ -241,13 +278,7 @@ export function resolvePushDestinationRefV1(
 	});
 	if (formatCheck.error || formatCheck.status !== 0) throw publicationError(`${label} is malformed`);
 	const destination = resolveConfiguredPushDestinationV1(cwd, remote);
-	const result = spawnSync("git", ["ls-remote", "--refs", destination.url], {
-		cwd,
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-		env: publicationProbeGitEnvironment(),
-		windowsHide: true,
-	});
+	const result = runPublicationLsRemote(cwd, ["ls-remote", "--refs", destination.url]);
 	if (result.error || result.status !== 0) throw publicationError(`${label} could not be resolved`);
 	const rows = result.stdout.split(/\r?\n/).filter(Boolean);
 	const advertised = rows.flatMap((line) => {
@@ -273,13 +304,7 @@ export function pushRemoteAdvertisesObjectV1(
 ): boolean {
 	const destination = resolveConfiguredPushDestinationV1(cwd, remote);
 	if (destination.destination_id !== expectedDestinationId) throw publicationError("Push parent publication destination changed or does not match");
-	const result = spawnSync("git", ["ls-remote", "--refs", destination.url], {
-		cwd,
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-		env: publicationProbeGitEnvironment(),
-		windowsHide: true,
-	});
+	const result = runPublicationLsRemote(cwd, ["ls-remote", "--refs", destination.url]);
 	if (result.error || result.status !== 0) throw publicationError("Push parent advertisement could not be resolved");
 	const rows = result.stdout.split(/\r?\n/).filter(Boolean);
 	const advertised = rows.flatMap((line) => {

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { createNodeExecFileAdapter } from "../lib/native-review-cli.ts";
 import { setBundledInstallForTesting } from "../lib/gentle-shell-bundled.ts";
@@ -22,6 +23,7 @@ import {
 	prepareReviewHostRelaySlot,
 	runReviewHostRelayReviewerGroup,
 	runReviewHostRelaySlot,
+	setReviewHostRelayStagingCleanupForTesting,
 	submitReviewHostRelayPreparedResult,
 	type ReviewHostRelayPreparedResult,
 	type ReviewHostRelayRequest,
@@ -46,12 +48,52 @@ import { decodeReviewNextTransitionV3, type ReviewCaptureSubmissionV1, type Revi
 // wrappers in related review tests), this is a shebang script written into a
 // scratch directory; a node script is used so binary-unsafe bytes survive
 // verbatim.
+//
+// Windows cannot spawn an extensionless shebang script (CreateProcess needs a
+// PE image, and spawn with shell:false never runs .cmd/.bat), so there the
+// fake runs inside the real Node executable instead: the relay spawns
+// process.execPath and NODE_OPTIONS preloads the fake script, which ends
+// every invocation itself, so Node never resolves the relay's first argument
+// as a main module. Node has already resolved that argument ("review",
+// "version") to an absolute path by then, so the fake recovers it by basename.
+// POSIX keeps the shebang executable unchanged.
 // ---------------------------------------------------------------------------
 
-const FAKE_GENTLE_AI = `#!/usr/bin/env node
-const fs = require("node:fs");
+const NODE_FAKE_MARKER_ENV = "GENTLE_PI_TEST_NODE_FAKE";
+const NODE_FAKE_PRELUDE = `const preloaded = process.env.${NODE_FAKE_MARKER_ENV} === "1";
+if (preloaded) {
+	for (const [stream, fd] of [[process.stdout, 1], [process.stderr, 2]]) {
+		stream.write = (chunk, encoding, callback) => {
+			require("node:fs").writeSync(fd, chunk);
+			const done = typeof encoding === "function" ? encoding : callback;
+			if (typeof done === "function") done();
+			return true;
+		};
+	}
+}
+`;
+
+interface NodeFake {
+	executable: string;
+	environment: Record<string, string>;
+}
+
+/** Installs a fake gentle-ai executable written in JavaScript; see the note above for the win32 form. */
+function installNodeFake(directory: string, name: string, source: string): NodeFake {
+	if (process.platform !== "win32") {
+		const executable = join(directory, name);
+		writeFileSync(executable, `#!/usr/bin/env node\n${NODE_FAKE_PRELUDE}${source}`);
+		chmodSync(executable, 0o755);
+		return { executable, environment: {} };
+	}
+	const script = join(directory, `${name}.cjs`);
+	writeFileSync(script, `${NODE_FAKE_PRELUDE}${source}`);
+	return { executable: process.execPath, environment: { NODE_OPTIONS: `--require ${JSON.stringify(script)}`, [NODE_FAKE_MARKER_ENV]: "1" } };
+}
+
+const FAKE_GENTLE_AI = `const fs = require("node:fs");
 const path = require("node:path");
-const argv = process.argv.slice(2);
+const argv = preloaded ? [path.basename(process.argv[1]), ...process.argv.slice(2)] : process.argv.slice(2);
 if (process.env.RELAY_FAKE_LOG) fs.appendFileSync(process.env.RELAY_FAKE_LOG, JSON.stringify({ argv, cwd: process.cwd(), contract: process.env.${GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV} ?? null, home: process.env.GENTLE_AI_HOME ?? null }) + "\\n");
 if (argv.some((token) => token === "--materialize" || token.startsWith("--materialize="))) {
 	const mode = process.env.RELAY_FAKE_MATERIALIZE_MODE || "ok";
@@ -73,7 +115,7 @@ if (inputToken !== undefined) {
 		const accepted = JSON.stringify({ schema: "gentle-ai.review-result-artifact/v2", admission_decision: "completed" });
 		if (mode === "cleanup-fail") {
 			process.stdout.write(accepted, () => {
-				fs.chmodSync(path.dirname(path.dirname(inputPath)), 0o500);
+				if (process.platform !== "win32") fs.chmodSync(path.dirname(path.dirname(inputPath)), 0o500);
 				process.exit(0);
 			});
 			return;
@@ -81,7 +123,7 @@ if (inputToken !== undefined) {
 		process.stdout.write(accepted);
 		process.exit(0);
 	}
-	if (mode === "refuse-cleanup-fail") fs.chmodSync(path.dirname(path.dirname(inputPath)), 0o500);
+	if (mode === "refuse-cleanup-fail" && process.platform !== "win32") fs.chmodSync(path.dirname(path.dirname(inputPath)), 0o500);
 	if (mode === "admit") {
 		// Go's admission refusal shape: a schema-bounded failure/v2 envelope on
 		// stdout, the operator line with the typed code suffix on stderr, exit 1.
@@ -117,15 +159,15 @@ interface RelayHarness {
 function harness(t: test.TestContext, overrides: Record<string, string> = {}): RelayHarness {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-relay-harness-")));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
-	const gentleAi = join(directory, "gentle-ai");
-	writeFileSync(gentleAi, FAKE_GENTLE_AI);
-	chmodSync(gentleAi, 0o755);
+	const fake = installNodeFake(directory, "gentle-ai", FAKE_GENTLE_AI);
+	const gentleAi = fake.executable;
 	const logPath = join(directory, "gentle-ai.log");
 	const submitCapturePath = join(directory, "submitted.bin");
 	const targetCwd = join(directory, "target-worktree");
 	mkdirSync(targetCwd);
 	const environment: NodeJS.ProcessEnv = {
 		...process.env,
+		...fake.environment,
 		RELAY_FAKE_LOG: logPath,
 		RELAY_FAKE_SUBMIT_CAPTURE: submitCapturePath,
 		...overrides,
@@ -255,14 +297,19 @@ async function rejectsWithRelayError(promise: Promise<unknown>, kind: string, st
 
 test("the central native CLI runner declares the relay contract on every gentle-ai spawn", async (t) => {
 	const fixture = harness(t);
-	const probe = join(fixture.directory, "env-probe");
-	writeFileSync(probe, `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ contract: process.env.${GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV} ?? null }));\n`);
-	chmodSync(probe, 0o755);
-	const hadContract = Object.prototype.hasOwnProperty.call(process.env, GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV);
-	const previous = process.env[GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV];
+	// The adapter spawns with the ambient process environment, so the win32
+	// preload variables are set there for this test only and restored after.
+	const probeFake = installNodeFake(fixture.directory, "env-probe", `process.stdout.write(JSON.stringify({ contract: process.env.${GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV} ?? null }), () => process.exit(0));\n`);
+	const probe = probeFake.executable;
+	const ambientKeys = [GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV, ...Object.keys(probeFake.environment)];
+	const ambient = new Map(ambientKeys.map((key) => [key, Object.prototype.hasOwnProperty.call(process.env, key) ? process.env[key] : undefined]));
 	delete process.env[GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV];
+	Object.assign(process.env, probeFake.environment);
 	t.after(() => {
-		if (hadContract) process.env[GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV] = previous;
+		for (const [key, value] of ambient) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
 	});
 	const adapter = createNodeExecFileAdapter();
 	for (const argv of [["version"], ["review", "status", "--cwd", fixture.directory]]) {
@@ -838,12 +885,48 @@ test("a submission the fake admits with the expected subject still completes", a
 	assert.equal(JSON.parse(result.submission).admission_decision, "completed");
 });
 
-test("submission refusal preserves its primary evidence when result staging cleanup also fails", async (t) => {
-	const fixture = harness(t, { RELAY_FAKE_SUBMIT_MODE: "refuse-cleanup-fail" });
-	const scratchParent = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-relay-primary-failure-")));
+// Result staging cleanup failure. POSIX reproduces it for real: TMPDIR moves
+// staging under a scratch parent and the fake gentle-ai removes write
+// permission from that parent (0o500), so removing the staging directory
+// fails. Windows honours neither (os.tmpdir() reads TEMP/TMP, and a
+// directory's read-only attribute does not stop deleting its entries), so
+// there the relay's test-only cleanup seam removes the staging directory and
+// then fails the way Windows reports an undeletable directory. Either way the
+// relay sees a rejected cleanup after the submission ran.
+async function withStagingCleanupFailure(prefix: string, body: () => Promise<void>): Promise<void> {
+	if (process.platform === "win32") {
+		const attempts: string[] = [];
+		setReviewHostRelayStagingCleanupForTesting(async (directory) => {
+			attempts.push(directory);
+			await rm(directory, { recursive: true, force: true });
+			throw Object.assign(new Error(`EPERM: operation not permitted, rmdir '${directory}'`), { code: "EPERM", syscall: "rmdir", path: directory });
+		});
+		try {
+			await body();
+		} finally {
+			setReviewHostRelayStagingCleanupForTesting(undefined);
+		}
+		assert.equal(attempts.length, 1);
+		assert.match(basename(attempts[0]!), /^gentle-pi-host-relay-result-/);
+		assert.equal(existsSync(attempts[0]!), false);
+		return;
+	}
+	const scratchParent = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 	const originalTmpdir = process.env.TMPDIR;
 	process.env.TMPDIR = scratchParent;
 	try {
+		await body();
+	} finally {
+		if (originalTmpdir === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = originalTmpdir;
+		chmodSync(scratchParent, 0o700);
+		rmSync(scratchParent, { recursive: true, force: true });
+	}
+}
+
+test("submission refusal preserves its primary evidence when result staging cleanup also fails", async (t) => {
+	const fixture = harness(t, { RELAY_FAKE_SUBMIT_MODE: "refuse-cleanup-fail" });
+	await withStagingCleanupFailure("gentle-pi-relay-primary-failure-", async () => {
 		const error = await rejectsWithRelayError(
 			runRelay(fixture),
 			REVIEW_HOST_RELAY_FAILURE.SUBMISSION_REFUSED,
@@ -855,12 +938,7 @@ test("submission refusal preserves its primary evidence when result staging clea
 		assert.ok(error.elapsedMs !== null && error.elapsedMs >= 0);
 		assert.match(error.stderr, /capture binding does not match/);
 		assert.doesNotMatch(error.message, /staging cleanup/i);
-	} finally {
-		if (originalTmpdir === undefined) delete process.env.TMPDIR;
-		else process.env.TMPDIR = originalTmpdir;
-		chmodSync(scratchParent, 0o700);
-		rmSync(scratchParent, { recursive: true, force: true });
-	}
+	});
 });
 
 test("relay staging directories are removed after a submission failure too", async (t) => {
@@ -871,10 +949,7 @@ test("relay staging directories are removed after a submission failure too", asy
 
 test("a result staging cleanup failure remains a typed submit failure", async (t) => {
 	const fixture = harness(t, { RELAY_FAKE_SUBMIT_MODE: "cleanup-fail" });
-	const scratchParent = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-relay-cleanup-")));
-	const originalTmpdir = process.env.TMPDIR;
-	process.env.TMPDIR = scratchParent;
-	try {
+	await withStagingCleanupFailure("gentle-pi-relay-cleanup-", async () => {
 		const error = await rejectsWithRelayError(
 			runRelay(fixture),
 			REVIEW_HOST_RELAY_FAILURE.SUBMISSION_REFUSED,
@@ -882,12 +957,7 @@ test("a result staging cleanup failure remains a typed submit failure", async (t
 		);
 		assert.equal(error.mutationOutcome, "unknown");
 		assert.match(error.message, /staging cleanup/i);
-	} finally {
-		if (originalTmpdir === undefined) delete process.env.TMPDIR;
-		else process.env.TMPDIR = originalTmpdir;
-		chmodSync(scratchParent, 0o700);
-		rmSync(scratchParent, { recursive: true, force: true });
-	}
+	});
 });
 
 // ---------------------------------------------------------------------------

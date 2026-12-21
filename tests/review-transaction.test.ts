@@ -8,7 +8,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { REVIEW_PROJECTION } from "../lib/review-snapshot.ts";
 import {
@@ -16,6 +16,7 @@ import {
 	GATE_TARGET_KIND,
 	PUSH_UPDATE_KIND,
 	resolveConfiguredPushDestinationV1,
+	setPublicationLsRemoteRunnerForTestingV1,
 } from "../lib/review-publication-gate.ts";
 import {
 	EVIDENCE_CLASS,
@@ -508,23 +509,75 @@ test("tag PUSH CREATE accepts an annotated tag for an approved commit advertised
 	);
 	assert.equal(unresolved.status, GATE_RESULT.DENY, unresolved.reason);
 
-	const fakeGitDirectory = join(parent, "fake-git");
-	mkdirSync(fakeGitDirectory);
-	const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-	const fakeGit = join(fakeGitDirectory, "git");
-	writeFileSync(
-		fakeGit,
-		`#!/bin/sh\nif [ "$1" = "ls-remote" ] && [ "$4" = "refs/tags/v1.0.0" ]; then printf '${tagObject}\\trefs/tags/v1.0.0\\n${tagObject}\\trefs/tags/v1.0.0\\n'; exit 0; fi\nexec "${realGit}" "$@"\n`,
+	// A destination that advertises the bound tag twice is ambiguous and must
+	// deny. The gate's test-only ls-remote seam answers exactly that probe on
+	// every platform and hands every other probe to the real Git runner with the
+	// gate's own argv, cwd and environment.
+	const remoteRefsBefore = execFileSync("git", ["ls-remote", remote], { encoding: "utf8" });
+	const duplicateAdvertisement = `${tagObject}\trefs/tags/v1.0.0\n${tagObject}\trefs/tags/v1.0.0\n`;
+	const probes: Array<{ args: string[]; cwd: string; env: NodeJS.ProcessEnv }> = [];
+	const withLsRemote = <T>(answer: (args: readonly string[]) => { status: number | null; stdout: string; error?: Error } | undefined, run: () => T): T => {
+		setPublicationLsRemoteRunnerForTestingV1((args, options, runDefault) => {
+			probes.push({ args: [...args], cwd: options.cwd, env: options.env });
+			return answer(args) ?? runDefault(args, options);
+		});
+		try {
+			return run();
+		} finally {
+			setPublicationLsRemoteRunnerForTestingV1(undefined);
+		}
+	};
+	const boundTagProbe = (args: readonly string[]) => args.length === 4 && args[3] === "refs/tags/v1.0.0";
+	const ambiguous = withLsRemote(
+		(args) => boundTagProbe(args) ? { status: 0, stdout: duplicateAdvertisement } : undefined,
+		() => evaluateGateTarget(receipt, tagPush("v1.0.0", tagObject, commit, tree), repository),
 	);
-	chmodSync(fakeGit, 0o755);
-	const originalPath = process.env.PATH;
-	process.env.PATH = `${fakeGitDirectory}:${originalPath ?? ""}`;
-	try {
-		const ambiguous = evaluateGateTarget(receipt, tagPush("v1.0.0", tagObject, commit, tree), repository);
-		assert.equal(ambiguous.status, GATE_RESULT.DENY, ambiguous.reason);
-		assert.match(ambiguous.reason, /ambiguously/i);
-	} finally {
-		process.env.PATH = originalPath;
+	assert.equal(ambiguous.status, GATE_RESULT.DENY, ambiguous.reason);
+	assert.equal(ambiguous.reason, "Gate target identity cannot be resolved in the repository: push remote destination ref resolved ambiguously");
+	const boundProbes = probes.filter(({ args }) => boundTagProbe(args));
+	assert.equal(boundProbes.length, 1);
+	assert.deepEqual(boundProbes[0]!.args, ["ls-remote", "--refs", destination.url, "refs/tags/v1.0.0"]);
+	assert.equal(boundProbes[0]!.env.GIT_OPTIONAL_LOCKS, "0");
+	assert.equal(boundProbes[0]!.env.LC_ALL, "C");
+	for (const key of ["GIT_DIR", "GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_CONFIG_PARAMETERS"]) assert.equal(boundProbes[0]!.env[key], undefined, key);
+	// A probe that fails to run or exits non-zero still denies.
+	for (const failure of [{ status: 128, stdout: "" }, { status: null, stdout: "", error: new Error("spawnSync git ENOENT") }]) {
+		const failed = withLsRemote(
+			(args) => boundTagProbe(args) ? failure : undefined,
+			() => evaluateGateTarget(receipt, tagPush("v1.0.0", tagObject, commit, tree), repository),
+		);
+		assert.equal(failed.status, GATE_RESULT.DENY, failed.reason);
+		assert.equal(failed.reason, "Gate target identity cannot be resolved in the repository: push remote destination ref could not be resolved");
+	}
+	// With the seam cleared the real destination is consulted again, and none
+	// of the denied evaluations changed what it advertises.
+	const restored = evaluateGateTarget(receipt, tagPush("v1.0.0", tagObject, commit, tree), repository);
+	assert.equal(restored.status, GATE_RESULT.ALLOW, restored.reason);
+	assert.equal(execFileSync("git", ["ls-remote", remote], { encoding: "utf8" }), remoteRefsBefore);
+
+	// POSIX also proves the same denial through a real `git` on PATH: a shell
+	// shim that duplicates the advertisement and execs the real Git otherwise.
+	// Windows cannot spawn an extensionless shell script as `git`, so the seam
+	// above is its coverage.
+	if (process.platform !== "win32") {
+		const fakeGitDirectory = join(parent, "fake-git");
+		mkdirSync(fakeGitDirectory);
+		const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+		const fakeGit = join(fakeGitDirectory, "git");
+		writeFileSync(
+			fakeGit,
+			`#!/bin/sh\nif [ "$1" = "ls-remote" ] && [ "$4" = "refs/tags/v1.0.0" ]; then printf '${tagObject}\\trefs/tags/v1.0.0\\n${tagObject}\\trefs/tags/v1.0.0\\n'; exit 0; fi\nexec "${realGit}" "$@"\n`,
+		);
+		chmodSync(fakeGit, 0o755);
+		const originalPath = process.env.PATH;
+		process.env.PATH = `${fakeGitDirectory}${delimiter}${originalPath ?? ""}`;
+		try {
+			const shimmed = evaluateGateTarget(receipt, tagPush("v1.0.0", tagObject, commit, tree), repository);
+			assert.equal(shimmed.status, GATE_RESULT.DENY, shimmed.reason);
+			assert.match(shimmed.reason, /ambiguously/i);
+		} finally {
+			process.env.PATH = originalPath;
+		}
 	}
 
 	writeFileSync(join(repository, "release.ts"), "export const release = 2;\n");
