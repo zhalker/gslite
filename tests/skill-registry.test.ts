@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -14,7 +14,8 @@ const skillRegistry = skillRegistryExtension;
 delete process.env.GENTLE_PI_AGENTS_CHILD;
 
 test("project skill dirs include supported workspace roots", () => {
-	const cwd = "/repo";
+	// projectSkillDirs resolves cwd; on Windows "/repo" becomes "<drive>:\\repo".
+	const cwd = resolve("/repo");
 	const dirs = __testing.projectSkillDirs(cwd);
 	for (const want of [
 		"skills",
@@ -305,7 +306,8 @@ test("project-local skill registry extension wins over installed package copy", 
 
 	assert.equal(
 		__testing.shouldSkipDuplicateExtensionLoad(
-			"file:///home/.pi/agent/npm/node_modules/gentle-pi/extensions/skill-registry.ts",
+			// An absolute file URL on every platform ("file:///home/..." has no drive on Windows).
+			pathToFileURL(resolve("/home/.pi/agent/npm/node_modules/gentle-pi/extensions/skill-registry.ts")).href,
 			cwd,
 			{},
 		),
@@ -1536,10 +1538,28 @@ test("isStorageUnavailableError classifies only storage faults", () => {
 	assert.equal(__testing.isStorageUnavailableError(null), false);
 });
 
+// Windows ignores directory mode bits for file creation, so chmod 0o555 does
+// not make a directory read-only there; a deny ACE on the fixture directory is
+// the equivalent fault (open fails with EPERM).
+const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+function runIcacls(args: string[]): void {
+	const result = spawnSync(icacls, args, { encoding: "utf8", windowsHide: true });
+	if (result.status !== 0) throw new Error(`icacls ${args.join(" ")} failed: ${result.error?.message ?? result.stderr ?? result.stdout}`);
+}
+function denyDirectoryWrites(dir: string): void {
+	if (process.platform === "win32") runIcacls([dir, "/deny", "*S-1-1-0:(WD,AD)"]);
+	else chmodSync(dir, 0o555);
+}
+function allowDirectoryWrites(dir: string): void {
+	if (!existsSync(dir)) return;
+	if (process.platform === "win32") runIcacls([dir, "/remove:d", "*S-1-1-0"]);
+	else chmodSync(dir, 0o755);
+}
+
 test("regenerateRegistry reports a typed unavailable result instead of throwing on EACCES", async (t) => {
 	const cwd = mkdtempSync(join(tmpdir(), "gentle-skill-373-eacces-"));
 	t.after(() => {
-		chmodSync(join(cwd, ".atl"), 0o755);
+		allowDirectoryWrites(join(cwd, ".atl"));
 		rmSync(cwd, { recursive: true, force: true });
 	});
 	mkdirSync(join(cwd, "skills", "a"), { recursive: true });
@@ -1553,7 +1573,7 @@ test("regenerateRegistry reports a typed unavailable result instead of throwing 
 	// storage is read-only and the write actually fails.
 	rmSync(join(cwd, ".atl", "skill-registry.md"), { force: true });
 	rmSync(join(cwd, ".atl", ".skill-registry.cache.json"), { force: true });
-	chmodSync(join(cwd, ".atl"), 0o555);
+	denyDirectoryWrites(join(cwd, ".atl"));
 	const result = await __testing.regenerateRegistry(cwd, true, true);
 	assert.equal(result.regenerated, false, "a permission failure must never report success");
 	assert.equal(result.reason, "storage-unavailable");
@@ -1562,7 +1582,7 @@ test("regenerateRegistry reports a typed unavailable result instead of throwing 
 	assert.match(result.warning ?? "", /\/skill-registry:refresh/);
 	assert.equal(existsSync(join(cwd, ".atl", "skill-registry.md")), false);
 
-	chmodSync(join(cwd, ".atl"), 0o755);
+	allowDirectoryWrites(join(cwd, ".atl"));
 	const recovered = await __testing.regenerateRegistry(cwd, true, true);
 	assert.equal(recovered.regenerated, true, "the registry must regenerate once storage is writable again");
 });
