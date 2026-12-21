@@ -385,7 +385,7 @@ test("only leading launcher flags, setup, update, upgrade and deferred self-upda
 
 test("help and version texts name GSLite, the home and pi-rust", () => {
 	const help = helpText("0.1.0", PI_RUST_VERSION);
-	for (const needle of ["gslite", "setup", "gslite update [version]", "pi-rust release", "gslite upgrade [--channel release|main]", "gslite bundled-install", "upgrade GSLite in the bundled home", "release reinstalls the latest published", "main installs GSLite main", "needs Go on PATH", "before pnpm", "<home>/bin", "<home>/gslite/versions", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.56", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
+	for (const needle of ["gslite", "setup", "gslite update [version]", "pi-rust release", "gslite upgrade [--channel release|main]", "gslite bundled-install", "upgrade GSLite in the bundled home", "release reinstalls the latest published", "main installs GSLite main", "needs Go on PATH", "before pnpm", "<home>/bin", "<home>/gslite/versions", "extensions", "update --extensions", "--help", "--version", "GSLITE_HOME", "~/.gslite", "pi-rust 0.12.77", "--mode rpc", "gslite home ", "home link|isolated", "home import-pi", "<home>/config.json"]) {
 		assert.ok(help.includes(needle), `help mentions ${needle}`);
 	}
 	for (const needle of ["the first session without a bundled install installs the latest", "GSLite release into <home>, then starts it there; --link never does", "explicitly (re)install the bundled launcher", "re-run or migration"]) {
@@ -394,7 +394,7 @@ test("help and version texts name GSLite, the home and pi-rust", () => {
 	assert.equal(help.includes("gslite upgrade [version]"), false, "upgrade no longer names a pi-rust version");
 	assert.equal(help.includes("<home>/channel.json"), false, "help no longer names the legacy channel file");
 	assert.equal(help.includes("main is not supported yet"), false, "help no longer calls main unsupported");
-	assert.equal(versionText("0.1.0", PI_RUST_VERSION), "gslite 0.1.0 (pi-rust 0.12.56)\n");
+	assert.equal(versionText("0.1.0", PI_RUST_VERSION), "gslite 0.1.0 (pi-rust 0.12.77)\n");
 });
 
 // ---- orchestration ----
@@ -3577,23 +3577,27 @@ test("bin/gslite.mjs version reports the managed runtime launch would use", asyn
 
 // ---- pi-rust provisioning ----
 
-test("asset table pins every supported target to v0.12.56", () => {
-	assert.equal(PI_RUST_VERSION, "0.12.56");
-	assert.equal(PI_RUST_RELEASE_BASE_URL, "https://github.com/yannelli/pi-rust/releases/download/v0.12.56/");
+test("asset table pins every supported target to v0.12.77", () => {
+	assert.equal(PI_RUST_VERSION, "0.12.77");
+	assert.equal(PI_RUST_RELEASE_BASE_URL, "https://github.com/yannelli/pi-rust/releases/download/v0.12.77/");
 	assert.deepEqual(resolvePiRustAsset("win32", "x64"), {
 		target: "x86_64-pc-windows-msvc",
-		archive: "pi-v0.12.56-x86_64-pc-windows-msvc.zip",
-		sha256: "f87bdf6a76c708f5d811f88e5baf8433b240b4e0cec481043cdaca669d3a0534",
+		archive: "pi-v0.12.77-x86_64-pc-windows-msvc.zip",
+		sha256: "d884dd3d0da6cc726725f453bd60723a3ccbc54a097ccd53c0a9bd30d9701d6a",
 		binary: "pi.exe",
 	});
-	assert.equal(resolvePiRustAsset("linux", "arm64").sha256, "ac1fd81e30eed1ffb51b7e42c07846b1df8e906145ad277b3b73481c6d80bcc9");
+	assert.equal(resolvePiRustAsset("win32", "arm64").sha256, "1d20581283a3c13f193bc0a396c55564916b58020e1b74e242b47d93e25e853a");
+	assert.equal(resolvePiRustAsset("darwin", "x64").sha256, "bd80251293e8cc4f868c9419607193b9b15e9b03f7940910b360e856067d74be");
+	assert.equal(resolvePiRustAsset("darwin", "arm64").sha256, "ce36959468dd43d9ee44b0ef9d3a189b9c3c316d2d6e6eb187f4d21805da746a");
+	assert.equal(resolvePiRustAsset("linux", "x64").sha256, "2526af5c476e316aaff9bab6aca44db558b05e0cc560f062972c4470a6ca7a6c");
+	assert.equal(resolvePiRustAsset("linux", "arm64").sha256, "abeead8268f632eff9adc6bbca7f95521c3b19bd027163cc88d4409881db7dca");
 	assert.equal(resolvePiRustAsset("darwin", "arm64").binary, "pi");
 	assert.deepEqual(Object.keys(PI_RUST_ASSETS).sort(), ["darwin/arm64", "darwin/x64", "linux/arm64", "linux/x64", "win32/arm64", "win32/x64"]);
 	for (const asset of Object.values(PI_RUST_ASSETS)) {
 		assert.match(asset.sha256, /^[0-9a-f]{64}$/);
-		assert.ok(asset.archive.startsWith(`pi-v0.12.56-${asset.target}.`));
+		assert.ok(asset.archive.startsWith(`pi-v0.12.77-${asset.target}.`));
 	}
-	assert.equal(piRustAssetUrl(resolvePiRustAsset("linux", "x64")), "https://github.com/yannelli/pi-rust/releases/download/v0.12.56/pi-v0.12.56-x86_64-unknown-linux-musl.tar.gz");
+	assert.equal(piRustAssetUrl(resolvePiRustAsset("linux", "x64")), "https://github.com/yannelli/pi-rust/releases/download/v0.12.77/pi-v0.12.77-x86_64-unknown-linux-musl.tar.gz");
 });
 
 test("unsupported platforms are rejected clearly", () => {
@@ -3604,7 +3608,7 @@ test("unsupported platforms are rejected clearly", () => {
 const archiveBytes = Buffer.from("fake pi-rust archive");
 const testAsset: PiRustAsset = {
 	target: "test-target",
-	archive: "pi-v0.12.56-test-target.tar.gz",
+	archive: "pi-v0.12.77-test-target.tar.gz",
 	sha256: createHash("sha256").update(archiveBytes).digest("hex"),
 	binary: "pi",
 };
@@ -3621,9 +3625,9 @@ function provisioning(root: string, overrides: Record<string, unknown> = {}) {
 		download: async (url: string, destination: string) => { record.downloads.push(url); await writeFile(destination, archiveBytes); },
 		extract: async (_archive: string, destination: string) => {
 			record.extracts += 1;
-			await mkdir(join(destination, "pi-v0.12.56-test-target", "bin"), { recursive: true });
-			await writeFile(join(destination, "pi-v0.12.56-test-target", "bin", "pi"), "binary");
-			await writeFile(join(destination, "pi-v0.12.56-test-target", "README"), "docs");
+			await mkdir(join(destination, "pi-v0.12.77-test-target", "bin"), { recursive: true });
+			await writeFile(join(destination, "pi-v0.12.77-test-target", "bin", "pi"), "binary");
+			await writeFile(join(destination, "pi-v0.12.77-test-target", "README"), "docs");
 		},
 		log: (message: string) => { record.logs.push(message); },
 		...overrides,
@@ -3636,18 +3640,18 @@ test("ensurePiRust downloads, verifies, finds the nested binary and writes a man
 	const p = provisioning(root);
 	await mkdir(p.tempRoot);
 	const bin = await ensurePiRust(p.options);
-	assert.equal(bin, join(p.runtimeDir, "v0.12.56", "pi"));
+	assert.equal(bin, join(p.runtimeDir, "v0.12.77", "pi"));
 	assert.equal(await readFile(bin, "utf8"), "binary");
 	assert.deepEqual(p.record.downloads, [`${PI_RUST_RELEASE_BASE_URL}${testAsset.archive}`]);
-	assert.deepEqual(JSON.parse(await readFile(join(p.runtimeDir, "v0.12.56", "manifest.json"), "utf8")), {
+	assert.deepEqual(JSON.parse(await readFile(join(p.runtimeDir, "v0.12.77", "manifest.json"), "utf8")), {
 		version: PI_RUST_VERSION,
 		target: testAsset.target,
 		asset: testAsset.archive,
 		sha256: testAsset.sha256,
 	});
-	assert.deepEqual((await readdir(join(p.runtimeDir, "v0.12.56"))).sort(), ["manifest.json", "pi"]);
+	assert.deepEqual((await readdir(join(p.runtimeDir, "v0.12.77"))).sort(), ["manifest.json", "pi"]);
 	assert.deepEqual(await readdir(p.tempRoot), [], "temp dir is cleaned up");
-	assert.ok(p.record.logs.some((line) => line.includes("pi-rust 0.12.56")));
+	assert.ok(p.record.logs.some((line) => line.includes("pi-rust 0.12.77")));
 	if (process.platform !== "win32") assert.equal((await stat(bin)).mode & 0o777, 0o755);
 });
 
@@ -3682,7 +3686,7 @@ test("active selection falls back when an upgraded binary cannot run on Unix", {
 	assert.equal(selected.version, PI_RUST_VERSION);
 	assert.equal(selected.invalidActiveVersion, "0.12.57");
 	const active = await ensureActivePiRust({ ...p.options, platform: "linux", arch: "x64", asset: testAsset });
-	assert.equal(active, join(p.runtimeDir, "v0.12.56", "pi"));
+	assert.equal(active, join(p.runtimeDir, "v0.12.77", "pi"));
 	assert.ok(p.record.logs.some((line) => line.includes("active pi-rust v0.12.57 is missing or invalid")));
 });
 
@@ -3741,10 +3745,10 @@ test("ensurePiRust rejects a checksum mismatch before extraction and cleans up",
 	const root = await tempDir(t);
 	const p = provisioning(root, { download: async (_url: string, destination: string) => { await writeFile(destination, "tampered"); } });
 	await mkdir(p.tempRoot);
-	await assert.rejects(ensurePiRust(p.options), /pi-rust archive checksum mismatch for pi-v0\.12\.56-test-target\.tar\.gz/);
+	await assert.rejects(ensurePiRust(p.options), /pi-rust archive checksum mismatch for pi-v0\.12\.77-test-target\.tar\.gz/);
 	assert.equal(p.record.extracts, 0);
 	assert.deepEqual(await readdir(p.tempRoot), []);
-	await assert.rejects(stat(join(p.runtimeDir, "v0.12.56", "pi")));
+	await assert.rejects(stat(join(p.runtimeDir, "v0.12.77", "pi")));
 });
 
 test("ensurePiRust requires exactly one binary in the archive", async (t) => {
@@ -3766,9 +3770,9 @@ test("ensurePiRust wraps download and extraction failures with pi-rust context",
 	const root = await tempDir(t);
 	const failedDownload = provisioning(root, { download: async () => { throw new Error("HTTP 404"); } });
 	await mkdir(failedDownload.tempRoot);
-	await assert.rejects(ensurePiRust(failedDownload.options), (error: Error) => /pi-rust 0\.12\.56 download failed/.test(error.message) && /HTTP 404/.test(error.message));
+	await assert.rejects(ensurePiRust(failedDownload.options), (error: Error) => /pi-rust 0\.12\.77 download failed/.test(error.message) && /HTTP 404/.test(error.message));
 	const failedExtract = provisioning(root, { extract: async () => { throw new Error("bad tar"); } });
-	await assert.rejects(ensurePiRust(failedExtract.options), (error: Error) => /pi-rust 0\.12\.56 extraction failed/.test(error.message) && /bad tar/.test(error.message));
+	await assert.rejects(ensurePiRust(failedExtract.options), (error: Error) => /pi-rust 0\.12\.77 extraction failed/.test(error.message) && /bad tar/.test(error.message));
 	assert.deepEqual(await readdir(failedDownload.tempRoot), []);
 });
 

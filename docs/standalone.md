@@ -157,7 +157,7 @@ GSLite keeps its own state in `~/.gslite` (override with an absolute `GSLITE_HOM
 | `~/.gslite/agent/` | Pi-compatible agent settings, credentials, models and sessions (isolated mode, default) |
 | `~/.gslite/gentle-ai/` | GSLite configuration, profiles, banner settings and policies |
 | `~/.gslite/config.json` | Saved default home mode (`link` or `isolated`) |
-| `~/.gslite/runtime/pi-rust/v0.12.56/` | The pinned pi-rust binary provisioned on first use |
+| `~/.gslite/runtime/pi-rust/v0.12.77/` | The pinned pi-rust binary provisioned on first use |
 | `~/.gslite/runtime/pi-rust/current.json` | The active pi-rust version chosen by `gslite update` |
 | `~/.gslite/bin/` | The owned `gslite` launcher written by the first session run or `gslite bundled-install` |
 | `~/.gslite/gslite/versions/<id>/` | GSLite versions installed by the first session run, `gslite bundled-install` or `gslite upgrade` |
