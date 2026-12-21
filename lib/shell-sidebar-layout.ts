@@ -1,7 +1,7 @@
 import { Container, ScrollView, VStack, truncateToWidth, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { setSidebarHover, sidebarState, sidebarStorage, type SidebarRail } from "./shell-sidebar.ts";
 import type { ShellBarTheme } from "./shell-bar.ts";
-import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, type CardStyle } from "./shell-card.ts";
+import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, surfaceOpener, type CardStyle } from "./shell-card.ts";
 import { chromeSurface, PANEL_ROW_INDENT, panelSurfaceOpener, sectionGap } from "./shell-panel.ts";
 import { renderSidebarBanner } from "./shell-sidebar-banner.ts";
 import type { Density, HeaderPlacement, StatusPlacement } from "./visual-customization-policy.ts";
@@ -42,7 +42,12 @@ function sectionCardRows(header: { glyph?: string; title: string; count?: string
 const CARD_PROBE = "\u2063probe";
 const geometryCache = new Map<string, CardGeometry>();
 function cardGeometry(theme: ShellBarTheme, width: number, style: CardStyle): CardGeometry {
-	const key = `${style}:${width}:${themeSignature(theme)}`;
+	// The float card only adds its top padding row when the theme can paint the
+	// float background (`surfaceOpener` non-empty); otherwise it falls back to the
+	// outlined shape with the header on row 0. `themeSignature` captures fg/bold
+	// only, so two themes that share those roles but paint `bg` differently would
+	// collide in this cache and return the wrong header row. Key on the opener too.
+	const key = `${style}:${width}:${themeSignature(theme)}:${surfaceOpener(theme, "toolSuccessBg") !== ""}`;
 	const cached = geometryCache.get(key);
 	if (cached) return cached;
 	const rows = sectionCardRows({ glyph: "▾", title: "HEADER" }, [CARD_PROBE], theme, width).map((row) => row.replace(/\x1b\[[0-9;]*m/g, ""));
