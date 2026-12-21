@@ -12,6 +12,14 @@ import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 const OPEN = "<".repeat(7), MID = "=".repeat(7), CLOSE = ">".repeat(7);
 const CONFLICT = ["base", `${OPEN} ours`, "left", MID, "right", `${CLOSE} theirs`, ""].join("\n");
 
+// Pi's bash tool runs Windows commands through Git Bash, where an UNQUOTED
+// backslash is a shell escape, not a path separator (`echo C:\a` prints `C:a`).
+// A command string must therefore use forward slashes for Windows paths — the
+// form a real command uses there. Quoted paths keep their backslashes, matching
+// bash's double-quote rule. `join` yields `\` on Windows, so paths interpolated
+// into command strings go through this helper.
+const shellPath = (path: string) => path.replace(/\\/g, "/");
+
 function fixture(t: { after(fn: () => void): void }) {
 	const scratch = mkdtempSync(join(tmpdir(), "conflict-markers-"));
 	t.after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -104,14 +112,15 @@ test("P9: guard errors fail open and the directory forms check the right reposit
 	const dirty = repo("dirty"), clean = repo("clean");
 	dirty.write("conflict.txt", CONFLICT); dirty.git("add", ".");
 	const fromPlain = hook(plain);
-	for (const command of [`git -C ${dirty.root} commit -m x`, `cd ${dirty.root} && git commit -m x`, `cd ${dirty.root} && git add . && git commit -m x`]) {
+	const dirtyDir = shellPath(dirty.root), cleanDir = shellPath(clean.root);
+	for (const command of [`git -C ${dirtyDir} commit -m x`, `cd ${dirtyDir} && git commit -m x`, `cd ${dirtyDir} && git add . && git commit -m x`]) {
 		const result = await fromPlain(command);
 		assert.equal(result?.block, true, command);
 		assert.match(result!.reason!, /conflict\.txt:2/, command);
 	}
 	const fromDirty = hook(dirty.root);
-	assert.equal(await fromDirty(`git -C ${clean.root} commit -m x`), undefined, "-C selects the clean repository");
-	assert.equal(await fromDirty(`cd ${clean.root} && git commit -m x`), undefined, "cd selects the clean repository");
+	assert.equal(await fromDirty(`git -C ${cleanDir} commit -m x`), undefined, "-C selects the clean repository");
+	assert.equal(await fromDirty(`cd ${cleanDir} && git commit -m x`), undefined, "cd selects the clean repository");
 	assert.equal(await hook(dirty.root, { child: true })("git commit -m x"), undefined, "subagent sessions keep today's behavior");
 });
 
@@ -126,7 +135,7 @@ test("P9: paths with spaces, quotes and non-ASCII are read exactly, so the attri
 	assert.match(denied!.reason!, / at tests\/a b\.fixture:2\. /, "a clean path:line");
 	write(".gitattributes", "*.fixture conflict-marker-size=32\n"); git("add", ".");
 	assert.equal(await hook(root)("git commit -m x"), undefined, "the attribute applies to a path with a space");
-	for (const name of ["tests/café.txt", "tests/say \"hi\".txt"]) {
+	for (const name of ["tests/café.txt", process.platform === "win32" ? "tests/say 'hi'.txt" : 'tests/say "hi".txt']) {
 		write(name, CONFLICT); git("add", "--", name);
 		const result = await hook(root)("git commit -m x");
 		assert.equal(result?.block, true, name);
@@ -141,7 +150,8 @@ test("P9: git add before git commit in the same command is checked", async t => 
 	const { root, write } = repo("repo");
 	write("app.txt", CONFLICT);
 	const run = hook(root);
-	for (const command of ["git add app.txt && git commit -m y", "git add -A && git commit -m fix", "git add .; git commit -m y", "git add --all\ngit commit -m y", "git stage app.txt && git commit -m y", `git -C ${root} add -u && git -C ${root} commit -m y`, `cd ${root} && git add app.txt && git commit -m y`]) {
+	const dir = shellPath(root);
+	for (const command of ["git add app.txt && git commit -m y", "git add -A && git commit -m fix", "git add .; git commit -m y", "git add --all\ngit commit -m y", "git stage app.txt && git commit -m y", `git -C ${dir} add -u && git -C ${dir} commit -m y`, `cd ${dir} && git add app.txt && git commit -m y`]) {
 		const result = await run(command);
 		assert.equal(result?.block, true, command);
 		assert.match(result!.reason!, / at app\.txt:2\. /, command);
@@ -171,10 +181,11 @@ test("P9: builtin cd and command cd select the directory, never the session cwd"
 	const dirty = repo("dirty"), clean = repo("clean");
 	dirty.write("conflict.txt", CONFLICT); dirty.git("add", ".");
 	const fromDirty = hook(dirty.root);
-	assert.equal(await fromDirty(`builtin cd ${clean.root} && git commit -m x`), undefined);
-	assert.equal(await fromDirty(`command cd ${clean.root} && git commit -m x`), undefined);
-	assert.equal(await fromDirty(`command -p cd ${clean.root} && git commit -m x`), undefined);
-	assert.equal((await hook(scratch)(`builtin cd ${dirty.root} && git commit -m x`))?.block, true);
+	const cleanDir = shellPath(clean.root), dirtyDir = shellPath(dirty.root);
+	assert.equal(await fromDirty(`builtin cd ${cleanDir} && git commit -m x`), undefined);
+	assert.equal(await fromDirty(`command cd ${cleanDir} && git commit -m x`), undefined);
+	assert.equal(await fromDirty(`command -p cd ${cleanDir} && git commit -m x`), undefined);
+	assert.equal((await hook(scratch)(`builtin cd ${dirtyDir} && git commit -m x`))?.block, true);
 });
 
 // Verifier advisory: content that came whole from the merged branch is not this commit's addition.
@@ -252,15 +263,16 @@ test("P9: redirections such as 2>&1 keep the cd and -C targets", async t => {
 	const dirty = repo("dirty"), clean = repo("clean");
 	dirty.write("conflict.txt", CONFLICT); dirty.git("add", ".");
 	const run = hook(plain);
+	const outLog = shellPath(join(scratch, "out.log"));
 	const forms = (root: string) => [`cd ${root} && git commit -m x 2>&1`, `git -C ${root} commit -am x > /dev/null 2>&1`,
-		`cd ${root} && git commit -m x >&2`, `cd ${root} && git commit -m x &>${join(scratch, "out.log")}`, `cd ${root} && git commit -m x 2>/dev/null </dev/null`];
-	for (const command of forms(dirty.root)) {
+		`cd ${root} && git commit -m x >&2`, `cd ${root} && git commit -m x &>${outLog}`, `cd ${root} && git commit -m x 2>/dev/null </dev/null`];
+	for (const command of forms(shellPath(dirty.root))) {
 		const result = await run(command);
 		assert.equal(result?.block, true, command);
 		assert.match(result!.reason!, / at conflict\.txt:2\. /, command);
 	}
-	for (const command of forms(clean.root)) assert.equal(await run(command), undefined, command);
-	assert.equal(await run(`cd ${dirty.root} && git commit -m x &`), undefined, "a trailing background & still ends the cd scope");
+	for (const command of forms(shellPath(clean.root))) assert.equal(await run(command), undefined, command);
+	assert.equal(await run(`cd ${shellPath(dirty.root)} && git commit -m x &`), undefined, "a trailing background & still ends the cd scope");
 });
 
 // PR #3113 review: a backslash-newline continues the command, so flags and paths on the next line belong to it.
@@ -334,10 +346,11 @@ test("P9: quoted words that start with < or > are arguments, not redirections", 
 		assert.match(result!.reason!, / at app\.txt:2\. /, command);
 	}
 	const named = repo("named");
-	named.write("<name>.txt", CONFLICT);
-	const added = await hook(named.root)(`git add "<name>.txt" && git commit -m x`);
-	assert.equal(added?.block, true, "a quoted path that starts with < is staged");
-	assert.match(added!.reason!, / at <name>\.txt:2\. /);
+	const name = process.platform === "win32" ? "name file.txt" : "<name>.txt";
+	named.write(name, CONFLICT);
+	const added = await hook(named.root)(`git add "${name}" && git commit -m x`);
+	assert.equal(added?.block, true, "a quoted path is staged");
+	assert.ok(added!.reason!.includes(` at ${name}:2. `));
 	const target = join(scratch, "out file.txt");
 	const redirected = await run(`git commit -m x > "${target}" -a`);
 	assert.equal(redirected?.block, true, "the quoted word is the target of the unquoted operator");
