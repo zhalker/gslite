@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -138,9 +139,15 @@ function fakeCtx(overrides: Record<string, unknown> = {}) {
 
 function feedHarness(t: test.TestContext, options: Partial<DesktopFeedOptions> = {}, env: NodeJS.ProcessEnv = GENTLE_ENV) {
 	const agentDir = mkdtempSync(join(tmpdir(), "desktop-feed-"));
-	t.after(() => rmSync(agentDir, { recursive: true, force: true }));
 	const clock = fakeTimers();
 	const harness = fakePi();
+	let started: unknown;
+	t.after(() => {
+		// End the session as pi does before its agent dir goes: the open inbox watch on a
+		// removed dir keeps the Windows test process alive (S6).
+		if (started !== undefined) harness.fire("session_shutdown", { reason: "quit" }, started);
+		rmSync(agentDir, { recursive: true, force: true });
+	});
 	const writes: unknown[] = [];
 	let removed = 0;
 	createDesktopFeedExtension({
@@ -166,7 +173,7 @@ function feedHarness(t: test.TestContext, options: Partial<DesktopFeedOptions> =
 		...harness, ctx, clock, agentDir, file, writes,
 		get removed() { return removed; },
 		read: () => JSON.parse(readFileSync(file, "utf8")) as DesktopFeedSnapshot,
-		start: async (context: unknown = ctx) => { harness.fire("session_start", { reason: "startup" }, context); await settle(); clock.run(); await settle(); clock.run(); },
+		start: async (context: unknown = ctx) => { started = context; harness.fire("session_start", { reason: "startup" }, context); await settle(); clock.run(); await settle(); clock.run(); },
 	};
 }
 
@@ -179,7 +186,8 @@ test("S2: the snapshot carries every TUI field in the v1 schema shape", () => {
 	assert.deepEqual(snapshot, {
 		schema: DESKTOP_FEED_SCHEMA,
 		updatedAt: "2026-11-14T12:00:00.000Z",
-		identity: { sessionId: "sess-1", sessionFile: "/agent/sessions/--w--/s.jsonl", sessionName: "Feed", cwd: "/w", realCwd: "/private/w", pid: 100, ppid: 99, ancestors: [98, 1], mode: "tui", agentDir: "/agent", herdr: { paneId: "t7", env: true } },
+		// The agent dir is published resolved: "/agent" on POSIX, "<drive>:\agent" on Windows.
+		identity: { sessionId: "sess-1", sessionFile: "/agent/sessions/--w--/s.jsonl", sessionName: "Feed", cwd: "/w", realCwd: "/private/w", pid: 100, ppid: 99, ancestors: [98, 1], mode: "tui", agentDir: resolve("/agent"), herdr: { paneId: "t7", env: true } },
 		project: { cwd: "/w", branch: "feat/x", dirty: 2 },
 		model: { id: "claude-opus-5-5", provider: "anthropic", effort: "high", profile: { name: "work (session)", tier: "fast" } },
 		persona: null,
@@ -278,7 +286,8 @@ test("should keep the persona null when resolving it throws", async (t) => {
 
 test("S3: the snapshot names its agent dir as an absolute path, bundled, Pi extension or custom home", () => {
 	for (const dir of ["/Users/me/.gentle-shell/agent", "/Users/me/.pi/agent", "/srv/custom-home"]) {
-		assert.equal(buildDesktopFeedSnapshot(fixtureInput({ identity: { ...fixtureInput().identity, agentDir: dir } })).identity.agentDir, dir);
+		// Unchanged on POSIX; on Windows a rooted path gains the current drive.
+		assert.equal(buildDesktopFeedSnapshot(fixtureInput({ identity: { ...fixtureInput().identity, agentDir: dir } })).identity.agentDir, resolve(dir));
 	}
 	const relative = buildDesktopFeedSnapshot(fixtureInput({ identity: { ...fixtureInput().identity, agentDir: "rel/agent" } })).identity.agentDir;
 	assert.equal(relative, join(process.cwd(), "rel", "agent"));
@@ -383,7 +392,7 @@ test("S8: an uncounted untracked file is published without counts", () => {
 		{ path: "docs/new.md", added: 10, deleted: 0, status: "untracked" },
 	];
 	const model = changesModel(files);
-	const snapshot = buildDesktopFeedSnapshot(fixtureInput({ changes: { model, worktrees: [{ root: "/w", branch: "feat/x", model }], uncounted: new Set(["/w/assets/logo.png"]) } }));
+	const snapshot = buildDesktopFeedSnapshot(fixtureInput({ changes: { model, worktrees: [{ root: "/w", branch: "feat/x", model }], uncounted: new Set([join("/w", "assets", "logo.png")]) } }));
 	assert.deepEqual(snapshot.changes!.files, [
 		{ path: "assets/logo.png", status: "untracked", added: null, deleted: null },
 		{ path: "docs/new.md", status: "untracked", added: 10, deleted: 0 },
@@ -679,6 +688,22 @@ test("S2: shutdown removes the snapshot, cancels the pending write and ignores l
 	assert.equal(existsSync(h.file), false);
 });
 
+test("S6: a started feed is shut down before its agent dir is removed, so the test process exits", () => {
+	// A started feed watches its inbox under the agent dir; removing that dir while the
+	// watch is open kept the Windows test process alive after every test had passed.
+	const env = { ...process.env };
+	delete env.NODE_TEST_CONTEXT;
+	const child = spawnSync(process.execPath, [
+		"--experimental-strip-types", "--test-reporter=spec",
+		"--test-name-pattern=^should keep the persona null when resolving it throws$",
+		fileURLToPath(import.meta.url),
+	], { env, encoding: "utf8", timeout: 20_000, windowsHide: true });
+	assert.equal(child.error, undefined, `the child did not exit within 20 s: ${child.stdout}`);
+	assert.equal(child.status, 0, `${child.stdout}\n${child.stderr}`);
+	assert.match(child.stdout, /ℹ pass 1\b/);
+	assert.match(child.stdout, /ℹ fail 0\b/);
+});
+
 test("S2: children, plain Pi and print sessions publish nothing", async (t) => {
 	for (const [env, mode] of [[{ ...GENTLE_ENV, GENTLE_PI_AGENTS_CHILD: "1" }, "tui"], [{}, "tui"], [GENTLE_ENV, "print"], [GENTLE_ENV, "rpc"]] as const) {
 		const h = feedHarness(t, {}, env);
@@ -725,16 +750,21 @@ test("S2: desktop RPC jobs answers and events are byte-identical with the feed l
 		if (withFeed) createDesktopFeedExtension({ env: { ...GENTLE_ENV, [INTERACTIVE_HOST_ENV]: "1" }, agentDir, timers: clock.timers, git: () => async () => ({ stdout: "", code: 128 }), parentOf: async () => undefined, profile: () => ({ name: undefined, tier: undefined }), sweep: () => {} })(harness.pi);
 		const ctx = fakeCtx({ mode: "rpc" });
 		harness.fire("session_start", { reason: "startup" }, ctx);
-		await settle();
-		await harness.commands.get("gentle:desktop")!.handler(JSON.stringify({ schema: DESKTOP_RPC_SCHEMA, requestId: "r1", method: "list_jobs", params: {} }), ctx);
-		jobs = [...jobs, { id: "j2", label: "build", status: "exited", startedAt: 2, endedAt: 3, exitCode: 0 }];
-		for (const fn of [...observers]) fn("sess-1");
-		await settle();
-		clock.run();
-		await settle();
-		clock.run();
-		const feed = withFeed ? JSON.parse(readFileSync(desktopFeedFile(agentDir, "sess-1"), "utf8")) as DesktopFeedSnapshot : undefined;
-		return { lines: ctx.widgets.filter((widget) => widget.key === "gentle-desktop-rpc").map((widget) => widget.lines[0]), feed };
+		try {
+			await settle();
+			await harness.commands.get("gentle:desktop")!.handler(JSON.stringify({ schema: DESKTOP_RPC_SCHEMA, requestId: "r1", method: "list_jobs", params: {} }), ctx);
+			jobs = [...jobs, { id: "j2", label: "build", status: "exited", startedAt: 2, endedAt: 3, exitCode: 0 }];
+			for (const fn of [...observers]) fn("sess-1");
+			await settle();
+			clock.run();
+			await settle();
+			clock.run();
+			const feed = withFeed ? JSON.parse(readFileSync(desktopFeedFile(agentDir, "sess-1"), "utf8")) as DesktopFeedSnapshot : undefined;
+			return { lines: ctx.widgets.filter((widget) => widget.key === "gentle-desktop-rpc").map((widget) => widget.lines[0]), feed };
+		} finally {
+			// End the session before the agent dir is removed (S6): the lines and feed above are already read.
+			harness.fire("session_shutdown", { reason: "quit" }, ctx);
+		}
 	};
 	const without = await run(false);
 	const withFeed = await run(true);
