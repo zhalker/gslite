@@ -2,7 +2,7 @@
 
 A minimal, independently maintained derivative of [gentle-shell](https://redirect.github.com/Gentleman-Programming/gentle-shell), released under the MIT license. It starts from the gentle-shell codebase and keeps only what a small, focused Pi harness needs: sessions, jobs, profiles, usage, permissions and the ODD workflow with subagents and native review.
 
-> **Status: 0.2.0 — second GitHub release.** GSLite is distributed as `@zhalker/gslite` from [GitHub releases](https://github.com/zhalker/gslite/releases/tag/v0.2.0). It keeps the parts of gentle-shell a small, focused Pi harness needs and drops the rest; the current surface is what this README documents.
+> **Status: early releases.** GSLite is distributed as `@zhalker/gslite` from [GitHub releases](https://github.com/zhalker/gslite/releases). It keeps the parts of gentle-shell a small, focused Pi harness needs and drops the rest; the current surface is what this README documents.
 
 ## What it is
 
@@ -44,7 +44,7 @@ If you want the fuller harness, with everything gentle-shell ships, use [gentle-
 
 ### Standalone global command (pi-rust)
 
-The latest release is [`v0.2.0`](https://github.com/zhalker/gslite/releases/tag/v0.2.0). Install the `gslite` command globally from that tag:
+Install the `gslite` command globally from a release tag. See [GitHub releases](https://github.com/zhalker/gslite/releases/latest) for the latest tag and substitute it below; this pinned example uses `v0.2.0`, the first release with the owned launcher:
 
 ```sh
 pnpm add -g "github:zhalker/gslite#v0.2.0"
