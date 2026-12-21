@@ -1,5 +1,5 @@
 import { Container, ScrollView, VStack, truncateToWidth, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { setSidebarHover, sidebarState, type SidebarRail } from "./shell-sidebar.ts";
+import { setSidebarHover, sidebarState, sidebarStorage, type SidebarRail } from "./shell-sidebar.ts";
 import type { ShellBarTheme } from "./shell-bar.ts";
 import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, type CardStyle } from "./shell-card.ts";
 import { chromeSurface, PANEL_ROW_INDENT, panelSurfaceOpener, sectionGap } from "./shell-panel.ts";
@@ -95,10 +95,18 @@ type PreparedRail = {
 	presentation?: SidebarPresentation;
 };
 const CACHE = Symbol.for("gentle-pi.experimental-sidebar.cache");
+// Which install currently claims the shared state. A late disposal of an older
+// install must not reset `active` or clear hover once a newer install (or a
+// separately isolated module copy) has claimed the same runtime-scoped state.
+const INSTALL = Symbol.for("gentle-pi.experimental-sidebar.install");
+// Which install currently claims a given slot host. Two installs can register
+// against the SAME ctx.ui slots object, so the host's owner is tracked
+// separately from the runtime-scoped state owner.
+const SLOT_OWNER = Symbol.for("gentle-pi.experimental-sidebar.slot-owner");
 
 function sidebarCache(tui: TUI): SidebarCache {
-	const terminal = tui.terminal as unknown as Record<symbol, SidebarCache>;
-	return terminal[CACHE] ??= { revision: 0 };
+	const storage = sidebarStorage(tui);
+	return (storage[CACHE] ??= { revision: 0 }) as SidebarCache;
 }
 
 /** Mark terminal-owned fullscreen sidebar output stale after a part state change. */
@@ -154,8 +162,13 @@ export function narrowStatusOwner(input: StatusOwnerInput): StatusOwner | undefi
 	return input.headerPlacement !== "below-input" || input.statusPlacement === "hidden" ? STATUS_OWNER.HEADER : STATUS_OWNER.BOTTOM;
 }
 
-/** Installs the fullscreen rail: wraps the host layout root with the [rail, transcript] hstack and returns a disposer restoring the original layout. */
-export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => StatusPlacement = () => "auto", headerPlacement: () => HeaderPlacement = () => "split", density: () => Density = () => "comfortable"): () => void {
+export interface SidebarSlots {
+	setSidePanel(factory?: () => Component, options?: { width: number }): void;
+	setBottomBar(factory?: () => Component): void;
+}
+
+/** Install the fullscreen rail on native slots or, on older hosts, the layout root. */
+export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => StatusPlacement = () => "auto", headerPlacement: () => HeaderPlacement = () => "split", density: () => Density = () => "comfortable", slots?: SidebarSlots): () => void {
 	if (!tui.terminal) return () => {};
 	const host = tui as Host;
 	const state = sidebarState(tui);
@@ -164,6 +177,18 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	const roots = new Set<LayoutRoot>();
 	let stopped = false;
 	let failed = false;
+	let slotMounted = false;
+	// Claim the shared state now; a newer install overwrites this token, so an
+	// older install's cleanup can detect that it is no longer the owner.
+	const token = {};
+	(state as unknown as Record<symbol, unknown>)[INSTALL] = token;
+	const owns = () => (state as unknown as Record<symbol, unknown>)[INSTALL] === token;
+	const releaseState = () => {
+		if (owns()) {
+			state.active = false;
+			setSidebarHover(tui);
+		}
+	};
 	let railLines: string[] = [];
 	let fillRow = "";
 	let headerLines: string[] = [];
@@ -183,12 +208,13 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	// A narrow top header is the only status row there. Whether it paints comes
 	// from the last layout pass (a blank or failed header never swallows the
 	// bottom bar); the geometry is read live so a resize applies before the next pass.
-	const headerOwnsStatus = () => !stopped && !failed && headerLines.length > 0 && headerPlacement() !== "below-input" &&
+	const headerOwnsStatus = () => !slots && !stopped && !failed && headerLines.length > 0 && headerPlacement() !== "below-input" &&
 		narrowStatusOwner({ mode: host.mode, columns: tui.terminal.columns, statusPlacement: placement(), headerPlacement: headerPlacement() }) === STATUS_OWNER.HEADER;
 	state.headerOwnsStatus = headerOwnsStatus;
 	state.railColumns = SIDEBAR_RAIL_COLUMNS;
-	state.layoutAttached = () => !stopped && !failed && host.mode === "fullscreen" && !!host.layoutRoot && roots.has(host.layoutRoot);
-	state.ownsHost = () => !stopped && host.mode === "fullscreen" && tui.terminal.columns >= SIDEBAR_BREAKPOINT && (placement() === "auto" || placement() === "right") && !!host.layoutRoot && roots.has(host.layoutRoot);
+	const attached = () => slots ? slotMounted : !!host.layoutRoot && roots.has(host.layoutRoot);
+	state.layoutAttached = () => !stopped && !failed && host.mode === "fullscreen" && attached();
+	state.ownsHost = () => !stopped && host.mode === "fullscreen" && tui.terminal.columns >= SIDEBAR_BREAKPOINT && (placement() === "auto" || placement() === "right") && attached();
 	// The panel surface runs to the bottom of the rail: below the last panel
 	// section, blank tinted rows fill what is left of the viewport. They are
 	// not content, so they never add scroll range or hit targets.
@@ -198,6 +224,10 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			return fillRow && room > 0 ? [...railLines, ...Array.from({ length: room }, () => fillRow)] : railLines;
 		},
 		invalidate() {
+			// A stale slot component (a deferred pi-rust factory that ran after its
+			// install was superseded or disposed) must not invalidate the newer
+			// owner's parts or bump the shared revision.
+			if (stopped) return;
 			invalidateSidebar(tui);
 			for (const part of state.parts.values()) part.invalidate();
 		},
@@ -281,7 +311,11 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		return result ?? nativeMouse(event);
 	};
 	const prepare = (width: number, root: LayoutRoot): boolean => {
-		state.active = false;
+		// Only the install that currently owns the shared state may publish
+		// `active`. A stale side/bottom render, or a deferred factory from a
+		// superseded/disposed install, still computes its own local lines but
+		// must never clear the newer owner's active flag.
+		if (owns()) state.active = false;
 		if (stopped || failed || host.mode !== "fullscreen") {
 			prepared = undefined;
 			headerLines = [];
@@ -322,7 +356,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			railLines = prepared.lines;
 			statusLines = prepared.statusLines;
 			fillRow = prepared.fillRow;
-			state.active = prepared.active;
+			if (owns()) state.active = prepared.active;
 			return prepared.active;
 		}
 		try {
@@ -331,7 +365,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			// and rail; the registered part still chooses which content to render.
 			const headerPart = state.parts.get("header");
 			const preparedHeaderLines = [...(headerPart?.render(Math.max(0, width)) ?? [])];
-			const headerActive = headerPart !== undefined && preparedHeaderLines.some((line) => line.trim() !== "");
+			const headerActive = !slots && headerPart !== undefined && preparedHeaderLines.some((line) => line.trim() !== "");
 			const contentWidth = scroll.getContentWidth(RAIL_WIDTH);
 			const carded = chromeSurface() === "transparent";
 			// Float cards are tinted from edge to edge, so two of them would fuse into one
@@ -421,13 +455,44 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			const preparedStatusLines = active && statusPart ? [...(statusPart.render(Math.max(0, width)) ?? [])] : [];
 			statusLines = preparedStatusLines.some((line) => line.trim() !== "") ? preparedStatusLines : [];
 			prepared = { revision: cache.revision, width, mode: host.mode, headerPlacement: headerPlacement(), density: density(), surface: chromeSurface(), cardStyle: style, root, theme, themeSignature: signature, parts, digests, contentWidth, active, lines: railLines, hits, headerLines, statusLines, fillRow, headerActive: headerLines.length > 0 };
-			state.active = active;
+			if (owns()) state.active = active;
 			return active;
 		} catch {
 			failed = true;
 			return false;
 		}
 	};
+	if (slots) {
+		// pi-rust owns its layout; an empty side component takes no width.
+		(slots as unknown as Record<symbol, unknown>)[SLOT_OWNER] = token;
+		const slotRoot: LayoutRoot = { render: () => [], invalidate() {} };
+		slots.setSidePanel(() => {
+			if (!stopped) slotMounted = true;
+			return {
+				render() {
+					if (!prepare(tui.terminal.columns, slotRoot)) return [];
+					return railLines.map((line) => " ".repeat(GAP) + line);
+				},
+				invalidate: rail.invalidate.bind(rail),
+			};
+		}, { width: SIDEBAR_RAIL_COLUMNS });
+		slots.setBottomBar(() => ({
+			render(width: number) {
+				prepare(tui.terminal.columns, slotRoot);
+				return statusLines.map((line) => truncateToWidth(line, width, "…"));
+			},
+			invalidate: statusBar.invalidate.bind(statusBar),
+		}));
+		return () => {
+			stopped = true;
+			slotMounted = false;
+			releaseState();
+			if ((slots as unknown as Record<symbol, unknown>)[SLOT_OWNER] === token) {
+				slots.setSidePanel(undefined);
+				slots.setBottomBar(undefined);
+			}
+		};
+	}
 	const attach = () => {
 		if (stopped || failed) return;
 		if (host.mode !== "fullscreen") { state.active = false; return; }
@@ -541,8 +606,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	timer.unref();
 	return () => {
 		stopped = true;
-		setSidebarHover(tui);
-		state.active = false;
+		releaseState();
 		clearInterval(timer);
 		scroll.setScrollbar("hidden");
 		for (const cleanup of cleanups.reverse()) cleanup();

@@ -436,6 +436,37 @@ test("gentleShell installs the footer on session_start when a UI exists", () => 
 	assert.match(lines[0], /main ⟡ gpt-5\.5 · medium/);
 });
 
+test("gentleShell mounts pi-rust fullscreen slots from its footer and clears them on shutdown", async () => {
+	const { pi, handlers } = fakePi();
+	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: async () => { assert.fail("unexpected network"); } });
+	const { ctx, ui } = fakeContext();
+	let side: { render(width: number): readonly string[] } | undefined;
+	let bottom: { render(width: number): readonly string[] } | undefined;
+	let width: number | undefined;
+	const slotUi = ctx.ui as unknown as {
+		setSidePanel(factory?: () => typeof side, options?: { width: number }): void;
+		setBottomBar(factory?: () => typeof bottom): void;
+	};
+	slotUi.setSidePanel = (factory, options) => { width = options?.width; side = factory?.(); };
+	slotUi.setBottomBar = (factory) => { bottom = factory?.(); };
+	await fire(handlers, "session_start", ctx);
+	const tui = { mode: "fullscreen", get terminal() { return { rows: 40, columns: 160 }; }, requestRender() {} };
+	const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void };
+	const footer = factory(tui, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	try {
+		assert.equal(width, 53);
+		assert.ok(side);
+		assert.ok(bottom);
+		assert.ok(side.render(53).length > 0);
+		assert.equal(sidebarState(tui as unknown as TUI).active, true);
+	} finally {
+		footer.dispose();
+		await fire(handlers, "session_shutdown", ctx);
+	}
+	assert.equal(side, undefined);
+	assert.equal(bottom, undefined);
+});
+
 test("session shutdown detaches the footer before a queued fullscreen render and reload", async (t) => {
 	const intervals: Array<{ tick: () => void; delay: number; stopped: boolean }> = [];
 	t.mock.method(globalThis, "setInterval", (tick: () => void, delay: number) => {

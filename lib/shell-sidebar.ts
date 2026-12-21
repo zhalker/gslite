@@ -1,9 +1,14 @@
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import type { PanelSummary } from "./shell-panel.ts";
 
-// Store on the terminal, not a module singleton: extension loaders may isolate
-// modules, while Pi keeps this terminal across regular/fullscreen transitions.
+// Extension loaders may isolate modules, so the state must live on a shared host.
 const STATE = Symbol.for("gentle-pi.experimental-sidebar.state");
+
+/** pi-rust returns a new terminal size snapshot on every read, not a stable terminal. */
+export function sidebarStorage(tui: TUI): Record<symbol, unknown> {
+	const terminal = tui.terminal;
+	return (terminal === tui.terminal ? terminal : globalThis) as unknown as Record<symbol, unknown>;
+}
 /** In-process notification after a visual preference is persisted. */
 export const VISUAL_SETTINGS_CHANGED = "gentle-pi.visual-settings-changed";
 export interface SidebarState {
@@ -64,8 +69,8 @@ export interface SidebarRail extends Component {
 	spend?(): { runs: number; tokens: number; cost: number } | undefined;
 }
 export function sidebarState(tui: TUI): SidebarState {
-	const terminal = tui.terminal as unknown as Record<symbol, SidebarState>;
-	return terminal[STATE] ??= { active: false, parts: new Map() };
+	const storage = sidebarStorage(tui);
+	return (storage[STATE] ??= { active: false, parts: new Map() }) as SidebarState;
 }
 
 /** Transfer shell hover ownership without clearing an unchanged owner. */
