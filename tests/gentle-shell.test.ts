@@ -467,6 +467,119 @@ test("gentleShell mounts pi-rust fullscreen slots from its footer and clears the
 	assert.equal(bottom, undefined);
 });
 
+test("pi-rust bottom slot carries the status bar across placements and modes", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const cases: Array<{ status: "auto" | "right" | "bottom" | "hidden"; header: "top" | "split" | "below-input"; mode: string; columns: number; expectModel: boolean }> = [
+		// Top placements move the top chrome bar into the bottom slot.
+		{ status: "auto", header: "top", mode: "fullscreen", columns: 160, expectModel: true },
+		{ status: "right", header: "top", mode: "fullscreen", columns: 160, expectModel: true },
+		{ status: "bottom", header: "top", mode: "fullscreen", columns: 160, expectModel: true },
+		{ status: "hidden", header: "top", mode: "fullscreen", columns: 160, expectModel: true },
+		// Split and below-input already carry the status row at the bottom.
+		{ status: "auto", header: "split", mode: "fullscreen", columns: 160, expectModel: true },
+		{ status: "auto", header: "below-input", mode: "fullscreen", columns: 160, expectModel: true },
+		// Narrow top also moves the chrome bar down; narrow split keeps the mobile status.
+		{ status: "auto", header: "top", mode: "fullscreen", columns: 100, expectModel: true },
+		{ status: "auto", header: "split", mode: "fullscreen", columns: 100, expectModel: true },
+		// Regular mode has no fullscreen chrome row.
+		{ status: "auto", header: "top", mode: "regular", columns: 160, expectModel: false },
+	];
+	for (const { status, header, mode, columns, expectModel } of cases) {
+		writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, statusPlacement: status, headerPlacement: header }, { gentlePiConfigHome: home });
+		const { pi, handlers } = fakePi();
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: async () => { assert.fail("unexpected network"); } });
+		const { ctx, ui } = fakeContext();
+		let side: { render(width: number): readonly string[] } | undefined;
+		let bottom: { render(width: number): readonly string[] } | undefined;
+		const slotUi = ctx.ui as unknown as {
+			setSidePanel(factory?: () => typeof side, options?: { width: number }): void;
+			setBottomBar(factory?: () => typeof bottom): void;
+		};
+		slotUi.setSidePanel = (factory, options) => { side = factory?.(); };
+		slotUi.setBottomBar = (factory) => { bottom = factory?.(); };
+		await fire(handlers, "session_start", ctx);
+		const tui = { mode, get terminal() { return { rows: 40, columns }; }, requestRender() {} };
+		const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void };
+		const footer = factory(tui, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		try {
+			assert.ok(bottom, `${status}/${header}/${mode}/${columns}: the bottom slot mounts`);
+			const rows = bottom!.render(columns);
+			if (expectModel) {
+				assert.ok(rows.length > 0, `${status}/${header}/${mode}/${columns}: the bottom slot is not empty`);
+				assert.match(rows.join(" "), /(gpt-5\.5|ctx|\$0\.000)/, `${status}/${header}/${mode}/${columns}: the bottom slot carries status information`);
+			} else {
+				assert.equal(rows.length, 0, `${status}/${header}/${mode}/${columns}: the bottom slot stays empty`);
+			}
+		} finally {
+			footer.dispose();
+			await fire(handlers, "session_shutdown", ctx);
+		}
+	}
+});
+
+test("pi-rust bottom slot recovers the status bar after the side factory mounts later", async () => {
+	const { pi, handlers } = fakePi();
+	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: async () => { assert.fail("unexpected network"); } });
+	const { ctx, ui } = fakeContext();
+	// Deferred slot host: pi-rust stores the factories and invokes them later,
+	// so the bottom bar can render before the side factory has mounted and set
+	// the slot's mounted flag. The memo must notice that transition by itself.
+	let sideFactory: (() => { render(width: number): readonly string[] }) | undefined;
+	let bottomFactory: (() => { render(width: number): readonly string[] }) | undefined;
+	const slotUi = ctx.ui as unknown as {
+		setSidePanel(factory?: () => { render(width: number): readonly string[] }, options?: { width: number }): void;
+		setBottomBar(factory?: () => { render(width: number): readonly string[] }): void;
+	};
+	slotUi.setSidePanel = (factory) => { sideFactory = factory; };
+	slotUi.setBottomBar = (factory) => { bottomFactory = factory; };
+	await fire(handlers, "session_start", ctx);
+	const tui = { mode: "fullscreen", get terminal() { return { rows: 40, columns: 160 }; }, requestRender() {} };
+	const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void };
+	const footer = factory(tui, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	try {
+		assert.ok(bottomFactory, "the bottom factory is registered");
+		assert.ok(sideFactory, "the side factory is registered");
+		const bottom = bottomFactory!();
+		bottom.render(160);
+		const side = sideFactory!();
+		side.render(53);
+		const rows = bottom.render(160);
+		assert.ok(rows.length > 0, "the bottom slot recovers the status bar after the side mounts");
+		assert.match(rows.join(" "), /gpt-5\.5/, "the bottom slot carries the model identity");
+	} finally {
+		footer.dispose();
+		await fire(handlers, "session_shutdown", ctx);
+	}
+});
+
+test("pi-rust narrow split bottom slot keeps the model identity", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, statusPlacement: "auto", headerPlacement: "split" }, { gentlePiConfigHome: home });
+	const { pi, handlers } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: async () => { assert.fail("unexpected network"); } });
+	const { ctx, ui } = fakeContext();
+	let side: { render(width: number): readonly string[] } | undefined;
+	let bottom: { render(width: number): readonly string[] } | undefined;
+	const slotUi = ctx.ui as unknown as {
+		setSidePanel(factory?: () => typeof side, options?: { width: number }): void;
+		setBottomBar(factory?: () => typeof bottom): void;
+	};
+	slotUi.setSidePanel = (factory, options) => { void options; side = factory?.(); };
+	slotUi.setBottomBar = (factory) => { bottom = factory?.(); };
+	await fire(handlers, "session_start", ctx);
+	const tui = { mode: "fullscreen", get terminal() { return { rows: 40, columns: 100 }; }, requestRender() {} };
+	const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void };
+	const footer = factory(tui, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	try {
+		const rows = bottom!.render(100);
+		assert.ok(rows.length > 0, "the narrow split bottom slot is not empty");
+		assert.match(rows.join(" "), /gpt-5\.5/, "the narrow split bottom slot keeps the model identity");
+	} finally {
+		footer.dispose();
+		await fire(handlers, "session_shutdown", ctx);
+	}
+});
+
 test("session shutdown detaches the footer before a queued fullscreen render and reload", async (t) => {
 	const intervals: Array<{ tick: () => void; delay: number; stopped: boolean }> = [];
 	t.mock.method(globalThis, "setInterval", (tick: () => void, delay: number) => {
