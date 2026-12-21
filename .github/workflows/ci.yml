@@ -245,3 +245,109 @@ jobs:
       - name: Run Windows review lineage recovery
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/review-controller-native-recovery.test.ts
+
+  # The full `pnpm test` gate runs only on Ubuntu, so these files failed only in a
+  # Windows `npm publish` run. Each file runs whole in its own isolated GitHub job
+  # (matrix, max-parallel 3). GitHub's ephemeral runner and the explicit step/job
+  # timeouts own the process lifecycle; this job never enumerates or kills processes.
+  windows-publish-regressions:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - file: tests/desktop-feed.test.ts
+            name: desktop-feed
+          - file: tests/desktop-feed-plan-profiles.test.ts
+            name: desktop-feed-plan-profiles
+          - file: tests/desktop-feed-send-prompt.test.ts
+            name: desktop-feed-send-prompt
+          - file: tests/review-snapshot.test.ts
+            name: review-snapshot
+          - file: tests/session-scratch.test.ts
+            name: session-scratch
+          - file: tests/review-host-relay.test.ts
+            name: review-host-relay
+          - file: tests/review-transaction.test.ts
+            name: review-transaction
+          - file: tests/review-one-call-reviewer-requests.test.ts
+            name: review-one-call-reviewer-requests
+          - file: tests/theme-customization.test.ts
+            name: theme-customization
+          - file: tests/skill-registry.test.ts
+            name: skill-registry
+          - file: tests/skill-registry-watcher.test.ts
+            name: skill-registry-watcher
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+        env:
+          GENTLE_PI_SKIP_GENTLE_AI_INSTALL: "1"
+
+      - name: Run ${{ matrix.name }} (isolated)
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $runRoot = Join-Path $env:RUNNER_TEMP "wpr-${{ matrix.name }}"
+          $isolatedHome = Join-Path $runRoot "home"
+          $configHome = Join-Path $isolatedHome "config"
+          $temp = Join-Path $runRoot "temp"
+          New-Item -ItemType Directory -Force -Path $isolatedHome, $configHome, $temp | Out-Null
+          # Strip inherited sensitive variables BEFORE assigning isolation values:
+          # prefix GIT_ and GENTLE_PI_AGENTS_ (so GIT_DIR, GIT_WORK_TREE,
+          # GIT_AUTHOR_NAME, GENTLE_PI_AGENTS_CHILD/PROFILE all go), plus the exact
+          # isolation keys themselves.
+          Get-ChildItem Env: | Where-Object { $_.Name -match "^(GIT_|GENTLE_PI_AGENTS_)" -or $_.Name -in @("GENTLE_PI_CONFIG_HOME","GENTLE_SHELL_CONFIG_HOME","HOME","USERPROFILE","TEMP","TMP","TMPDIR") } | ForEach-Object { [Environment]::SetEnvironmentVariable($_.Name, $null) }
+          $env:HOME = $isolatedHome
+          $env:USERPROFILE = $isolatedHome
+          $env:TEMP = $temp
+          $env:TMP = $temp
+          $env:TMPDIR = $temp
+          $emptyGit = Join-Path $isolatedHome "empty.gitconfig"
+          [IO.File]::WriteAllText($emptyGit, "")
+          $env:GIT_CONFIG_GLOBAL = $emptyGit
+          $env:GIT_CONFIG_NOSYSTEM = "1"
+          $env:XDG_CONFIG_HOME = $isolatedHome
+          $env:GENTLE_PI_CONFIG_HOME = $configHome
+          # Assert the exact isolation values; a leaked value fails the job loudly.
+          if ($env:GIT_CONFIG_GLOBAL -ne $emptyGit) { throw "GIT_CONFIG_GLOBAL not isolated" }
+          if ($env:GIT_CONFIG_NOSYSTEM -ne "1") { throw "GIT_CONFIG_NOSYSTEM not set" }
+          if ($env:GENTLE_PI_CONFIG_HOME -ne $configHome) { throw "GENTLE_PI_CONFIG_HOME not isolated" }
+          if ($env:HOME -ne $isolatedHome) { throw "HOME not isolated" }
+          if ($env:USERPROFILE -ne $isolatedHome) { throw "USERPROFILE not isolated" }
+          if ($env:TEMP -ne $temp -or $env:TMP -ne $temp -or $env:TMPDIR -ne $temp) { throw "TEMP/TMP/TMPDIR not isolated" }
+          $tap = Join-Path $runRoot "result.tap"
+          $stderr = Join-Path $runRoot "stderr.log"
+          node scripts/windows-ci-tap-validate.mjs run --file "${{ matrix.file }}" --tap $tap --stderr $stderr
+          $nodeExit = $LASTEXITCODE
+          node scripts/windows-ci-tap-validate.mjs --tap $tap --file "${{ matrix.file }}" --exit $nodeExit
+          exit $LASTEXITCODE
+
+      - name: Upload TAP evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-publish-regressions-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/wpr-${{ matrix.name }}/result.tap
+            ${{ runner.temp }}/wpr-${{ matrix.name }}/stderr.log
+          retention-days: 7
+          if-no-files-found: warn
