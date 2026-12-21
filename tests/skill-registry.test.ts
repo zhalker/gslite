@@ -2187,8 +2187,11 @@ const sharedCacheRoundsScript = `
 		const info = fs.statSync(path);
 		return { bytes: fs.readFileSync(path, "utf8"), ino: info.ino, mtimeMs: info.mtimeMs };
 	};
+	// Cold Windows CI runners can take >10s to spawn both peers and finish
+	// round 1 (git tracked-target probe + extension import under contention),
+	// so the handshake deadline is generous: it only exists to fail fast.
 	const waitFor = async (name) => {
-		const deadline = Date.now() + 10000;
+		const deadline = Date.now() + 20_000;
 		while (!fs.existsSync(join(root, name))) {
 			if (Date.now() > deadline) throw new Error("timed out waiting for " + name);
 			await new Promise((resolve) => setTimeout(resolve, 20));
@@ -2241,7 +2244,7 @@ function runSharedCacheRounds(
 	});
 }
 
-test("two processes with different resolved sets each publish once and then cache-hit (#3020)", { timeout: 30_000 }, async (t) => {
+test("two processes with different resolved sets each publish once and then cache-hit (#3020)", { timeout: 60_000 }, async (t) => {
 	const fixture = sharedCacheFixture();
 	t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
 	const resolvedPathFor = (role: "a" | "b") => join(fixture.root, "pkg", "skills", `session-${role}`, "SKILL.md");
