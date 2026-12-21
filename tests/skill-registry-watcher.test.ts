@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,50 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 
 const extensionUrl = pathToFileURL(join(import.meta.dirname, "..", "extensions", "skill-registry.ts")).href;
+
+/** The slice of a spawned test host that bounded cleanup touches; a fake can stand in. */
+interface OwnedChild {
+	readonly pid?: number;
+	readonly exitCode: number | null;
+	readonly signalCode: NodeJS.Signals | null;
+	readonly connected: boolean;
+	disconnect(): void;
+	kill(): boolean;
+	once(event: "exit", listener: () => void): unknown;
+	removeListener(event: "exit", listener: () => void): unknown;
+}
+
+/**
+ * Stop one test-owned host within a hard bound: disconnect and wait up to
+ * `graceMs` for a graceful exit, then signal only this child and wait up to
+ * `killGraceMs`. If it still has not exited, reject so the caller keeps the
+ * directory the child may still hold. Every timer and listener is released on
+ * every path.
+ */
+async function stopOwnedChild(child: OwnedChild, { graceMs = 5000, killGraceMs = 2000 } = {}): Promise<void> {
+	const exited = () => child.exitCode !== null || child.signalCode !== null;
+	if (exited()) return;
+	let onExit!: () => void;
+	const exit = new Promise<void>((resolve) => { onExit = resolve; });
+	child.once("exit", onExit);
+	const waitForExit = async (ms: number) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			return await Promise.race([exit.then(() => true), new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(exited()), ms); })]);
+		} finally {
+			clearTimeout(timer);
+		}
+	};
+	try {
+		if (child.connected) try { child.disconnect(); } catch { /* already gone: the exit wait decides */ }
+		if (await waitForExit(graceMs)) return;
+		try { child.kill(); } catch { /* the bounded wait below reports a child that survives */ }
+		if (await waitForExit(killGraceMs)) return;
+		throw new Error(`test-owned host pid ${child.pid ?? "unknown"} did not exit within ${graceMs} ms after disconnect plus ${killGraceMs} ms after kill; its directory was left in place`);
+	} finally {
+		child.removeListener("exit", onExit);
+	}
+}
 
 test("#3143: idle scanning is bounded while silent watchers retain fallback and event refresh", { timeout: 25_000 }, t => {
 	const root = mkdtempSync(join(tmpdir(), "gentle-skill-idle-"));
@@ -107,8 +152,12 @@ test("independent extension hosts share disk bytes without sharing runtime captu
 		return { child, send };
 	};
 	const a = createHost(), b = createHost();
-	t.after(() => {
-		for (const host of [a, b]) if (host.child.connected) host.child.disconnect();
+	t.after(async () => {
+		// Windows refuses to remove `root` while a host may still be running (seen as
+		// intermittent EPERM), so stop both hosts within a bound before removing it.
+		const stops = await Promise.allSettled([a, b].map(({ child }) => stopOwnedChild(child)));
+		const failures = stops.flatMap((stop) => stop.status === "rejected" ? [String(stop.reason?.message ?? stop.reason)] : []);
+		if (failures.length > 0) throw new Error(`cleanup kept ${root}: ${failures.join("; ")}`);
 		rmSync(root, { recursive: true, force: true });
 	});
 	await Promise.all([a.send({ action: "start" }), b.send({ action: "start" })]);
@@ -127,6 +176,49 @@ test("independent extension hosts share disk bytes without sharing runtime captu
 	assert.ok((await a.send({ action: "event", skills: [] })).includes(alphaCopy));
 	assert.ok(!(await b.send({ action: "event" })).includes(betaCopy));
 	await Promise.all([a.send({ action: "shutdown" }), b.send({ action: "shutdown" })]);
+});
+
+test("bounded host cleanup waits for exit, signals only its child, and rejects without hanging", async () => {
+	const fake = (onDisconnect: (child: FakeHost) => void, onKill: (child: FakeHost) => void) => new FakeHost(onDisconnect, onKill);
+	class FakeHost extends EventEmitter implements OwnedChild {
+		readonly pid = 4242;
+		exitCode: number | null = null;
+		signalCode: NodeJS.Signals | null = null;
+		connected = true;
+		disconnects = 0;
+		kills = 0;
+		readonly onDisconnect: (child: FakeHost) => void;
+		readonly onKill: (child: FakeHost) => void;
+		constructor(onDisconnect: (child: FakeHost) => void, onKill: (child: FakeHost) => void) { super(); this.onDisconnect = onDisconnect; this.onKill = onKill; }
+		disconnect() { this.disconnects++; this.connected = false; this.onDisconnect(this); }
+		kill() { this.kills++; this.onKill(this); return true; }
+		exit(code: number | null, signal: NodeJS.Signals | null) { this.exitCode = code; this.signalCode = signal; this.emit("exit", code, signal); }
+	}
+	// Long bounds on the paths that settle: a leaked timer would keep this file alive past its hard timeout.
+	const graceful = fake((child) => setImmediate(() => child.exit(0, null)), () => assert.fail("a graceful exit must not be signalled"));
+	await stopOwnedChild(graceful, { graceMs: 60_000, killGraceMs: 60_000 });
+	assert.deepEqual([graceful.disconnects, graceful.kills, graceful.listenerCount("exit")], [1, 0, 0]);
+
+	const signalled = fake(() => {}, (child) => setImmediate(() => child.exit(null, "SIGTERM")));
+	await stopOwnedChild(signalled, { graceMs: 20, killGraceMs: 60_000 });
+	assert.deepEqual([signalled.disconnects, signalled.kills, signalled.listenerCount("exit")], [1, 1, 0]);
+
+	const stuck = fake(() => {}, () => {});
+	const started = Date.now();
+	await assert.rejects(stopOwnedChild(stuck, { graceMs: 20, killGraceMs: 20 }), {
+		message: "test-owned host pid 4242 did not exit within 20 ms after disconnect plus 20 ms after kill; its directory was left in place",
+	});
+	assert.ok(Date.now() - started < 5000, "a stuck child must be reported within the bounds");
+	assert.deepEqual([stuck.disconnects, stuck.kills, stuck.listenerCount("exit")], [1, 1, 0]);
+
+	const throwingKill = fake(() => {}, () => { throw new Error("EPERM: kill refused"); });
+	await assert.rejects(stopOwnedChild(throwingKill, { graceMs: 20, killGraceMs: 20 }), /pid 4242 did not exit/);
+	assert.equal(throwingKill.listenerCount("exit"), 0);
+
+	const done = fake(() => assert.fail("an exited child is not disconnected"), () => assert.fail("an exited child is not signalled"));
+	done.exitCode = 0;
+	await stopOwnedChild(done);
+	assert.equal(done.listenerCount("exit"), 0);
 });
 
 test("a watcher refresh pending at session shutdown neither regenerates nor touches the stale ctx", (t) => {
