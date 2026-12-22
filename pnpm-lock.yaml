@@ -11,9 +11,6 @@ importers:
 
   .:
     dependencies:
-      '@heyhuynhgiabuu/pi-pretty':
-        specifier: 0.6.27
-        version: 0.6.27(@earendil-works/pi-ai@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)
       typebox:
         specifier: '*'
         version: 1.1.38
@@ -171,61 +168,6 @@ packages:
     resolution: {integrity: sha512-e3h1m8G9t3D7YlbqjqrukVurH6aAuzzSepNbyP6b8xsyvxEUNe4IKLbxXKMd5g6nHhwbvgZmp8LeKdFZVan6gw==}
     engines: {node: '>=22.19.0'}
 
-  '@ff-labs/fff-bin-android-arm64@0.10.6':
-    resolution: {integrity: sha512-hGOo0wlxdhObNdK9lTNhNIrzOs99l352E0QqglD/3H1B6LsSVoVHxNeR09RmiSoIM1lOJ+FnkpXOJ5EZXSGl0w==}
-    cpu: [arm64]
-    os: [android]
-
-  '@ff-labs/fff-bin-darwin-arm64@0.10.6':
-    resolution: {integrity: sha512-Y0A1f9/UHYg0ej35rnt8Q2A2DMbBzRa4Fc9WpoBST/oVvWOQ7v5JF5ko7NAapOFM0N5oaB9oey1Hsshs6LIyYA==}
-    cpu: [arm64]
-    os: [darwin]
-
-  '@ff-labs/fff-bin-darwin-x64@0.10.6':
-    resolution: {integrity: sha512-qQnmQWnotuOne10vtVHoMKTxCSANaJ3a/cegBKvfN8cZCr4b4Vtg51APADh8U3AwsI/k61rJQgjy6BqdBYj3cw==}
-    cpu: [x64]
-    os: [darwin]
-
-  '@ff-labs/fff-bin-linux-arm64-gnu@0.10.6':
-    resolution: {integrity: sha512-JwfgfwL4V0+tJCc1HW3In++1c+EZLix0ecV/k4b+8DyzSGh3GPZB1i7F4JXQFHVibs71mLeFEJO4owglullZNw==}
-    cpu: [arm64]
-    os: [linux]
-    libc: [glibc]
-
-  '@ff-labs/fff-bin-linux-arm64-musl@0.10.6':
-    resolution: {integrity: sha512-g0ggmohZiVkNQsNho1r6I06sk8jlKmb8gzmmgL8HeDcaxyiZnxQrqxHmvwROP7T0scEbZGSOle/gyyqfcBRvjg==}
-    cpu: [arm64]
-    os: [linux]
-    libc: [musl]
-
-  '@ff-labs/fff-bin-linux-x64-gnu@0.10.6':
-    resolution: {integrity: sha512-oC8Tlg/+aNbdfEkj4QtVCbrqYUEjQZkP/e1KLwv142+dwjgxHQKQGSIKB67IvP07DKazvUG/0I0YR91dP/ClLA==}
-    cpu: [x64]
-    os: [linux]
-    libc: [glibc]
-
-  '@ff-labs/fff-bin-linux-x64-musl@0.10.6':
-    resolution: {integrity: sha512-voj2gFq6knjzXKNy2k7EyqoXizv/VZbJ6bfq7enMI5T+tCM0cKlSEjwlBOMaVj+cxrh6fSb5vnnPjhBSuZcxmA==}
-    cpu: [x64]
-    os: [linux]
-    libc: [musl]
-
-  '@ff-labs/fff-bin-win32-arm64@0.10.6':
-    resolution: {integrity: sha512-GFfA21vuxcyqZZ2pSq7V5ClAKIVrWLulK5h93wjUc308zyxApY2luJdyIBHtw93UTkJQ079mRMPIthkeCEEn9A==}
-    cpu: [arm64]
-    os: [win32]
-
-  '@ff-labs/fff-bin-win32-x64@0.10.6':
-    resolution: {integrity: sha512-EjOHtxRNmZnjrNx2fahiAhP2wLDad6tlLL3cIk3snEzHpP30VygZMcuq3u8fNBZOeHgEPGRnqkfhILQDyblvJQ==}
-    cpu: [x64]
-    os: [win32]
-
-  '@ff-labs/fff-node@0.10.6':
-    resolution: {integrity: sha512-TYp7dgX7IIwwvYTCCHmPs+Ymt/z9w6+kKDfwZhFgU7pFBIHPkmQbLwuwQdUvngvZMgUuHyKTo7irzinjT8UWgQ==}
-    engines: {node: '>=18.0.0'}
-    cpu: [x64, arm64]
-    os: [darwin, linux, win32, android]
-
   '@google/genai@3.6.1':
     resolution: {integrity: sha512-DQIkZkl+VoZc+RUSaJ41vRuywjQDpP0t/oUf5/ddQhNW6JsPjVULW2EgHmuJ1mrr6ACtrmUdPlqtNXF1yfKySg==}
     engines: {node: '>=22.0.0'}
@@ -234,13 +176,6 @@ packages:
     peerDependenciesMeta:
       '@modelcontextprotocol/sdk':
         optional: true
-
-  '@heyhuynhgiabuu/pi-pretty@0.6.27':
-    resolution: {integrity: sha512-4Jj+n6ZBFdn979fWAA3nMcJ45Q5qtcLeq1Pe6+Oo2LDIpDhqv7heoTKkBpq9G74/pNYc0EaXR28pssQ5Wbc5bg==}
-    peerDependencies:
-      '@earendil-works/pi-ai': '*'
-      '@earendil-works/pi-coding-agent': '*'
-      '@earendil-works/pi-tui': '*'
 
   '@isaacs/nonrecursive-glob-match@1.1.0':
     resolution: {integrity: sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==}
@@ -271,11 +206,6 @@ packages:
 
   '@protobufjs/utf8@1.1.2':
     resolution: {integrity: sha512-b1UQwcEZ4yCnMCD8DAL1VlbvBJE9/IX4FTIp7BG1xYpf29SLazLSrqUkj4w7Y5y7cCVP6E5tcqqcI0xemPkHug==}
-
-  '@shikijs/cli@4.2.0':
-    resolution: {integrity: sha512-YFxkcYcsgkuhioj54p3e9eJ0qZJWTNuebgvBgHZhLUZ7l+rN0VHx2F3BYGjmwHhNUVwdi2EfEkAteO/6IrEQCw==}
-    engines: {node: '>=20'}
-    hasBin: true
 
   '@shikijs/core@4.0.2':
     resolution: {integrity: sha512-hxT0YF4ExEqB8G/qFdtJvpmHXBYJ2lWW7qTHDarVkIudPFE6iCIrqdgWxGn5s+ppkGXI0aEGlibI0PAyzP3zlw==}
@@ -392,76 +322,6 @@ packages:
   '@ungap/structured-clone@1.3.2':
     resolution: {integrity: sha512-5jsZFwgR5rTdKwidH9Qmat75RKwqfpKlWWB1frDkljN127mwqBu8K0PYo7/hFpF03IEJpfVPpCQDY/eDx3iHvA==}
 
-  '@yuuang/ffi-rs-android-arm64@1.3.2':
-    resolution: {integrity: sha512-eDYLT0kVBkp7e2BwdRDmt6N1rkeDPUHDefk3ZX0/nok+GLsqfy1WBoSL3Yg7HVXN1EyW8OBVc2uK8Zq8HbmaSA==}
-    engines: {node: '>= 12'}
-    cpu: [arm64]
-    os: [android]
-
-  '@yuuang/ffi-rs-darwin-arm64@1.3.2':
-    resolution: {integrity: sha512-kRdgPaOM6TfuC5wHUwstlatk4HNie2lwSLJWQL2LiAUIJ7+96CoiWUNVhwBcFrhdfxhnWenYS6F668CV0vit8Q==}
-    engines: {node: '>= 12'}
-    cpu: [arm64]
-    os: [darwin]
-
-  '@yuuang/ffi-rs-darwin-x64@1.3.2':
-    resolution: {integrity: sha512-O3AlVgre8FQcZRJe44Xs7A6iDLumoPXqbw40+eJCa2gyXaXyLPdHoWrS1W9rBCa1QZRRnG7zRulPVFw8C5uo8g==}
-    engines: {node: '>= 12'}
-    cpu: [x64]
-    os: [darwin]
-
-  '@yuuang/ffi-rs-linux-arm-gnueabihf@1.3.2':
-    resolution: {integrity: sha512-IXiNdTbIcTCPny5eeElijFWYeKSJjQWSjt9ZyJNdLHYiB1Np+XD6K7wNZS6EOMgMelhW1kQE62T654skGkVDIA==}
-    engines: {node: '>= 12'}
-    cpu: [arm]
-    os: [linux]
-
-  '@yuuang/ffi-rs-linux-arm64-gnu@1.3.2':
-    resolution: {integrity: sha512-gWFO6xufUK9lPYUqDvKa6IR243dPqdetgl9Q7HrZWaDu7wLo06QQrosw8QTzndafQnOcBKm6LoLujmGCfTgJOA==}
-    engines: {node: '>= 12'}
-    cpu: [arm64]
-    os: [linux]
-    libc: [glibc]
-
-  '@yuuang/ffi-rs-linux-arm64-musl@1.3.2':
-    resolution: {integrity: sha512-lejvOSqypPziQH5rzfkDlJ6e92qhWbDutE9ttOO6z5I2k83zoh9iZhZWhaXSU5VqgQpcshRkrbtXb9gy1ft5dA==}
-    engines: {node: '>= 12'}
-    cpu: [arm64]
-    os: [linux]
-    libc: [musl]
-
-  '@yuuang/ffi-rs-linux-x64-gnu@1.3.2':
-    resolution: {integrity: sha512-s8VCFazaJKmgY2hgMTpWk4TtBY/zy5ovbaGgwyY0FvBD0YvyhcET4IrMsDJpHhFVTPCYfKZ1dN45clD/YiFp6g==}
-    engines: {node: '>= 12'}
-    cpu: [x64]
-    os: [linux]
-    libc: [glibc]
-
-  '@yuuang/ffi-rs-linux-x64-musl@1.3.2':
-    resolution: {integrity: sha512-Ahr5chfKZKWUik20bEZRug+be57LZ2yYrtolyjSRoo7A4ZniBUHBZUNWm6TD6i0CJayqyxWeVk/XiaABD8bY0w==}
-    engines: {node: '>= 12'}
-    cpu: [x64]
-    os: [linux]
-    libc: [glibc]
-
-  '@yuuang/ffi-rs-win32-arm64-msvc@1.3.2':
-    resolution: {integrity: sha512-yhpLcj0qel5VNlpzxPZfNmi7+rEX8444QHjUP6WWLxdRfqPllROu/Cp3OpkBpw3BLdxfcDhWkjWMD5QsJN0Pvg==}
-    engines: {node: '>= 12'}
-    cpu: [arm64]
-    os: [win32]
-
-  '@yuuang/ffi-rs-win32-ia32-msvc@1.3.2':
-    resolution: {integrity: sha512-BFVSbdtg/7mJBw5kQFOPKFiA+SF7z3240HpzHN81Umm4Bp4dWkyx0msYn8+Q7/BBJiLQ4F6bi3Nftk58YA9r9w==}
-    engines: {node: '>= 12'}
-    cpu: [x64, ia32]
-    os: [win32]
-
-  '@yuuang/ffi-rs-win32-x64-msvc@1.3.2':
-    resolution: {integrity: sha512-ZL5MJ76n2rjwGo26kCWW7wK6QT/cee00Rx8pfW79pz6vM6jqfhoE7zTnwFiw4aOQUes9+HUc5DeeJ3z+Vb9oLg==}
-    engines: {node: '>= 12'}
-    cpu: [x64]
-    os: [win32]
-
   agent-base@7.1.4:
     resolution: {integrity: sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==}
     engines: {node: '>= 14'}
@@ -469,10 +329,6 @@ packages:
   agent-base@9.0.0:
     resolution: {integrity: sha512-TQf59BsZnytt8GdJKLPfUZ54g/iaUL2OWDSFCCvMOhsHduDQxO8xC4PNeyIkVcA5KwL2phPSv0douC0fgWzmnA==}
     engines: {node: '>= 20'}
-
-  ansis@4.3.1:
-    resolution: {integrity: sha512-BJ8/l4R5LRE7hW9WdSuGYrLSHi2ynxeFpDFbH0K/CgNeY/tyhk+vO6TYxXC5r5CpUhNVX310xzPsN/H9lCdfOA==}
-    engines: {node: '>=14'}
 
   balanced-match@4.0.4:
     resolution: {integrity: sha512-BLrgEcRTwX2o6gGxGOCNyMvGSp35YofuYzw9h1IMTRmKqttAZZVU67bdb9Pr2vUHA8+j3i2tJfjO6C6+4myGTA==}
@@ -496,10 +352,6 @@ packages:
 
   buffer-equal-constant-time@1.0.1:
     resolution: {integrity: sha512-zRpUiDwd/xk6ADqPMATG8vc9VPrkck7T07OIx0gnjmJAnHnTVXNQG3vfvWNuiZIkwu9KrKdA1iJKfsfTVxE6NA==}
-
-  cac@7.0.0:
-    resolution: {integrity: sha512-tixWYgm5ZoOD+3g6UTea91eow5z6AAHaho3g0V9CNSNb45gM8SmflpAc+GRd1InC4AqN/07Unrgp56Y94N9hJQ==}
-    engines: {node: '>=20.19.0'}
 
   ccount@2.0.1:
     resolution: {integrity: sha512-eyrF0jiFpY+3drT6383f1qhkbGsLSifNAjA61IUjZjmLCWjItY6LB9ft9YhoDgwfmclB2zhu51Lc7+95b8NRAg==}
@@ -557,9 +409,6 @@ packages:
   fetch-blob@3.2.0:
     resolution: {integrity: sha512-7yAQpD2UMJzLi1Dqv7qFYnPbaPx7ZfFK6PiIxQ4PfkGPyNyl2Ugx+a/umUonmKqjhM4DnfbMvdX6otXq83soQQ==}
     engines: {node: ^12.20 || >= 14.13}
-
-  ffi-rs@1.3.2:
-    resolution: {integrity: sha512-4s8dX9VbBw/jd5NOuE3EJRqXaIVdjMyiumeeDzrOhtjQRwp6Bz2za7iksWXTnvTQKV/tTdm1s1w7mObe92zPjQ==}
 
   formdata-polyfill@4.0.10:
     resolution: {integrity: sha512-buewHzMvYL29jdeQTVILecSaZKnt/RJWjoZCF5OW60Z67/GmSLBkOFM7qh1PI3zFNtJbaZL5eQu1vLfazOwj4g==}
@@ -1204,47 +1053,6 @@ snapshots:
       marked: 18.0.11
       marked-cjk-friendly: 0.1.2(marked@18.0.11)
 
-  '@ff-labs/fff-bin-android-arm64@0.10.6':
-    optional: true
-
-  '@ff-labs/fff-bin-darwin-arm64@0.10.6':
-    optional: true
-
-  '@ff-labs/fff-bin-darwin-x64@0.10.6':
-    optional: true
-
-  '@ff-labs/fff-bin-linux-arm64-gnu@0.10.6':
-    optional: true
-
-  '@ff-labs/fff-bin-linux-arm64-musl@0.10.6':
-    optional: true
-
-  '@ff-labs/fff-bin-linux-x64-gnu@0.10.6':
-    optional: true
-
-  '@ff-labs/fff-bin-linux-x64-musl@0.10.6':
-    optional: true
-
-  '@ff-labs/fff-bin-win32-arm64@0.10.6':
-    optional: true
-
-  '@ff-labs/fff-bin-win32-x64@0.10.6':
-    optional: true
-
-  '@ff-labs/fff-node@0.10.6':
-    dependencies:
-      ffi-rs: 1.3.2
-    optionalDependencies:
-      '@ff-labs/fff-bin-android-arm64': 0.10.6
-      '@ff-labs/fff-bin-darwin-arm64': 0.10.6
-      '@ff-labs/fff-bin-darwin-x64': 0.10.6
-      '@ff-labs/fff-bin-linux-arm64-gnu': 0.10.6
-      '@ff-labs/fff-bin-linux-arm64-musl': 0.10.6
-      '@ff-labs/fff-bin-linux-x64-gnu': 0.10.6
-      '@ff-labs/fff-bin-linux-x64-musl': 0.10.6
-      '@ff-labs/fff-bin-win32-arm64': 0.10.6
-      '@ff-labs/fff-bin-win32-x64': 0.10.6
-
   '@google/genai@3.6.1':
     dependencies:
       google-auth-library: 10.9.1
@@ -1255,15 +1063,6 @@ snapshots:
       - bufferutil
       - supports-color
       - utf-8-validate
-
-  '@heyhuynhgiabuu/pi-pretty@0.6.27(@earendil-works/pi-ai@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)':
-    dependencies:
-      '@earendil-works/pi-ai': 1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.1)
-      '@earendil-works/pi-coding-agent': 1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)
-      '@earendil-works/pi-tui': 1.8.0
-      '@ff-labs/fff-node': 0.10.6
-      '@shikijs/cli': 4.2.0
-      shiki: 4.0.2
 
   '@isaacs/nonrecursive-glob-match@1.1.0': {}
 
@@ -1286,13 +1085,6 @@ snapshots:
   '@protobufjs/pool@1.1.0': {}
 
   '@protobufjs/utf8@1.1.2': {}
-
-  '@shikijs/cli@4.2.0':
-    dependencies:
-      '@shikijs/vscode-textmate': 10.0.2
-      ansis: 4.3.1
-      cac: 7.0.0
-      shiki: 4.2.0
 
   '@shikijs/core@4.0.2':
     dependencies:
@@ -1438,44 +1230,9 @@ snapshots:
 
   '@ungap/structured-clone@1.3.2': {}
 
-  '@yuuang/ffi-rs-android-arm64@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-darwin-arm64@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-darwin-x64@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-linux-arm-gnueabihf@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-linux-arm64-gnu@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-linux-arm64-musl@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-linux-x64-gnu@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-linux-x64-musl@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-win32-arm64-msvc@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-win32-ia32-msvc@1.3.2':
-    optional: true
-
-  '@yuuang/ffi-rs-win32-x64-msvc@1.3.2':
-    optional: true
-
   agent-base@7.1.4: {}
 
   agent-base@9.0.0: {}
-
-  ansis@4.3.1: {}
 
   balanced-match@4.0.4: {}
 
@@ -1492,8 +1249,6 @@ snapshots:
       balanced-match: 4.0.4
 
   buffer-equal-constant-time@1.0.1: {}
-
-  cac@7.0.0: {}
 
   ccount@2.0.1: {}
 
@@ -1537,20 +1292,6 @@ snapshots:
     dependencies:
       node-domexception: 1.0.0
       web-streams-polyfill: 3.3.3
-
-  ffi-rs@1.3.2:
-    optionalDependencies:
-      '@yuuang/ffi-rs-android-arm64': 1.3.2
-      '@yuuang/ffi-rs-darwin-arm64': 1.3.2
-      '@yuuang/ffi-rs-darwin-x64': 1.3.2
-      '@yuuang/ffi-rs-linux-arm-gnueabihf': 1.3.2
-      '@yuuang/ffi-rs-linux-arm64-gnu': 1.3.2
-      '@yuuang/ffi-rs-linux-arm64-musl': 1.3.2
-      '@yuuang/ffi-rs-linux-x64-gnu': 1.3.2
-      '@yuuang/ffi-rs-linux-x64-musl': 1.3.2
-      '@yuuang/ffi-rs-win32-arm64-msvc': 1.3.2
-      '@yuuang/ffi-rs-win32-ia32-msvc': 1.3.2
-      '@yuuang/ffi-rs-win32-x64-msvc': 1.3.2
 
   formdata-polyfill@4.0.10:
     dependencies:

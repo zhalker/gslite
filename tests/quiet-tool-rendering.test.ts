@@ -10,7 +10,6 @@ import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
 import { formatToolCall } from "../lib/tool-call-title.ts";
-import piPretty from "../extensions/pi-pretty.ts";
 import productionQuietTools, {
 	createQuietToolRenderer,
 	countNonEmptyLines,
@@ -133,16 +132,6 @@ function createSdkTool(name: string) {
 	};
 }
 
-const fakePiPrettyDeps = {
-	sdk: {
-		createReadTool: () => createSdkTool("read"),
-		createBashTool: () => createSdkTool("bash"),
-		createLsTool: () => createSdkTool("ls"),
-		createFindTool: () => createSdkTool("find"),
-		createGrepTool: () => createSdkTool("grep"),
-	},
-};
-
 function withEnv<T>(updates: Record<string, string | undefined>, run: () => T): T {
 	const previous = Object.fromEntries(Object.keys(updates).map((key) => [key, process.env[key]]));
 	try {
@@ -253,68 +242,6 @@ test("quiet tool rendering can be disabled by env", () => {
 
 		assert.equal(tools.size, 0);
 	});
-});
-
-test("pi-pretty suppresses overlapping tools before quiet tools register", async () => {
-	await withEnvAsync(
-		{ GENTLE_PI_AGENTS_CHILD: undefined, GENTLE_PI_QUIET_TOOLS: undefined, PRETTY_DISABLE_TOOLS: "multi_grep" },
-		async () => {
-			const { pi, tools } = createPi({ throwOnToolConflict: true });
-
-			await piPretty(pi as any, fakePiPrettyDeps as any);
-			productionQuietTools(pi as any);
-
-			assert.equal(tools.has("bash"), false);
-			for (const toolName of ["read", "grep", "find", "ls", "edit", "write"]) {
-				assert.ok(tools.has(toolName), `missing quiet tool ${toolName}`);
-			}
-			assert.equal(process.env.PRETTY_DISABLE_TOOLS, "multi_grep,read,bash,ls,find,grep");
-		},
-	);
-});
-
-test("pi-pretty preserves byte-exact model-visible read results when quiet tools suppress its renderer", async () => {
-	await withEnvAsync(
-		{ GENTLE_PI_AGENTS_CHILD: undefined, GENTLE_PI_QUIET_TOOLS: undefined, PRETTY_DISABLE_TOOLS: undefined },
-		async () => {
-			const { pi, hooks } = createPi();
-			await piPretty(pi as any, fakePiPrettyDeps as any);
-
-			const original = "[alpha]\ntarget=old\n\n[beta]\ntarget=old\n";
-			let event: any = {
-				toolName: "read",
-				content: [{ type: "text", text: original }],
-			};
-			for (const handler of hooks.get("tool_result") ?? []) {
-				const replacement = await handler(event, {});
-				if (replacement) event = { ...event, ...replacement };
-			}
-
-			assert.equal(event.content[0]?.text, original);
-		},
-	);
-});
-
-test("pi-pretty suppression is skipped when quiet tools are disabled", async () => {
-	await withEnvAsync(
-		{
-			GENTLE_PI_AGENTS_CHILD: undefined,
-			GENTLE_PI_QUIET_TOOLS: "0",
-			PRETTY_DISABLE_TOOLS: undefined,
-			PRETTY_ENABLE_TOOLS: "ls",
-		},
-		async () => {
-			const { pi, tools } = createPi();
-
-			await piPretty(pi as any, fakePiPrettyDeps as any);
-			quietTools(pi as any);
-
-			for (const toolName of ["read", "bash", "grep", "find", "ls"]) {
-				assert.ok(tools.has(toolName), `pi-pretty should keep ${toolName} when quiet tools are disabled`);
-			}
-			assert.equal(process.env.PRETTY_DISABLE_TOOLS, undefined);
-		},
-	);
 });
 
 test("quiet tool rendering uses bounded previews while preserving search summaries", () => {
