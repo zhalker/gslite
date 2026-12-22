@@ -469,6 +469,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			return active;
 		} catch {
 			failed = true;
+			statusLines = [];
 			return false;
 		}
 	};
@@ -488,7 +489,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		}, { width: SIDEBAR_RAIL_COLUMNS });
 		slots.setBottomBar(() => ({
 			render(width: number) {
-				if (!prepare(tui.terminal.columns, slotRoot)) return [];
+				prepare(tui.terminal.columns, slotRoot);
 				return statusLines.map((line) => truncateToWidth(line, width, "…"));
 			},
 			invalidate: statusBar.invalidate.bind(statusBar),
