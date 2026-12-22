@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import test, { afterEach } from "node:test";
+import test, { after, afterEach } from "node:test";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { resetCapabilitiesCache, setCapabilities, stripTerminalSequences as stripAnsi } from "@earendil-works/pi-tui";
 import { GentlePromptEditor, imageAttachmentsWidget, modelAcceptsImages } from "../extensions/gentle-shell.ts";
 import type { ClipboardImage } from "../lib/clipboard-image.ts";
 import { ImageAttachments } from "../lib/image-attachments.ts";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -235,8 +235,12 @@ function imagePaste(text: string) {
 	return `\x1b[200~${text}\x1b[201~`;
 }
 
+const temporaryDirectories: string[] = [];
+after(() => { for (const directory of temporaryDirectories) rmSync(directory, { recursive: true, force: true }); });
+
 function temporaryImage(name = "herdr-paste-1.png"): string {
 	const directory = mkdtempSync(join(tmpdir(), "gentle-paste-"));
+	temporaryDirectories.push(directory);
 	const path = join(directory, name);
 	writeFileSync(path, PNG_2X1);
 	return path;
