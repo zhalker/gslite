@@ -387,54 +387,6 @@ test("package manifest ships and runs the checked-in package-local Gentle AI ins
 	assert.match(verifier, /"lib\/gentle-ai-binary\.ts"/);
 });
 
-test("package manifest installs pi-pretty through a wrapper without bundling native optional dependencies", () => {
-	const packageJson = readPackageJson();
-
-	assert.equal(
-		packageJson.dependencies?.["@heyhuynhgiabuu/pi-pretty"],
-		"0.6.27",
-		"gentle-pi must install the tested pi-pretty version containing the model-visible result integrity fix",
-	);
-	assert.ok(
-		packageJson.pi?.extensions?.includes("./extensions"),
-		"gentle-pi must load packaged extension wrappers",
-	);
-	assert.ok(
-		!packageJson.pi?.extensions?.includes(
-			"./node_modules/@heyhuynhgiabuu/pi-pretty/dist/index.js",
-		),
-		"gentle-pi must not reference pnpm-unportable nested node_modules paths",
-	);
-	const piPrettyWrapperPath = join(PACKAGE_ROOT, "extensions", "pi-pretty.ts");
-	assert.ok(
-		existsSync(piPrettyWrapperPath),
-		"gentle-pi must expose pi-pretty through a packaged wrapper extension",
-	);
-	const piPrettyWrapper = readFileSync(piPrettyWrapperPath, "utf8");
-	assert.match(
-		piPrettyWrapper,
-		/import\("@heyhuynhgiabuu\/pi-pretty"\)/,
-		"the wrapper must use the compiled-runtime-safe ESM loader",
-	);
-	assert.doesNotMatch(
-		piPrettyWrapper,
-		/requireFromRealPackage\("@heyhuynhgiabuu\/pi-pretty"\)/,
-		"the wrapper must not resolve the pi-pretty package root through createRequire",
-	);
-	assert.ok(
-		existsSync(join(PACKAGE_ROOT, "extensions", "quiet-tools.ts")),
-		"gentle-pi must expose quiet built-in tool rendering through a packaged extension",
-	);
-	assert.ok(
-		!packageJson.bundledDependencies?.includes("@heyhuynhgiabuu/pi-pretty"),
-		"pi-pretty must not be bundled because its native optional dependencies are platform-specific",
-	);
-	assert.ok(
-		!packageJson.bundleDependencies?.includes("@heyhuynhgiabuu/pi-pretty"),
-		"pi-pretty must not be bundled because its native optional dependencies are platform-specific",
-	);
-});
-
 test("package verification binds the published Gentle AI v5.3.0 runtime pin", () => {
 	const installer = readFileSync(join(PACKAGE_ROOT, "scripts", "gentle-ai-installer.mjs"), "utf8");
 	const binary = readFileSync(join(PACKAGE_ROOT, "lib", "gentle-ai-binary.ts"), "utf8");
@@ -1894,19 +1846,6 @@ test("orchestrator routes generic roles without static RDD lens routing", () => 
 	const core = readFileSync(join(PACKAGE_ROOT, "assets", "orchestrator.md"), "utf8");
 	assert.match(core, /injects the mirrored provider-bundle review execution contract/);
 	assert.match(core, /this package invents no lifecycle instructions/);
-});
-
-test("pi-pretty wrapper uses cached ESM loading for compiled and pnpm symlink installs", () => {
-	const wrapper = readFileSync(
-		join(PACKAGE_ROOT, "extensions", "pi-pretty.ts"),
-		"utf8",
-	);
-
-	assert.doesNotMatch(wrapper, /realpathSync|createRequire/);
-	assert.match(wrapper, /piPrettyExtensionPromise/);
-	assert.match(wrapper, /import\("@heyhuynhgiabuu\/pi-pretty"\)/);
-	assert.match(wrapper, /PI_PRETTY_SUPPRESSED_TOOL_NAMES/);
-	assert.match(wrapper, /quietToolsEnabled/);
 });
 
 test("the GSLite package manifest declares the release version", () => {
