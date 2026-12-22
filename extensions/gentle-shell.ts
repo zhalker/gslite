@@ -60,7 +60,7 @@ import {
 } from "../lib/desktop-rpc-usage.ts";
 import { UsageView } from "../lib/shell-usage-view.ts";
 import { releaseSidebarHover, setSidebarHover, sidebarHeader, sidebarPart, sidebarState, sidebarStatusBar, VISUAL_SETTINGS_CHANGED, type SidebarRail } from "../lib/shell-sidebar.ts";
-import { installSidebar, invalidateSidebar, narrowStatusOwner, SIDEBAR_BREAKPOINT, STATUS_OWNER } from "../lib/shell-sidebar-layout.ts";
+import { installSidebar, invalidateSidebar, narrowStatusOwner, SIDEBAR_BREAKPOINT, STATUS_OWNER, type SidebarSlots } from "../lib/shell-sidebar-layout.ts";
 import { panelSheetBackHit, renderPanelSheet, renderWorkRow, setChromeSurface, workRowLead } from "../lib/shell-panel.ts";
 import { installPagePaint, type PageTheme } from "../lib/shell-page.ts";
 import { layoutSchematic } from "../lib/visual-layout-preview.ts";
@@ -2066,8 +2066,13 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				// The IDE chromes and the chrome bars show the permission mode with its icon.
 				sidebarState(tui).statusBarShowsMode = () => chromeMode(tui) !== undefined || topChrome() || belowChrome() || splitChrome();
 			}
+			// pi-rust hosts expose only side/bottom slots, never a top row: detect the
+			// slot host up front so the bottom bar can carry the top header's chrome
+			// bar when the user chose a top placement (see disposeStatusBar.render).
+			const slotUi = ctx.ui as typeof ctx.ui & Partial<SidebarSlots>;
+			const slots = typeof slotUi.setSidePanel === "function" && typeof slotUi.setBottomBar === "function" ? slotUi as SidebarSlots : undefined;
 			const statusBarChrome = (width: number) => narrowSplit()
-				? renderShellStatusBar(footerModel(), theme, width, usageShortcutKey, { ...visualSettings, visibility: { ...visualSettings.visibility, modelDetails: false } }, gaugePaint(ctx), { jobs: true })
+				? renderShellStatusBar(footerModel(), theme, width, usageShortcutKey, { ...visualSettings, visibility: { ...visualSettings.visibility, modelDetails: slots ? visualSettings.visibility.modelDetails : false } }, gaugePaint(ctx), { jobs: true })
 				: chromeBar(width);
 			const disposeHeader = sidebarHeader(tui, {
 				digest: () => footerStatus.key(),
@@ -2082,7 +2087,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			});
 			const disposeStatusBar = sidebarStatusBar(tui, {
 				digest: () => footerStatus.key(),
-				render: (width) => splitChrome() || narrowSplit() || narrowBelow() ? statusBarChrome(width).rows : belowRail() ? chromeBar(width).rows : [],
+				render: (width) => splitChrome() || narrowSplit() || narrowBelow() ? statusBarChrome(width).rows : belowRail() || (slots && (topChrome() || narrowTop())) ? chromeBar(width).rows : [],
 				invalidate() {},
 				handleMouse(event) {
 					if (!(splitChrome() || narrowSplit() || narrowBelow() || belowRail()) || event.type !== "click" || event.button !== "left") return undefined;
@@ -2091,7 +2096,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 					return { handled: true, render: true };
 				},
 			});
-			const uninstall = installSidebar(tui, theme, () => visualSettings.statusPlacement, () => visualSettings.headerPlacement, () => visualSettings.density);
+			const uninstall = installSidebar(tui, theme, () => visualSettings.statusPlacement, () => visualSettings.headerPlacement, () => visualSettings.density, slots);
 			// A light theme paints the whole fullscreen frame (prose, gaps, the
 			// column beside the rail) instead of leaving the terminal's dark cells.
 			const unpaintPage = installPagePaint(tui as never, () => ((tui as TUI & { mode?: string }).mode === "fullscreen" ? ctx.ui.theme as PageTheme : {}));

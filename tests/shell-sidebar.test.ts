@@ -24,6 +24,26 @@ test("terminal state survives host replacement without leaking across terminals"
 	assert.notEqual(sidebarState(host(terminal)), sidebarState(host({})));
 });
 
+test("pi-rust handles share sidebar state when terminal snapshots are transient", () => {
+	const rustHost = () => ({ get terminal() { return { columns: 160, rows: 40 }; } }) as TUI;
+	const first = rustHost();
+	const second = rustHost();
+	const part = sidebarPart(first, "todo", component()) as ReturnType<typeof component> & { dispose(): void };
+	const state = sidebarState(second);
+	assert.equal(sidebarState(first), state);
+	assert.ok(state.parts.has("todo"));
+	try {
+		state.active = true;
+		state.ownsHost = () => true;
+		assert.deepEqual(part.render(80), []);
+	} finally {
+		part.dispose?.();
+		state.active = false;
+		delete state.ownsHost;
+	}
+	assert.equal(state.parts.has("todo"), false);
+});
+
 test("bottom paint is suppressed only while the sidebar owns the host", () => {
 	const tui = host({});
 	const state = sidebarState(tui);

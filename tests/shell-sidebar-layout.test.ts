@@ -1564,3 +1564,49 @@ test("float rail cards never fuse: an unpainted row separates them in every dens
 		}
 	}
 });
+
+test("transparent rail card geometry keys on the float background opener, not only fg/bold", (t) => {
+	const previousStyle = cardStyle();
+	const previousSurface = chromeSurface();
+	t.after(() => { setCardStyle(previousStyle); setChromeSurface(previousSurface); });
+	setCardStyle(CARD_STYLE.FLOAT);
+	setChromeSurface("transparent");
+	// Two themes share fg/bold (the same themeSignature) but differ in whether they
+	// can paint the float background. The first paints it (float card, header on
+	// row 1); the second cannot (outlined fallback, header on row 0). The geometry
+	// cache must not return the first theme's row offset for the second theme.
+	const paints = { ...theme, bg: (_role: string, text: string) => `\x1b[48;5;22m${text}\x1b[49m` };
+	const plain = theme;
+	const run = (paintTheme: typeof theme, label: string) => {
+		const f = fixture("fullscreen", 160);
+		const sectionLines = () => ["▾ INTEGRATIONS  1", "  - gentle-pi · ready"];
+		const rendered = new Set<number>();
+		const received: TuiMouseEvent[] = [];
+		sidebarPart(f.tui, "footer", { render: () => [], invalidate() {} }, {
+			surface: "panel",
+			render: (width: number) => { rendered.add(width); return sectionLines(); },
+			invalidate() {},
+			handleMouse(event: TuiMouseEvent) {
+				if (!rendered.has(event.width) || event.height !== sectionLines().length) return undefined;
+				if (event.x < 0 || event.x >= event.width || event.y < 0 || event.y >= event.height) return undefined;
+				received.push(event);
+				return { handled: true };
+			},
+		});
+		const dispose = installSidebar(f.tui, paintTheme, () => "auto", () => "split", () => "compact");
+		try {
+			const scroll = rail(f);
+			const rows = scroll.render(50);
+			const text = rows.map((row) => row.replace(/\x1b\[[0-9;]*m/g, ""));
+			const title = text.findIndex((row) => row.includes("INTEGRATIONS"));
+			assert.ok(title >= 0, `${label}: the title renders`);
+			const click = (y: number): TuiMouseEvent => ({ type: "click", button: "left", x: 6, y, screenX: 110 + 6, screenY: y, width: 50, height: 30, shift: false, alt: false, ctrl: false });
+			assert.equal(scroll.handleMouse(click(title))?.handled, true, `${label}: the card title row takes the click`);
+			assert.equal(received.at(-1)?.y, 0, `${label}: the title row maps to the section header`);
+		} finally {
+			dispose();
+		}
+	};
+	run(paints, "painted float background");
+	run(plain, "unpainted outlined fallback");
+});

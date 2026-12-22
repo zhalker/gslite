@@ -242,6 +242,14 @@ The launcher resolves the release, downloads the archive for the current platfor
 
 `gslite update` takes at most one version; `gslite update --extensions` and `gslite update <package>` keep passing through to pi-rust (see Extensions), and self-update requests such as `gslite update --self` exit non-zero with a pointer to `gslite update` and `gslite upgrade`.
 
+## Fullscreen panels and pi-rust versions
+
+GSLite's fullscreen layout shows the live-work rail (Todos, Jobs, Agents) in a side panel beside the transcript and the Status bar in a bottom panel below the dock. On pi-rust these mount on the host's native fullscreen slots (`setSidePanel` and `setBottomBar`), which pi-rust first ships in v0.12.72. pi-rust owns the slot layout: GSLite hands it a fixed-width side component and a bottom component instead of replacing the whole fullscreen layout tree, so the side panel sits beside the transcript (not the whole dock) and the bottom panel sits below the dock. With header placement set to `top`, its model, context, cost, and usage information is shown in that bottom panel rather than above the transcript; this leaves the host's startup header intact.
+
+The bundled runtime is pinned to pi-rust v0.12.77, which ships the slot API, so the fullscreen panels appear on the default runtime. GSLite still detects the slots when the host loads and installs the panels only when both are present; on an older host it keeps the earlier behavior, so the fullscreen layout shows no side or bottom panels and the regular-mode dock is unchanged.
+
+Current limitation: pi-rust does not forward mouse input to the JavaScript components mounted in its slots, so the fullscreen panels are visual only there. Handling mouse input in the slots is a separate follow-up and is not addressed here.
+
 ## Upgrade GSLite
 
 With a selected bundle, `gslite upgrade` upgrades GSLite inside the owned, versioned bundled home under `<GSLITE_HOME>` (`~/.gslite` by default), even through the bootstrap shim. The upgrade itself never runs a global `pnpm add -g` / `npm install -g`, writes `PATH` or a shell profile, or removes the old global install. A pending pnpm removal offer can precede the command on an interactive owned-launcher run (see [Guided migration](#guided-migration)).

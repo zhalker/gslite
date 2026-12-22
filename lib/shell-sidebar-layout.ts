@@ -1,7 +1,7 @@
 import { Container, ScrollView, VStack, truncateToWidth, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { setSidebarHover, sidebarState, type SidebarRail } from "./shell-sidebar.ts";
+import { setSidebarHover, sidebarState, sidebarStorage, type SidebarRail } from "./shell-sidebar.ts";
 import type { ShellBarTheme } from "./shell-bar.ts";
-import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, type CardStyle } from "./shell-card.ts";
+import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, surfaceOpener, type CardStyle } from "./shell-card.ts";
 import { chromeSurface, PANEL_ROW_INDENT, panelSurfaceOpener, sectionGap } from "./shell-panel.ts";
 import { renderSidebarBanner } from "./shell-sidebar-banner.ts";
 import type { Density, HeaderPlacement, StatusPlacement } from "./visual-customization-policy.ts";
@@ -25,7 +25,7 @@ type SidebarCache = { revision: number };
 // the frame the part rendered, which its mouse handler checks events against.
 // A card title row (`wholeRow`) answers across the whole rail row, its x clamped into the frame.
 type RailHit = { key: string; component: Component; startY: number; height: number; width: number; x: number; row: number; frameWidth: number; frameHeight: number; wholeRow?: boolean };
-type SectionCacheEntry = { component: Component; digest: string | undefined; revision: number; contentWidth: number; renderWidth: number; cardStyle: CardStyle; theme: ShellBarTheme; themeSignature: string; lines: string[] };
+type SectionCacheEntry = { component: Component; digest: string | undefined; revision: number; contentWidth: number; renderWidth: number; cardStyle: CardStyle; theme: ShellBarTheme; themeSignature: string; attached: boolean; lines: string[] };
 // A transparent rail draws every section as its own card in the transcript's
 // card style (neon outline with the title in the top rule, float tint with its
 // accent bar), through the same renderCard the conversation cards use.
@@ -42,7 +42,12 @@ function sectionCardRows(header: { glyph?: string; title: string; count?: string
 const CARD_PROBE = "\u2063probe";
 const geometryCache = new Map<string, CardGeometry>();
 function cardGeometry(theme: ShellBarTheme, width: number, style: CardStyle): CardGeometry {
-	const key = `${style}:${width}:${themeSignature(theme)}`;
+	// The float card only adds its top padding row when the theme can paint the
+	// float background (`surfaceOpener` non-empty); otherwise it falls back to the
+	// outlined shape with the header on row 0. `themeSignature` captures fg/bold
+	// only, so two themes that share those roles but paint `bg` differently would
+	// collide in this cache and return the wrong header row. Key on the opener too.
+	const key = `${style}:${width}:${themeSignature(theme)}:${surfaceOpener(theme, "toolSuccessBg") !== ""}`;
 	const cached = geometryCache.get(key);
 	if (cached) return cached;
 	const rows = sectionCardRows({ glyph: "▾", title: "HEADER" }, [CARD_PROBE], theme, width).map((row) => row.replace(/\x1b\[[0-9;]*m/g, ""));
@@ -82,6 +87,8 @@ type PreparedRail = {
 	digests: Array<string | undefined>;
 	contentWidth: number;
 	active: boolean;
+	/** Whether the host is currently attached (side slot mounted, or layout root replaced). */
+	attached: boolean;
 	lines: string[];
 	hits: RailHit[];
 	// The header row is a full-width sibling above the hstack, not a rail
@@ -95,10 +102,18 @@ type PreparedRail = {
 	presentation?: SidebarPresentation;
 };
 const CACHE = Symbol.for("gentle-pi.experimental-sidebar.cache");
+// Which install currently claims the shared state. A late disposal of an older
+// install must not reset `active` or clear hover once a newer install (or a
+// separately isolated module copy) has claimed the same runtime-scoped state.
+const INSTALL = Symbol.for("gentle-pi.experimental-sidebar.install");
+// Which install currently claims a given slot host. Two installs can register
+// against the SAME ctx.ui slots object, so the host's owner is tracked
+// separately from the runtime-scoped state owner.
+const SLOT_OWNER = Symbol.for("gentle-pi.experimental-sidebar.slot-owner");
 
 function sidebarCache(tui: TUI): SidebarCache {
-	const terminal = tui.terminal as unknown as Record<symbol, SidebarCache>;
-	return terminal[CACHE] ??= { revision: 0 };
+	const storage = sidebarStorage(tui);
+	return (storage[CACHE] ??= { revision: 0 }) as SidebarCache;
 }
 
 /** Mark terminal-owned fullscreen sidebar output stale after a part state change. */
@@ -154,8 +169,13 @@ export function narrowStatusOwner(input: StatusOwnerInput): StatusOwner | undefi
 	return input.headerPlacement !== "below-input" || input.statusPlacement === "hidden" ? STATUS_OWNER.HEADER : STATUS_OWNER.BOTTOM;
 }
 
-/** Installs the fullscreen rail: wraps the host layout root with the [rail, transcript] hstack and returns a disposer restoring the original layout. */
-export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => StatusPlacement = () => "auto", headerPlacement: () => HeaderPlacement = () => "split", density: () => Density = () => "comfortable"): () => void {
+export interface SidebarSlots {
+	setSidePanel(factory?: () => Component, options?: { width: number }): void;
+	setBottomBar(factory?: () => Component): void;
+}
+
+/** Install the fullscreen rail on native slots or, on older hosts, the layout root. */
+export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => StatusPlacement = () => "auto", headerPlacement: () => HeaderPlacement = () => "split", density: () => Density = () => "comfortable", slots?: SidebarSlots): () => void {
 	if (!tui.terminal) return () => {};
 	const host = tui as Host;
 	const state = sidebarState(tui);
@@ -164,6 +184,18 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	const roots = new Set<LayoutRoot>();
 	let stopped = false;
 	let failed = false;
+	let slotMounted = false;
+	// Claim the shared state now; a newer install overwrites this token, so an
+	// older install's cleanup can detect that it is no longer the owner.
+	const token = {};
+	(state as unknown as Record<symbol, unknown>)[INSTALL] = token;
+	const owns = () => (state as unknown as Record<symbol, unknown>)[INSTALL] === token;
+	const releaseState = () => {
+		if (owns()) {
+			state.active = false;
+			setSidebarHover(tui);
+		}
+	};
 	let railLines: string[] = [];
 	let fillRow = "";
 	let headerLines: string[] = [];
@@ -183,12 +215,13 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	// A narrow top header is the only status row there. Whether it paints comes
 	// from the last layout pass (a blank or failed header never swallows the
 	// bottom bar); the geometry is read live so a resize applies before the next pass.
-	const headerOwnsStatus = () => !stopped && !failed && headerLines.length > 0 && headerPlacement() !== "below-input" &&
+	const headerOwnsStatus = () => !slots && !stopped && !failed && headerLines.length > 0 && headerPlacement() !== "below-input" &&
 		narrowStatusOwner({ mode: host.mode, columns: tui.terminal.columns, statusPlacement: placement(), headerPlacement: headerPlacement() }) === STATUS_OWNER.HEADER;
 	state.headerOwnsStatus = headerOwnsStatus;
 	state.railColumns = SIDEBAR_RAIL_COLUMNS;
-	state.layoutAttached = () => !stopped && !failed && host.mode === "fullscreen" && !!host.layoutRoot && roots.has(host.layoutRoot);
-	state.ownsHost = () => !stopped && host.mode === "fullscreen" && tui.terminal.columns >= SIDEBAR_BREAKPOINT && (placement() === "auto" || placement() === "right") && !!host.layoutRoot && roots.has(host.layoutRoot);
+	const attached = () => slots ? slotMounted : !!host.layoutRoot && roots.has(host.layoutRoot);
+	state.layoutAttached = () => !stopped && !failed && host.mode === "fullscreen" && attached();
+	state.ownsHost = () => !stopped && host.mode === "fullscreen" && tui.terminal.columns >= SIDEBAR_BREAKPOINT && (placement() === "auto" || placement() === "right") && attached();
 	// The panel surface runs to the bottom of the rail: below the last panel
 	// section, blank tinted rows fill what is left of the viewport. They are
 	// not content, so they never add scroll range or hit targets.
@@ -198,6 +231,10 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			return fillRow && room > 0 ? [...railLines, ...Array.from({ length: room }, () => fillRow)] : railLines;
 		},
 		invalidate() {
+			// A stale slot component (a deferred pi-rust factory that ran after its
+			// install was superseded or disposed) must not invalidate the newer
+			// owner's parts or bump the shared revision.
+			if (stopped) return;
 			invalidateSidebar(tui);
 			for (const part of state.parts.values()) part.invalidate();
 		},
@@ -281,7 +318,11 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		return result ?? nativeMouse(event);
 	};
 	const prepare = (width: number, root: LayoutRoot): boolean => {
-		state.active = false;
+		// Only the install that currently owns the shared state may publish
+		// `active`. A stale side/bottom render, or a deferred factory from a
+		// superseded/disposed install, still computes its own local lines but
+		// must never clear the newer owner's active flag.
+		if (owns()) state.active = false;
 		if (stopped || failed || host.mode !== "fullscreen") {
 			prepared = undefined;
 			headerLines = [];
@@ -314,15 +355,16 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		// loop below reuses this pass instead of calling each digest a second time.
 		const digests = parts.map(([, rail]) => railDigest(rail));
 		const signature = themeSignature(theme);
+		const attachedNow = attached();
 		const unchanged = prepared?.revision === cache.revision &&
-			prepared.width === width && prepared.mode === host.mode && prepared.headerPlacement === headerPlacement() && prepared.density === density() && prepared.surface === chromeSurface() && prepared.cardStyle === style && prepared.root === root && prepared.theme === theme && prepared.themeSignature === signature &&
+			prepared.width === width && prepared.mode === host.mode && prepared.headerPlacement === headerPlacement() && prepared.density === density() && prepared.surface === chromeSurface() && prepared.cardStyle === style && prepared.root === root && prepared.theme === theme && prepared.themeSignature === signature && prepared.attached === attachedNow &&
 			prepared.parts.length === parts.length && prepared.parts.every(([key, part], index) => parts[index]?.[0] === key && parts[index]?.[1] === part) &&
 			prepared.digests.length === digests.length && prepared.digests.every((digest, index) => digest === digests[index]);
 		if (unchanged) {
 			railLines = prepared.lines;
 			statusLines = prepared.statusLines;
 			fillRow = prepared.fillRow;
-			state.active = prepared.active;
+			if (owns()) state.active = prepared.active;
 			return prepared.active;
 		}
 		try {
@@ -331,7 +373,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			// and rail; the registered part still chooses which content to render.
 			const headerPart = state.parts.get("header");
 			const preparedHeaderLines = [...(headerPart?.render(Math.max(0, width)) ?? [])];
-			const headerActive = headerPart !== undefined && preparedHeaderLines.some((line) => line.trim() !== "");
+			const headerActive = !slots && headerPart !== undefined && preparedHeaderLines.some((line) => line.trim() !== "");
 			const contentWidth = scroll.getContentWidth(RAIL_WIDTH);
 			const carded = chromeSurface() === "transparent";
 			// Float cards are tinted from edge to edge, so two of them would fuse into one
@@ -351,14 +393,16 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 				const existing = sectionCache.get(key);
 				// Sections paint their card chrome in the active style, which their
 				// own digests do not track, so a style switch must re-render them.
-				const reusable = existing?.component === component && existing.contentWidth === contentWidth && existing.renderWidth === renderWidth && existing.cardStyle === style && existing.theme === theme && existing.themeSignature === signature &&
+				// A section can paint differently once the host attaches (a deferred side
+				// mount), which its own digest does not track: key on attachment like the whole-rail memo.
+				const reusable = existing?.component === component && existing.contentWidth === contentWidth && existing.renderWidth === renderWidth && existing.cardStyle === style && existing.theme === theme && existing.themeSignature === signature && existing.attached === attachedNow &&
 					(digest !== undefined ? existing.digest === digest : existing.digest === undefined && existing.revision === cache.revision);
 				const lines = reusable ? existing.lines : (() => {
 					const rendered = [...(component.render(renderWidth) ?? [])];
 					while (rendered.length && rendered[rendered.length - 1]?.trim() === "") rendered.pop();
 					return rendered;
 				})();
-				sectionCache.set(key, { component, digest, revision: cache.revision, contentWidth, renderWidth, cardStyle: style, theme, themeSignature: signature, lines });
+				sectionCache.set(key, { component, digest, revision: cache.revision, contentWidth, renderWidth, cardStyle: style, theme, themeSignature: signature, attached: attachedNow, lines });
 				return { key, component, lines };
 			}).filter((section) => section.component !== undefined && section.lines.length > 0) as Array<{ key: string; component: Component; lines: string[] }>;
 			// The header carries the brand once it is active; the banner is the
@@ -420,14 +464,46 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			const statusPart = state.parts.get("statusbar");
 			const preparedStatusLines = active && statusPart ? [...(statusPart.render(Math.max(0, width)) ?? [])] : [];
 			statusLines = preparedStatusLines.some((line) => line.trim() !== "") ? preparedStatusLines : [];
-			prepared = { revision: cache.revision, width, mode: host.mode, headerPlacement: headerPlacement(), density: density(), surface: chromeSurface(), cardStyle: style, root, theme, themeSignature: signature, parts, digests, contentWidth, active, lines: railLines, hits, headerLines, statusLines, fillRow, headerActive: headerLines.length > 0 };
-			state.active = active;
+			prepared = { revision: cache.revision, width, mode: host.mode, headerPlacement: headerPlacement(), density: density(), surface: chromeSurface(), cardStyle: style, root, theme, themeSignature: signature, parts, digests, contentWidth, active, attached: attachedNow, lines: railLines, hits, headerLines, statusLines, fillRow, headerActive: headerLines.length > 0 };
+			if (owns()) state.active = active;
 			return active;
 		} catch {
 			failed = true;
+			statusLines = [];
 			return false;
 		}
 	};
+	if (slots) {
+		// pi-rust owns its layout; an empty side component takes no width.
+		(slots as unknown as Record<symbol, unknown>)[SLOT_OWNER] = token;
+		const slotRoot: LayoutRoot = { render: () => [], invalidate() {} };
+		slots.setSidePanel(() => {
+			if (!stopped) slotMounted = true;
+			return {
+				render() {
+					if (!prepare(tui.terminal.columns, slotRoot)) return [];
+					return railLines.map((line) => " ".repeat(GAP) + line);
+				},
+				invalidate: rail.invalidate.bind(rail),
+			};
+		}, { width: SIDEBAR_RAIL_COLUMNS });
+		slots.setBottomBar(() => ({
+			render(width: number) {
+				prepare(tui.terminal.columns, slotRoot);
+				return statusLines.map((line) => truncateToWidth(line, width, "…"));
+			},
+			invalidate: statusBar.invalidate.bind(statusBar),
+		}));
+		return () => {
+			stopped = true;
+			slotMounted = false;
+			releaseState();
+			if ((slots as unknown as Record<symbol, unknown>)[SLOT_OWNER] === token) {
+				slots.setSidePanel(undefined);
+				slots.setBottomBar(undefined);
+			}
+		};
+	}
 	const attach = () => {
 		if (stopped || failed) return;
 		if (host.mode !== "fullscreen") { state.active = false; return; }
@@ -541,8 +617,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	timer.unref();
 	return () => {
 		stopped = true;
-		setSidebarHover(tui);
-		state.active = false;
+		releaseState();
 		clearInterval(timer);
 		scroll.setScrollbar("hidden");
 		for (const cleanup of cleanups.reverse()) cleanup();

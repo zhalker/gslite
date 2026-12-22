@@ -85,6 +85,8 @@ After that, `gslite upgrade` upgrades the bundled home: the release channel rein
 
 `gslite update [version]` installs a published pi-rust release. `gslite extensions ...` / `gslite update --extensions` manage extensions installed in the selected home. `gslite --link` (or `gslite --link --session <id>`) reuses an existing Pi home (a home that already declares and installs `npm:gentle-pi` runs that package instead of injecting GSLite), `gslite home link|isolated` persists the choice, and `gslite home import-pi` copies Pi credentials/settings into the isolated home. See [`docs/standalone.md`](docs/standalone.md) for the `.gslite` layout, home modes, update, upgrade and extension commands, RPC mode and isolation rules.
 
+GSLite's fullscreen layout — the live-work rail beside the transcript and the Status bar below the dock — mounts on pi-rust's native slots, first shipped in pi-rust v0.12.72. The bundled runtime is pinned to pi-rust v0.12.77, which ships those slots, so the panels appear out of the box; on an older host GSLite keeps the fallback behavior through the same feature detection. See [docs/standalone.md](docs/standalone.md#fullscreen-panels-and-pi-rust-versions).
+
 ### As a Pi package
 
 ```sh
