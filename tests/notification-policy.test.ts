@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
 	DEFAULT_NOTIFICATION_SETTINGS, NOTIFICATION_EVENTS, NOTIFICATION_SCHEMA, NOTIFICATION_PRIORITY,
@@ -35,6 +36,11 @@ function memoryIO() {
 	return { files, calls, io, setReadFailure: (code: string) => { readFailure = code; }, failRename: () => { renameFailure = true; } };
 }
 const options = (io: NotificationIO) => ({ gentlePiConfigHome: "/config", io });
+// The resolver builds paths with the native join, so fake-IO keys and expected
+// paths use it too: identical to "/config/notifications.json" on POSIX, the
+// backslash form on Windows.
+const notificationsFile = (home: string) => join(home, "notifications.json");
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
 test("preset cannot be mutated globally at any depth", () => {
 	assert.throws(() => { DEFAULT_NOTIFICATION_SETTINGS.enabled = true; }, TypeError);
@@ -48,8 +54,8 @@ test("empty explicit home falls back to official global home for reads and write
 	process.env.GENTLE_PI_CONFIG_HOME = "/official";
 	try {
 		const fs = memoryIO();
-		assert.equal(resolveNotificationSettings({ gentlePiConfigHome: "", io: fs.io }).globalFile, "/official/notifications.json");
-		assert.equal(writeNotificationSettings(DEFAULT_NOTIFICATION_SETTINGS, { gentlePiConfigHome: "", io: fs.io }), "/official/notifications.json");
+		assert.equal(resolveNotificationSettings({ gentlePiConfigHome: "", io: fs.io }).globalFile, notificationsFile("/official"));
+		assert.equal(writeNotificationSettings(DEFAULT_NOTIFICATION_SETTINGS, { gentlePiConfigHome: "", io: fs.io }), notificationsFile("/official"));
 	} finally {
 		if (previous === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
 		else process.env.GENTLE_PI_CONFIG_HOME = previous;
@@ -59,7 +65,7 @@ test("empty explicit home falls back to official global home for reads and write
 test("missing configuration is off, independent and has no write side effects", () => {
 	const fs = memoryIO();
 	const result = resolveNotificationSettings(options(fs.io));
-	assert.equal(result.globalFile, "/config/notifications.json");
+	assert.equal(result.globalFile, notificationsFile("/config"));
 	assert.equal(result.source, "default");
 	assert.equal(result.malformed, false); assert.equal(result.readError, false);
 	assert.equal(result.settings.enabled, false);
@@ -131,9 +137,9 @@ test("global environment home is respected and a saved off file only reads", () 
 	process.env.GENTLE_PI_CONFIG_HOME = "/override";
 	try {
 		const fs = memoryIO();
-		fs.files.set("/override/notifications.json", document(DEFAULT_NOTIFICATION_SETTINGS));
+		fs.files.set(notificationsFile("/override"), document(DEFAULT_NOTIFICATION_SETTINGS));
 		const result = resolveNotificationSettings({ io: fs.io });
-		assert.equal(result.globalFile, "/override/notifications.json");
+		assert.equal(result.globalFile, notificationsFile("/override"));
 		assert.equal(result.source, "global_file"); assert.equal(result.settings.enabled, false);
 		assert.deepEqual(fs.calls, [{ operation: "read", path: result.globalFile }]);
 	} finally {
@@ -153,7 +159,7 @@ test("sound references accept only known builtins or literal platform-absolute l
 });
 
 test("malformed and unreadable configuration disable without overwriting", () => {
-	const fs = memoryIO(); const path = "/config/notifications.json";
+	const fs = memoryIO(); const path = notificationsFile("/config");
 	fs.files.set(path, "broken");
 	const malformed = resolveNotificationSettings(options(fs.io));
 	assert.equal(malformed.malformed, true); assert.equal(malformed.readError, false);
@@ -169,9 +175,9 @@ test("malformed and unreadable configuration disable without overwriting", () =>
 test("atomic writer uses same-directory exclusive 0600 temp, rejects invalid without IO", () => {
 	const fs = memoryIO();
 	const path = writeNotificationSettings(DEFAULT_NOTIFICATION_SETTINGS, options(fs.io));
-	assert.equal(path, "/config/notifications.json");
+	assert.equal(path, notificationsFile("/config"));
 	const write = fs.calls.find(call => call.operation === "write")!;
-	assert.match(write.path, /^\/config\/notifications\.json\..+\.tmp$/);
+	assert.match(write.path, new RegExp(`^${escapeRegExp(path)}\\..+\\.tmp$`));
 	assert.deepEqual(write.options, { flag: "wx", mode: 0o600 });
 	assert.deepEqual([...fs.files.keys()], [path]);
 	assert.deepEqual(resolveNotificationSettings(options(fs.io)).settings, DEFAULT_NOTIFICATION_SETTINGS);
@@ -181,7 +187,7 @@ test("atomic writer uses same-directory exclusive 0600 temp, rejects invalid wit
 });
 
 test("failed rename preserves old bytes, propagates failure and cleans temporary", () => {
-	const fs = memoryIO(); const path = "/config/notifications.json";
+	const fs = memoryIO(); const path = notificationsFile("/config");
 	fs.files.set(path, "old bytes"); fs.failRename();
 	assert.throws(() => writeNotificationSettings(DEFAULT_NOTIFICATION_SETTINGS, options(fs.io)), /rename failed/);
 	assert.deepEqual([...fs.files.entries()], [[path, "old bytes"]]);

@@ -86,7 +86,13 @@ test("resumeHandoffFromSession carries the session file for a session from anoth
 		fileExists: () => true,
 	});
 	assert.deepEqual(handoff, { sessionId: ID, sessionFile: join(DEFAULT_DIR, "x.jsonl") });
-	assert.equal(gentleShellResumeCommand(handoff!, ["--link"], "linux"), `gentle-shell --link --session ${join(DEFAULT_DIR, "x.jsonl")}`);
+	// The session file is a host path, so quote it for the host's shell: a Windows
+	// path has backslashes, which POSIX quoting (rightly) wraps in single quotes.
+	const platform = process.platform === "win32" ? "win32" : "linux";
+	assert.equal(gentleShellResumeCommand(handoff!, ["--link"], platform), `gentle-shell --link --session ${join(DEFAULT_DIR, "x.jsonl")}`);
+	// The POSIX form on every host: a plain absolute session file needs no quotes.
+	const posixFile = "/home/u/.gentle-shell/agent/sessions/--home-u-project--/x.jsonl";
+	assert.equal(gentleShellResumeCommand({ sessionId: ID, sessionFile: posixFile }, ["--link"], "linux"), `gentle-shell --link --session ${posixFile}`);
 });
 
 test("resumeHandoffFromSession returns undefined when pi would not print a hint", () => {
