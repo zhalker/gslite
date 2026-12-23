@@ -5240,7 +5240,9 @@ test("a task that finishes before its launch save settles ends terminal on disk 
 	const tasksDir = historyDir(home);
 	const pendingWrites = () => { try { return readdirSync(tasksDir).filter((name) => name.startsWith(`${id}.json.`)).length; } catch { return 1; } };
 	let stored = await loadStoredTask(tasksDir, id);
-	for (let attempt = 0; attempt < 120 && (stored?.task.status !== TASK_STATUS.COMPLETED || pendingWrites() > 0); attempt += 1) {
+	// A 32 MiB thread stringifies and writes slowly on Windows under load; allow the
+	// queued launch write to finish before checking that it cannot overwrite the terminal record.
+	for (let attempt = 0; attempt < 1200 && (stored?.task.status !== TASK_STATUS.COMPLETED || pendingWrites() > 0); attempt += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 25));
 		stored = await loadStoredTask(tasksDir, id);
 	}
