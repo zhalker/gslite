@@ -1411,7 +1411,16 @@ function compactFiles(
     } catch {
       // the tmp name never matches a *.jsonl store file
     }
-    for (const c of claimed) fs.closeSync(c.fd);
+    for (const c of claimed) {
+      let named = false;
+      try {
+        named = namesDescriptor(c.claim, c.fd);
+      } catch {
+        // a name gone or unprovable does not reach this descriptor
+      }
+      if (named) fs.closeSync(c.fd);
+      else carryOrphaned(c, compact, hidden);
+    }
     return { compacted: false, merged: 0 };
   }
   for (const c of claimed) {

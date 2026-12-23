@@ -312,6 +312,46 @@ test("late bytes behind a replaced claim name survive a failed complete-line app
   assert.equal(fs.readFileSync(path.join(storeDir(root), recovery), "utf8"), line("LATE-PROMPT"));
 });
 
+// If building the compact file fails after a sweep replaced a claim name,
+// bytes only the old descriptor reaches still go to a recovery store file.
+test("failed compact build carries late bytes of a replaced claim", (t) => {
+  const root = makeRoot(t);
+  storeFile(root, "a.jsonl", ["a-0", "a-1"], 1000);
+  storeFile(root, "b.jsonl", ["b-0"], 2000);
+  let replaced: string | null = null;
+  let result;
+  patched(
+    "renameSync",
+    (real) =>
+      ((from: fs.PathLike, to: fs.PathLike) => {
+        if (replaced === null && path.basename(String(to)).startsWith("compact-")) {
+          const claim = fs.readdirSync(storeDir(root)).find((n) => n.startsWith("a.jsonl.gc-"));
+          assert.ok(claim, "the candidate must be claimed");
+          replaced = path.join(storeDir(root), claim);
+          const aside = asideOf(replaced);
+          real(replaced, aside);
+          fs.writeFileSync(replaced, ["a-0", "a-1"].map(line).join(""), { flag: "wx" });
+          fs.appendFileSync(aside, line("LATE-PROMPT"));
+          fs.unlinkSync(aside);
+          throw Object.assign(new Error(`ENOSPC: no space left on device, rename '${to}'`), { code: "ENOSPC" });
+        }
+        return real(from, to);
+      }) as typeof fs.renameSync,
+    () => {
+      result = gcProjectDir(root, PROJECT, GC);
+    },
+  );
+  assert.ok(replaced !== null, "the compact rename must fail after replacing the claim");
+  assert.deepEqual(result, { compacted: false, merged: 0 });
+  assert.deepEqual(projectPrompts(root), ["LATE-PROMPT", "a-0", "a-1", "b-0"]);
+  assert.equal(fs.readFileSync(replaced!, "utf8"), ["a-0", "a-1"].map(line).join(""));
+  const names = fs.readdirSync(storeDir(root)).sort();
+  assert.equal(names.length, 3, `compact, replacement and the untouched b claim remain: ${names}`);
+  const compact = names.find((n) => /^compact-\d+-\d+\.jsonl$/.test(n));
+  assert.ok(compact, `a compact/recovery store file must hold the late bytes: ${names}`);
+  assert.equal(fs.readFileSync(path.join(storeDir(root), compact), "utf8"), line("LATE-PROMPT"));
+});
+
 // A claim another sweeper moves away before GC reads it belongs to that
 // sweeper now: GC skips it and every byte stays under the aside.
 test("a claim moved away before GC reads it is skipped, its bytes kept", { skip: WINDOWS_ONLY }, (t) => {
