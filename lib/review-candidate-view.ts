@@ -672,6 +672,19 @@ function deriveChangedScope(cwd: string, baseTree: string, candidateTree: string
 	};
 }
 
+// #3626 on Windows: there is no /dev/null, and Node's symlinkSync resolves an absolute target
+// against the process drive, so a committed `/dev/null` link reads back as that drive-root
+// spelling (`C:\dev\null`). Only that exact spelling maps back to the committed bytes. This is safe
+// because the materializer creates the link by name and verification never follows it (lstat and
+// readlink only); another drive, a UNC or `\\?\` form, `/dev/zero`, `/dev/null/x`, or any other
+// absolute target stays unmapped and is rejected by assertSafeSymlinkTarget.
+function windowsDevNullReadback(target: string): string {
+	// Called only on win32, where node:path resolve is the Windows resolver Node's symlinkSync uses.
+	const drive = /^[A-Za-z]:(?=\\dev\\null$)/.exec(resolve("/dev/null"))?.[0];
+	if (drive === undefined || target.length !== drive.length + "/dev/null".length) return target;
+	return target.slice(0, drive.length).toUpperCase() === drive.toUpperCase() && target.slice(drive.length) === "/dev/null" ? "/dev/null" : target;
+}
+
 function entryContentHash(root: string, entry: CandidateTreeEntry): string {
 	const path = join(root, entry.path);
 	const item = lstatSync(path);
@@ -680,7 +693,7 @@ function entryContentHash(root: string, entry: CandidateTreeEntry): string {
 		const target = readlinkSync(path, "buffer");
 		const nativeBytes = Buffer.isBuffer(target) ? target : Buffer.from(target);
 		// Windows readlink may spell a relative Git target with native separators.
-		const bytes = process.platform === "win32" ? Buffer.from(nativeBytes.toString("utf8").replaceAll("\\", "/")) : nativeBytes;
+		const bytes = process.platform === "win32" ? Buffer.from(windowsDevNullReadback(nativeBytes.toString("utf8").replaceAll("\\", "/"))) : nativeBytes;
 		assertSafeSymlinkTarget(root, entry.path, bytes);
 		return createHash("sha256").update(bytes).digest("hex");
 	}
