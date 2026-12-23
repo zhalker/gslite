@@ -355,8 +355,10 @@ async function createScratch(root: string): Promise<ScratchPaths> {
 	try {
 		for (const directory of [paths.home, join(paths.root, "appdata"), paths.appData, paths.localAppData, paths.temp, paths.cache]) await mkdir(directory, { mode: 0o700 });
 		for (const file of [paths.userConfig, paths.globalConfig]) await writeFile(file, "", { flag: "wx", mode: 0o600 });
-		const [user, global] = await Promise.all([lstat(paths.userConfig), lstat(paths.globalConfig)]);
-		if (!user.isFile() || !global.isFile() || user.isSymbolicLink() || global.isSymbolicLink() || user.size !== 0 || global.size !== 0 || (user.dev === global.dev && user.ino === global.ino)) {
+		// Compare exact 64-bit Windows file identities: plain `lstat` numbers can round two distinct
+		// file IDs to the same value, which would reject a valid scratch directory intermittently.
+		const [user, global] = await Promise.all([lstat(paths.userConfig, { bigint: true }), lstat(paths.globalConfig, { bigint: true })]);
+		if (!user.isFile() || !global.isFile() || user.isSymbolicLink() || global.isSymbolicLink() || user.size !== 0n || global.size !== 0n || (user.dev === global.dev && user.ino === global.ino)) {
 			fail("scratch-setup-failed", "npm user and global config must be distinct empty regular files");
 		}
 	} catch (error) {
