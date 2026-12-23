@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { join, parse, sep } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -11,6 +11,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // helper may change only `<scratch>/work`, so each test also proves the rest of the root is untouched.
 const HELPER = fileURLToPath(new URL("../scripts/copy-scratch.mjs", import.meta.url));
 const win32 = process.platform === "win32";
+// The filesystem root is never strictly below any directory, so it lies outside every accepted temp root
+// wherever the checkout lives (the helper reads nothing there before refusing it).
+const NOT_TEMP = parse(tmpdir()).root;
 
 // Every path under a root with its type and content or link target, never following links.
 function treeSnapshot(root: string, prefix = ""): string[] {
@@ -80,6 +83,47 @@ test("copy-scratch repairs relative directory link chains and keeps file, dangli
 	});
 });
 
+// A chain longer than the hop limit can be neither typed nor proven to stay inside the copy, so it fails the
+// copy before any link changes instead of passing as a dangling link (Windows follows up to 63 reparse points).
+const chainOf = (work: string, length: number) => {
+	mkdirSync(join(work, "z-target"));
+	writeFileSync(join(work, "z-target", "value.txt"), "value\n");
+	const names = Array.from({ length }, (_, index) => `chain${String(index + 1).padStart(2, "0")}`);
+	names.forEach((name, index) => tarLink(names[index + 1] ?? "z-target", join(work, name)));
+	return names;
+};
+
+test("copy-scratch fails before changing anything on a link chain longer than the hop limit", () => {
+	withFixture(({ work, outside, outsideBefore }) => {
+		chainOf(work, 41);
+		const before = treeSnapshot(work);
+		const result = runHelper(["links", work]);
+		assert.equal(result.status, 1, result.stdout);
+		assert.equal(result.stderr, "copy-scratch: symlink chains exceed the 40-hop limit: chain01\n");
+		assert.equal(result.stdout, "");
+		assert.deepEqual(treeSnapshot(work), before, "a hop-limit failure changes nothing in the copy");
+		if (win32) assert.equal(resolvesToDirectory(join(work, "chain02")), false, "no link is repaired before the failure");
+		assert.deepEqual(treeSnapshot(outside), outsideBefore);
+	});
+});
+
+test("copy-scratch still repairs a chain of exactly the hop limit", { skip: !win32 && "only Windows repairs links; POSIX kernels cap chains at their own limit (macOS: 32)" }, () => {
+	withFixture(({ work, outside, outsideBefore }) => {
+		const names = chainOf(work, 40);
+		assert.equal(resolvesToDirectory(join(work, "chain01")), false, "fixture reproduces the broken file link");
+		const result = runHelper(["links", work]);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stderr, "");
+		assert.deepEqual(JSON.parse(result.stdout), { links: 40, repaired: 40 });
+		for (const [index, name] of names.entries()) {
+			assert.equal(readlinkSync(join(work, name)), names[index + 1] ?? "z-target", `${name} keeps its target`);
+			assert.ok(resolvesToDirectory(join(work, name)), `${name} itself resolves to a directory`);
+		}
+		assert.equal(readFileSync(join(work, "chain01", "value.txt"), "utf8"), "value\n");
+		assert.deepEqual(treeSnapshot(outside), outsideBefore);
+	});
+});
+
 // Each refused link would let a probe reach the workspace or the real filesystem. The helper analyses
 // every link before changing any, so a refusal leaves the copy exactly as tar left it.
 for (const [label, build, expected] of [
@@ -140,7 +184,7 @@ test("copy-scratch rejects a missing, relative, misnamed, linked or out-of-temp 
 			["misnamed directory", ["links", join(work, "z-target")], /links needs the <scratch>\/work directory/],
 			["work is a link", ["links", other], /work must be a real directory, not a link/],
 			["missing directory", ["links", join(root, "missing", "work")], /scratch must be an existing directory/],
-			["scratch outside the system temp directory", ["links", join(fileURLToPath(new URL(".", import.meta.url)), "work")], /scratch must be under the system temp directory/],
+			["scratch outside the system temp directory", ["links", join(NOT_TEMP, "work")], /scratch must be under the system temp directory/],
 		];
 		// Node's Windows tmpdir() follows TEMP/TMP; POSIX always also accepts /tmp and /var/tmp, so a narrowed
 		// temp directory excludes this fixture only on Windows.
@@ -199,7 +243,7 @@ test("copy-scratch check accepts a fresh temp scratch and refuses every other lo
 			["relative", "fresh", /scratch must be an absolute path/],
 			["dot segments", `${fresh}${sep}..${sep}${fresh.split(sep).at(-1)}`, /scratch must not contain \. or \.\. segments/],
 			["not empty", root, /scratch must be a fresh empty directory/],
-			["outside the system temp directory", fileURLToPath(new URL(".", import.meta.url)), /scratch must be under the system temp directory/],
+			["outside the system temp directory", NOT_TEMP, /scratch must be under the system temp directory/],
 			["the system temp directory itself", win32 ? tmpdir() : "/tmp", /scratch must be under the system temp directory/],
 			["reached through a link", join(root, "via-link", "child"), /scratch must not pass through a link below the temp directory/],
 			["itself a link", join(root, "via-link"), /scratch must not pass through a link below the temp directory/],

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, statSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, parse, relative, sep } from "node:path";
 import test, { after, before } from "node:test";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { blockChildDestructiveCommand } from "../extensions/child-safety.ts";
@@ -507,7 +507,9 @@ test("#2818: the scratch copy validates real temp containment before any write",
 	const shadow = ["mkdir", "tar", "tee", "cp", "ln", "rm", "cat"]
 		.map((name) => `${name}() { builtin printf '${name} %s\\n' "$*" >> "$LOG"; }`).join("\n");
 	const cases: [string, string, RegExp][] = [
-		["outside the system temp directory", shellPath(import.meta.dirname), /copy-scratch: scratch must be under the system temp directory/],
+		// A child of the filesystem root (never a temp root) lies outside every accepted temp root wherever the
+		// checkout lives; the bare root would stop at the command's own `s` guard instead of the helper.
+		["outside the system temp directory", shellPath(join(parse(tmpdir()).root, "copy-scratch-not-temp")), /copy-scratch: scratch must be under the system temp directory/],
 		["the system temp directory itself", process.platform === "win32" ? shellPath(tmpdir()) : "/tmp", /copy-scratch: scratch must be under the system temp directory/],
 		["reached through a link", `${shellPath(viaLink)}/child`, /copy-scratch: scratch must not pass through a link below the temp directory/],
 		["itself a link", shellPath(viaLink), /copy-scratch: scratch must not pass through a link below the temp directory/],
@@ -526,7 +528,8 @@ test("#2818: the scratch copy validates real temp containment before any write",
 
 // The Windows link helper runs after tar, so tar itself must not write through a link it has just
 // extracted. GNU tar creates absolute and `..` links as placeholders until extraction ends, so a
-// (crafted) archive member below such a link fails instead of landing outside the copy.
+// (crafted) archive member below such a link fails instead of landing outside the copy; bsdtar (libarchive)
+// refuses to extract through the link instead. Either way the member fails and is named in the diagnostic.
 test("#2818: the copy's extractor never writes through an extracted link that leaves the copy", () => {
 	const root = mkdtempSync(join(scratch, "through-"));
 	const outside = join(root, "outside");
@@ -542,7 +545,7 @@ test("#2818: the copy's extractor never writes through an extracted link that le
 		assert.equal(build.status, 0, build.stderr);
 		const result = spawnSync(SCRATCH_SHELL, ["-c", `set -o pipefail && ${extractor} -C "$W" < "$ARCH"`], { env, encoding: "utf8" });
 		assert.notEqual(result.status, 0, `${label}: the member below the link must fail`);
-		assert.match(result.stderr, /leak\/pwn\.txt: Cannot open: Not a directory/, label);
+		assert.match(result.stderr, /pwn\.txt/, `${label}: tar reports the refused member`);
 		assert.deepEqual(treeSnapshot(outside), ["user-data.txt = user\n"], `${label}: nothing is written outside the copy`);
 	}
 });

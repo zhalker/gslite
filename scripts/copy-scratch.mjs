@@ -17,7 +17,9 @@
 // Scope: it never reads the workspace (tar did that) and addresses only paths under `work`. A link whose target,
 // or any hop of whose chain, is absolute (junctions included) or leaves `work` is refused: the copy fails
 // before anything changes, since such a link would let probes reach the workspace or the real filesystem.
-// Unresolvable links (dangling, cycles) are kept as they are. Any error exits non-zero, so the Bash copy
+// Unresolvable links (dangling, provable cycles) are kept as they are. A chain longer than MAX_HOPS that is
+// not a provable cycle fails the copy before anything changes: its type and containment cannot be decided,
+// and Windows may still follow it (up to 63 reparse points). Any error exits non-zero, so the Bash copy
 // command stops before probes; a partial copy stays in the scratch, which the runtime deletes.
 //
 // Threat model: these are path re-checks, not confinement. Node has no directory-handle-relative, no-follow
@@ -103,10 +105,11 @@ function findLinks(work) {
 	return links;
 }
 
-// Resolves one link inside work without following anything: "dir" | "file" | "missing" | "absolute" | "escapes".
-// Physical model (Cygwin and POSIX): each hop is read before the `..` that follows it.
+// Resolves one link inside work without following anything: "dir" | "file" | "missing" | "absolute" | "escapes"
+// | "limit". A resolution state seen again at a link is a cycle ("missing"); more than MAX_HOPS hops without
+// one is "limit". Physical model (Cygwin and POSIX): each hop is read before the `..` that follows it.
 function resolvePhysical(work, link) {
-	const current = parts(dirname(link));
+	const current = parts(dirname(link)), seen = new Set();
 	let pending = [link.split(sep).at(-1)], hops = 0;
 	while (pending.length) {
 		const part = pending.shift();
@@ -118,7 +121,10 @@ function resolvePhysical(work, link) {
 		let stat;
 		try { stat = lstatSync(join(work, ...current, part)); } catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return "missing"; throw error; }
 		if (stat.isSymbolicLink()) {
-			if (++hops > MAX_HOPS) return "missing";
+			const state = JSON.stringify([current, part, pending]);
+			if (seen.has(state)) return "missing";
+			seen.add(state);
+			if (++hops > MAX_HOPS) return "limit";
 			const target = readlinkSync(join(work, ...current, part));
 			if (absoluteTarget(target)) return "absolute";
 			pending = [...parts(target), ...pending];
@@ -133,13 +139,17 @@ function resolvePhysical(work, link) {
 const collapse = (list) => { const out = []; for (const part of list) { if (part !== "..") out.push(part); else if (!out.length) return undefined; else out.pop(); } return out; };
 function resolveLexical(work, link) {
 	let path = collapse(link.split(sep)), hops = 0;
+	const seen = new Set();
 	if (!path) return "escapes";
 	for (let index = 0; index < path.length; index++) {
 		const at = join(work, ...path.slice(0, index + 1));
 		let stat;
 		try { stat = lstatSync(at); } catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return "missing"; throw error; }
 		if (stat.isSymbolicLink()) {
-			if (++hops > MAX_HOPS) return "missing";
+			const state = JSON.stringify([index, path]);
+			if (seen.has(state)) return "missing";
+			seen.add(state);
+			if (++hops > MAX_HOPS) return "limit";
 			const target = readlinkSync(at);
 			if (absoluteTarget(target)) return "absolute";
 			path = collapse([...path.slice(0, index), ...parts(target), ...path.slice(index + 1)]);
@@ -150,10 +160,11 @@ function resolveLexical(work, link) {
 	return "dir";
 }
 
-// A link is refused when either model makes it absolute or leaves work; otherwise the platform's own model decides.
+// A link is refused when either model makes it absolute or leaves work, and fails the copy when either model
+// hits the hop limit (its containment is then unproven); otherwise the platform's own model decides.
 function resolveLink(work, link) {
 	const physical = resolvePhysical(work, link), lexical = resolveLexical(work, link);
-	for (const kind of ["absolute", "escapes"]) if (physical === kind || lexical === kind) return kind;
+	for (const kind of ["absolute", "escapes", "limit"]) if (physical === kind || lexical === kind) return kind;
 	return win32 ? lexical : physical;
 }
 
@@ -161,6 +172,8 @@ function repairLinks(work) {
 	const links = findLinks(work).map((link) => ({ link, target: readlinkSync(join(work, link)), kind: resolveLink(work, link) }));
 	const refused = links.filter(({ kind }) => kind === "absolute" || kind === "escapes");
 	if (refused.length) fail(`refused symlinks that leave the copy: ${refused.slice(0, 20).map(({ link, kind }) => `${link} (${kind === "absolute" ? "absolute target" : "escapes the copy"})`).join(", ")}${refused.length > 20 ? `, and ${refused.length - 20} more` : ""}`);
+	const limited = links.filter(({ kind }) => kind === "limit");
+	if (limited.length) fail(`symlink chains exceed the ${MAX_HOPS}-hop limit: ${limited.slice(0, 20).map(({ link }) => link).join(", ")}${limited.length > 20 ? `, and ${limited.length - 20} more` : ""}`);
 	let repaired = 0;
 	for (const { link, target, kind } of links) {
 		if (kind !== "dir") continue;
