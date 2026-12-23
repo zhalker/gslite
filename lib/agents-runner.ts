@@ -918,9 +918,11 @@ export class AgentRunner {
 		if (request.agent.name === VERIFIER_AGENT) {
 			env.GENTLE_PI_VERIFIER_PREPARER = fileURLToPath(new URL("../scripts/prepare-verifier.mjs", import.meta.url));
 			env.GENTLE_PI_VERIFIER_PROBE_RUNNER = fileURLToPath(new URL("../scripts/run-probe.mjs", import.meta.url));
+			env.GENTLE_PI_VERIFIER_COPY_SCRATCH = fileURLToPath(new URL("../scripts/copy-scratch.mjs", import.meta.url));
 		} else {
 			delete env.GENTLE_PI_VERIFIER_PREPARER;
 			delete env.GENTLE_PI_VERIFIER_PROBE_RUNNER;
+			delete env.GENTLE_PI_VERIFIER_COPY_SCRATCH;
 		}
 		delete env[CHILD_JOBS_ENV];
 		if (request.agent.tools.includes("bash_background")) {

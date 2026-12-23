@@ -216,8 +216,10 @@ test("required package paths name no retired launcher installer, updater or dist
 	assert.deepEqual(missingRequiredPaths(repositoryRoot, retained), []);
 });
 
-test("required package paths include the verifier's preparation helper and probe runner", () => {
-	for (const relativePath of ["scripts/prepare-verifier.mjs", "scripts/run-probe.mjs"]) assert.ok(requiredPaths.includes(relativePath), relativePath);
+test("required package paths include the verifier's preparation helper, probe runner and scratch-copy helper", () => {
+	for (const relativePath of ["scripts/prepare-verifier.mjs", "scripts/run-probe.mjs", "scripts/copy-scratch.mjs"]) assert.ok(requiredPaths.includes(relativePath), relativePath);
+	const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
+	assert.deepEqual(missingRequiredPaths(repositoryRoot, ["scripts/copy-scratch.mjs"]), []);
 });
 
 test("missing required paths are reported, including directories in place of files", () => {

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, statSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import test, { after, before } from "node:test";
+import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { blockChildDestructiveCommand } from "../extensions/child-safety.ts";
 import { __testing } from "../extensions/gentle-ai.ts";
 import { recognizeDestructiveCommands } from "../lib/destructive-command-guard.ts";
@@ -278,11 +279,43 @@ test("S18: every probe runs through the packaged probe runner and a budget stop 
 // `cp -a --reflink=auto`, which cannot exclude anything. Verifiers then ran
 // `rm -rf "$s/work/.git"` (blocked by child safety) or `cp --exclude` (no such
 // option), so no probe ran. The prompt names one exact guard-compatible form.
-const SCRATCH_COPY = /`((?:set -o pipefail && )?mkdir -p "\$s\/work" && tar --exclude=\.\/\.git [^`]+)`/;
+const SCRATCH_COPY = /`((?:set -o pipefail && )?[^`]*?mkdir (?:-p )?"\$s\/work" && [^`]*?tar --exclude=\.\/\.git [^`]+)`/;
+// Outside Git Bash for Windows the copy is the original single pipeline, byte for byte.
+const POSIX_SCRATCH_PIPELINE = '*) tar --exclude=./.git -cf - . | tar -xf - -C "$s/work";; esac';
+
+// On a PowerShell PATH (System32 before Git), `bash` resolves to the WSL launcher, which drops
+// Windows environment variables, so `$s` was empty and the copy ran `mkdir -p "/work"`. Windows
+// uses the Bash pi's own tool runs the prompt's command in; POSIX keeps `bash` from PATH.
+const SCRATCH_SHELL = process.platform === "win32" ? getShellConfig().shell : "bash";
+// Git Bash's tar cannot open a native `C:\...` directory (`tar: C\:\\Users\\...: Cannot open`), and a
+// verifier's own `s=$(mktemp -d)` is POSIX form, so Windows hands the shell `cygpath -u` of the
+// scratch and proves it maps back to that same directory. POSIX passes the path unchanged.
+function shellPath(path: string): string {
+	if (process.platform !== "win32") return path;
+	const cygpath = (flag: string, p: string) => spawnSync(SCRATCH_SHELL, ["-c", `cygpath ${flag} -- "$p"`], { env: { ...process.env, p }, encoding: "utf8" });
+	const posix = cygpath("-u", path);
+	assert.equal(posix.status, 0, posix.stderr);
+	const converted = posix.stdout.trim();
+	const back = cygpath("-w", converted);
+	assert.ok(/^\/[^/]/.test(converted) && back.status === 0 && back.stdout.trim().toLowerCase() === path.toLowerCase(),
+		`shell path ${converted} must map back to the scratch ${path}: ${back.stderr}`);
+	return converted;
+}
+// Fails closed before any write: the shell must see `$s` as this test's own scratch, so an
+// empty `$s` can never turn `mkdir -p "$s/work"` into `mkdir -p "/work"`.
+function runInScratch(script: string, cwd: string, s: string, extraEnv: NodeJS.ProcessEnv = {}) {
+	assert.ok(isAbsolute(s) && s.startsWith(scratch), `scratch copy target must be inside ${scratch}: ${s}`);
+	// The runner exposes the packaged link helper to the verifier (lib/agents-runner.ts).
+	const env = { ...process.env, GENTLE_PI_VERIFIER_COPY_SCRATCH: join(import.meta.dirname, "..", "scripts", "copy-scratch.mjs"), ...extraEnv, s: shellPath(s) };
+	const seen = spawnSync(SCRATCH_SHELL, ["-c", 'printf %s "${s-}"'], { cwd, env, encoding: "utf8" });
+	assert.equal(seen.stdout, env.s, `${SCRATCH_SHELL} must receive the scratch path in $s before any write: ${seen.stderr}`);
+	return spawnSync(SCRATCH_SHELL, ["-c", script], { cwd, env, encoding: "utf8" });
+}
 
 test("#2818: the scratch copy names one exact command the child guard allows", () => {
 	const command = verify.match(SCRATCH_COPY)?.[1];
 	assert.ok(command, "verify must name the exact tar scratch copy command");
+	assert.ok(command.includes(POSIX_SCRATCH_PIPELINE), "non-Windows shells keep the single pipeline unchanged");
 	assert.deepEqual(recognizeDestructiveCommands(command), []);
 	assert.equal(blockChildDestructiveCommand(command), undefined);
 	assert.ok(!verify.includes("for example `cp -a --reflink=auto`"), "the cp example cannot exclude `.git`");
@@ -307,22 +340,39 @@ test("#2818: the named scratch copy omits top-level .git and keeps dotfiles, dep
 	writeFileSync(join(workspace, "app", "intended-untracked.cjs"), 'if (require("dep") + require("../shared/value.cjs") !== 3) process.exit(1);\n');
 	mkdirSync(join(workspace, "node_modules", ".bin"));
 	symlinkSync("../dep/index.js", join(workspace, "node_modules", ".bin", "dep"));
+	// A directory link with no `..` reaches the extractor before its target: on Windows it must
+	// still arrive as a working directory link, never a copy or a file link Node cannot follow.
+	mkdirSync(join(workspace, "z-shared"));
+	writeFileSync(join(workspace, "z-shared", "value.txt"), "3\n");
+	symlinkSync("z-shared", join(workspace, "a-link"), "dir");
 	const s = mkdtempSync(join(scratch, "probe-"));
 	const started = performance.now();
-	const result = spawnSync("bash", ["-c", command], { cwd: workspace, env: { ...process.env, s }, encoding: "utf8" });
+	const result = runInScratch(command, workspace, s);
 	const elapsedMs = performance.now() - started;
 	assert.equal(result.status, 0, result.stderr);
 	const work = join(s, "work");
 	assert.equal(existsSync(join(work, ".git")), false);
 	assert.equal(readFileSync(join(work, ".env.example"), "utf8"), "KEY=\n");
 	assert.equal(readFileSync(join(work, "node_modules", "dep", "index.js"), "utf8"), "module.exports = 1;\n");
-	assert.equal(readlinkSync(join(work, "node_modules", ".bin", "dep")), "../dep/index.js");
+	// Windows stores a link target with backslashes (Node's own source link reads `..\dep\index.js`),
+	// so the copy must match the source link exactly; POSIX keeps the literal target.
+	const sourceTarget = (path: string) => process.platform === "win32" ? readlinkSync(join(workspace, path)) : undefined;
+	assert.ok(lstatSync(join(work, "node_modules", ".bin", "dep")).isSymbolicLink(), "node_modules/.bin/dep must stay a symlink");
+	assert.equal(readlinkSync(join(work, "node_modules", ".bin", "dep")), sourceTarget("node_modules/.bin/dep") ?? "../dep/index.js");
+	assert.ok(lstatSync(join(work, "a-link")).isSymbolicLink(), "a-link must stay a symlink");
+	assert.equal(readlinkSync(join(work, "a-link")), sourceTarget("a-link") ?? "z-shared");
+	// Windows follows a file link to a directory as a middle path component, but not the link itself.
+	assert.ok(statSync(join(work, "a-link")).isDirectory(), "a-link itself must resolve to a directory");
+	assert.equal(readFileSync(join(work, "a-link", "value.txt"), "utf8"), "3\n");
+	// The copy keeps no archive or other file beside `work`.
+	assert.deepEqual(readdirSync(s), ["work"]);
+	assert.equal(existsSync(join(workspace, "copy.tar")), false);
 	const probe = spawnSync(process.execPath, [join(work, "app", "intended-untracked.cjs")], { cwd: work, encoding: "utf8" });
 	assert.equal(probe.status, 0, probe.stderr);
 	assert.equal(existsSync(join(workspace, ".git", "HEAD")), true);
 	const payloadBytes = [".env.example", "node_modules/dep/index.js", "shared/value.cjs", "app/intended-untracked.cjs"]
 		.reduce((bytes, path) => bytes + readFileSync(join(workspace, path)).byteLength, 0);
-	t.diagnostic(`fixture copy: ${elapsedMs.toFixed(1)} ms, ${payloadBytes} regular-file bytes plus one symlink; no production throughput claim`);
+	t.diagnostic(`fixture copy: ${elapsedMs.toFixed(1)} ms, ${payloadBytes} regular-file bytes plus two symlinks; no production throughput claim`);
 });
 
 // #3009: a producer read failure can still leave a valid partial tar stream.
@@ -336,9 +386,7 @@ test("#3009: a failed archive producer cannot run probes against its partial pay
 	writeFileSync(join(workspace, "intended-untracked.txt"), "candidate\n");
 	const s = mkdtempSync(join(scratch, "producer-copy-"));
 	const producerFailure = 'tar() { if [[ "$*" == *"-cf -"* ]]; then command tar "$@" missing-required-input; else command tar "$@"; fi; }';
-	const result = spawnSync("bash", ["-c", `${producerFailure}\n${command} && printf probe-ran > "$s/probe-ran"`], {
-		cwd: workspace, env: { ...process.env, s }, encoding: "utf8",
-	});
+	const result = runInScratch(`${producerFailure}\n${command} && printf probe-ran > "$s/probe-ran"`, workspace, s);
 	assert.notEqual(result.status, 0, "a successful extractor must not mask its failed producer");
 	assert.match(result.stderr, /missing-required-input/);
 	assert.equal(readFileSync(join(s, "work", "intended-untracked.txt"), "utf8"), "candidate\n", "the failure produced a readable but incomplete copy");
@@ -352,11 +400,216 @@ test("#3009: a failed extractor cannot run probes", () => {
 	writeFileSync(join(workspace, "candidate.txt"), "candidate\n");
 	const s = mkdtempSync(join(scratch, "extractor-copy-"));
 	const extractorFailure = 'tar() { if [[ "$*" == *"-xf -"* ]]; then cat > /dev/null; return 2; else command tar "$@"; fi; }';
-	const result = spawnSync("bash", ["-c", `${extractorFailure}\n${command} && printf probe-ran > "$s/probe-ran"`], {
-		cwd: workspace, env: { ...process.env, s }, encoding: "utf8",
-	});
+	const result = runInScratch(`${extractorFailure}\n${command} && printf probe-ran > "$s/probe-ran"`, workspace, s);
 	assert.notEqual(result.status, 0);
 	assert.equal(existsSync(join(s, "probe-ran")), false);
+});
+
+// An unset, empty, relative or root `s` turned `mkdir -p "$s/work"` into `mkdir -p "/work"`. Every
+// command that could write is shadowed to only append to a log in this test's scratch, so even a
+// missing guard writes nothing else; the guard must stop the copy before any of them runs.
+test("#2818: the scratch copy refuses an unset, empty, relative or root s before anything runs", () => {
+	const command = verify.match(SCRATCH_COPY)?.[1];
+	assert.ok(command);
+	const workspace = mkdtempSync(join(scratch, "guard-source-"));
+	writeFileSync(join(workspace, "candidate.txt"), "candidate\n");
+	const log = join(mkdtempSync(join(scratch, "guard-log-")), "calls.log");
+	const shadow = ["mkdir", "tar", "tee", "node", "cp", "ln", "rm", "cat"]
+		.map((name) => `${name}() { builtin printf '${name} %s\\n' "$*" >> "$LOG"; }`).join("\n");
+	for (const [label, value] of [["unset", undefined], ["empty", ""], ["relative", "rel/dir"], ["root", "/"], ["double root", "//"]] as const) {
+		const env: NodeJS.ProcessEnv = { ...process.env, LOG: shellPath(log) };
+		for (const key of Object.keys(env)) if (key.toLowerCase() === "s") delete env[key];
+		if (value !== undefined) env.s = value;
+		const result = spawnSync(SCRATCH_SHELL, ["-c", `${shadow}\n${command} && builtin printf 'probe ran\\n' >> "$LOG"`], { cwd: workspace, env, encoding: "utf8" });
+		assert.notEqual(result.status, 0, `${label} s must fail the copy`);
+		assert.equal(result.stderr.trim(), "s must name an absolute scratch directory", `${label} s`);
+		assert.equal(existsSync(log) ? readFileSync(log, "utf8") : "", "", `${label} s must reach no command`);
+	}
+	assert.deepEqual(readdirSync(workspace), ["candidate.txt"]);
+});
+
+// A tar archive does not record whether a Windows link is a file or a directory link, so links that
+// precede their target (here a whole chain) arrive as file links Node cannot follow, however many
+// extraction passes run. The copy must deliver every level as a working directory link.
+test("#2818: multi-level directory link chains arrive as working links", () => {
+	const command = verify.match(SCRATCH_COPY)?.[1];
+	assert.ok(command);
+	const workspace = mkdtempSync(join(scratch, "chain-source-"));
+	mkdirSync(join(workspace, "z-target"));
+	writeFileSync(join(workspace, "z-target", "value.txt"), "chain\n");
+	const chain = ["chain1", "chain2", "chain3", "chain4"];
+	chain.forEach((name, index) => symlinkSync(chain[index + 1] ?? "z-target", join(workspace, name), "dir"));
+	const s = mkdtempSync(join(scratch, "chain-copy-"));
+	const result = runInScratch(command, workspace, s);
+	assert.equal(result.status, 0, result.stderr);
+	for (const [index, name] of chain.entries()) {
+		const copy = join(s, "work", name);
+		assert.ok(lstatSync(copy).isSymbolicLink(), `${name} must stay a symlink`);
+		assert.equal(readlinkSync(copy), process.platform === "win32" ? readlinkSync(join(workspace, name)) : chain[index + 1] ?? "z-target");
+		assert.ok(statSync(copy).isDirectory(), `${name} itself must resolve to a directory, not only as a middle path component`);
+		assert.equal(readFileSync(join(copy, "value.txt"), "utf8"), "chain\n", `${name} must resolve to the target directory`);
+	}
+});
+
+// On Git Bash for Windows a `node` step repairs and checks every link; its failure must stop probes.
+// Elsewhere the copy runs no such step, so the fake never fires (the scratch check still runs for real).
+test("#2818: a failed Windows link check cannot run probes", () => {
+	const command = verify.match(SCRATCH_COPY)?.[1];
+	assert.ok(command);
+	const workspace = mkdtempSync(join(scratch, "check-source-"));
+	writeFileSync(join(workspace, "candidate.txt"), "candidate\n");
+	const s = mkdtempSync(join(scratch, "check-copy-"));
+	const checkFailure = 'node() { if [[ " $* " == *" links "* ]]; then builtin printf node-ran > "$s/node-ran"; return 1; fi; command node "$@"; }';
+	const result = runInScratch(`${checkFailure}\n${command} && printf probe-ran > "$s/probe-ran"`, workspace, s);
+	if (process.platform === "win32") {
+		assert.notEqual(result.status, 0, "a failed link check must fail the copy");
+		assert.equal(existsSync(join(s, "node-ran")), true);
+		assert.equal(existsSync(join(s, "probe-ran")), false, "no verification runs after setup failure");
+	} else {
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(existsSync(join(s, "node-ran")), false);
+		assert.equal(existsSync(join(s, "probe-ran")), true);
+	}
+	assert.equal(readFileSync(join(s, "work", "candidate.txt"), "utf8"), "candidate\n");
+});
+
+// A runtime that does not expose the helper cannot check the scratch, so no copy starts on any platform.
+test("#2818: the scratch copy fails before writing when the runner exposes no helper", () => {
+	const command = verify.match(SCRATCH_COPY)?.[1];
+	assert.ok(command);
+	const workspace = mkdtempSync(join(scratch, "nohelper-source-"));
+	writeFileSync(join(workspace, "candidate.txt"), "candidate\n");
+	const s = mkdtempSync(join(scratch, "nohelper-copy-"));
+	const result = runInScratch(`${command} && printf probe-ran > "$s/probe-ran"`, workspace, s, { GENTLE_PI_VERIFIER_COPY_SCRATCH: "" });
+	assert.notEqual(result.status, 0);
+	assert.match(result.stderr, /GENTLE_PI_VERIFIER_COPY_SCRATCH/);
+	assert.deepEqual(readdirSync(s), [], "nothing is written to the scratch");
+});
+
+// An absolute `s` outside the system temp directory, reached through a link below it, already holding
+// `work`, naming the temp directory itself, or carrying `.`/`..` segments is refused by the packaged
+// check before `mkdir` or tar run. Every writing command is shadowed to only append to a log in this
+// test's scratch, so even a missing check writes nowhere; the real `node` check runs and reads only.
+test("#2818: the scratch copy validates real temp containment before any write", () => {
+	const command = verify.match(SCRATCH_COPY)?.[1];
+	assert.ok(command);
+	const workspace = mkdtempSync(join(scratch, "contain-source-"));
+	writeFileSync(join(workspace, "candidate.txt"), "candidate\n");
+	const log = join(mkdtempSync(join(scratch, "contain-log-")), "calls.log");
+	const real = mkdtempSync(join(scratch, "contain-real-"));
+	mkdirSync(join(real, "child"));
+	const viaLink = join(scratch, `contain-link-${process.pid}`);
+	symlinkSync(real, viaLink, "junction");
+	const occupied = mkdtempSync(join(scratch, "contain-occupied-"));
+	symlinkSync(real, join(occupied, "work"), "junction");
+	const fresh = mkdtempSync(join(scratch, "contain-fresh-"));
+	const before = [treeSnapshot(real), treeSnapshot(occupied), treeSnapshot(fresh), treeSnapshot(workspace)];
+	const shadow = ["mkdir", "tar", "tee", "cp", "ln", "rm", "cat"]
+		.map((name) => `${name}() { builtin printf '${name} %s\\n' "$*" >> "$LOG"; }`).join("\n");
+	const cases: [string, string, RegExp][] = [
+		["outside the system temp directory", shellPath(import.meta.dirname), /copy-scratch: scratch must be under the system temp directory/],
+		["the system temp directory itself", process.platform === "win32" ? shellPath(tmpdir()) : "/tmp", /copy-scratch: scratch must be under the system temp directory/],
+		["reached through a link", `${shellPath(viaLink)}/child`, /copy-scratch: scratch must not pass through a link below the temp directory/],
+		["itself a link", shellPath(viaLink), /copy-scratch: scratch must not pass through a link below the temp directory/],
+		["already holding work", shellPath(occupied), /copy-scratch: scratch already has a work entry/],
+		["with .. segments", `${shellPath(fresh)}/../${fresh.split(sep).at(-1)}`, /copy-scratch: scratch must not contain \. or \.\. segments/],
+	];
+	for (const [label, value, expected] of cases) {
+		const env: NodeJS.ProcessEnv = { ...process.env, LOG: shellPath(log), GENTLE_PI_VERIFIER_COPY_SCRATCH: join(import.meta.dirname, "..", "scripts", "copy-scratch.mjs"), s: value };
+		const result = spawnSync(SCRATCH_SHELL, ["-c", `${shadow}\n${command} && builtin printf 'probe ran\\n' >> "$LOG"`], { cwd: workspace, env, encoding: "utf8" });
+		assert.notEqual(result.status, 0, `${label}: the copy must fail`);
+		assert.match(result.stderr, expected, label);
+		assert.equal(existsSync(log) ? readFileSync(log, "utf8") : "", "", `${label}: no writing command may run`);
+	}
+	assert.deepEqual([treeSnapshot(real), treeSnapshot(occupied), treeSnapshot(fresh), treeSnapshot(workspace)], before);
+});
+
+// The Windows link helper runs after tar, so tar itself must not write through a link it has just
+// extracted. GNU tar creates absolute and `..` links as placeholders until extraction ends, so a
+// (crafted) archive member below such a link fails instead of landing outside the copy.
+test("#2818: the copy's extractor never writes through an extracted link that leaves the copy", () => {
+	const root = mkdtempSync(join(scratch, "through-"));
+	const outside = join(root, "outside");
+	mkdirSync(outside);
+	writeFileSync(join(outside, "user-data.txt"), "user\n");
+	const extractor = process.platform === "win32" ? "MSYS=winsymlinks:nativestrict tar -xf -" : "tar -xf -";
+	for (const [label, target] of [["absolute", shellPath(outside)], ["escaping", "../../outside"]] as const) {
+		const source = join(root, label, "a"), member = join(root, label, "b"), work = join(root, label, "s", "work");
+		for (const dir of [source, join(member, "leak"), work]) mkdirSync(dir, { recursive: true });
+		writeFileSync(join(member, "leak", "pwn.txt"), "pwned\n");
+		const env = { ...process.env, A: shellPath(source), B: shellPath(member), W: shellPath(work), T: target, ARCH: shellPath(join(root, label, "crafted.tar")) };
+		const build = spawnSync(SCRATCH_SHELL, ["-c", 'set -o pipefail && cd "$A" && MSYS=winsymlinks:nativestrict ln -s "$T" leak && tar -cf "$ARCH" leak && tar -rf "$ARCH" -C "$B" leak/pwn.txt'], { env, encoding: "utf8" });
+		assert.equal(build.status, 0, build.stderr);
+		const result = spawnSync(SCRATCH_SHELL, ["-c", `set -o pipefail && ${extractor} -C "$W" < "$ARCH"`], { env, encoding: "utf8" });
+		assert.notEqual(result.status, 0, `${label}: the member below the link must fail`);
+		assert.match(result.stderr, /leak\/pwn\.txt: Cannot open: Not a directory/, label);
+		assert.deepEqual(treeSnapshot(outside), ["user-data.txt = user\n"], `${label}: nothing is written outside the copy`);
+	}
+});
+
+// On Git Bash for Windows a workspace link that is absolute (a junction included) or leaves the workspace
+// would let probes reach the workspace or the real filesystem, so the copy refuses it before probes.
+// POSIX keeps the single pipeline, which copies such a link verbatim as it always did.
+test("#2818: a Windows copy refuses workspace links that leave the workspace", () => {
+	const command = verify.match(SCRATCH_COPY)?.[1];
+	assert.ok(command);
+	const outside = mkdtempSync(join(scratch, "leak-outside-"));
+	writeFileSync(join(outside, "user-data.txt"), "user\n");
+	for (const [label, target] of [["absolute", outside], ["escaping", join("..", "..", "outside")]] as const) {
+		const workspace = mkdtempSync(join(scratch, `leak-${label}-source-`));
+		writeFileSync(join(workspace, "candidate.txt"), "candidate\n");
+		symlinkSync(target, join(workspace, "leak"), "dir");
+		const workspaceBefore = treeSnapshot(workspace);
+		const s = mkdtempSync(join(scratch, `leak-${label}-copy-`));
+		const result = runInScratch(`${command} && printf probe-ran > "$s/probe-ran"`, workspace, s);
+		if (process.platform === "win32") {
+			assert.notEqual(result.status, 0, `${label}: the copy must fail`);
+			assert.match(result.stderr, /copy-scratch: refused symlinks that leave the copy: leak \((absolute target|escapes the copy)\)/, label);
+			assert.equal(existsSync(join(s, "probe-ran")), false, `${label}: no verification runs after setup failure`);
+		} else {
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(readlinkSync(join(s, "work", "leak")), target, `${label}: POSIX copies the link verbatim`);
+		}
+		assert.deepEqual(treeSnapshot(workspace), workspaceBefore, `${label}: the workspace is untouched`);
+	}
+	assert.deepEqual(treeSnapshot(outside), ["user-data.txt = user\n"], "nothing outside the workspace changes");
+});
+
+// Every path under a root with its type and content or link target, never following links.
+function treeSnapshot(root: string, prefix = ""): string[] {
+	return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
+		const path = join(root, entry.name);
+		const key = `${prefix}${entry.name}`;
+		if (entry.isSymbolicLink()) return [`${key} -> ${readlinkSync(path)}`];
+		if (entry.isDirectory()) return [`${key}/`, ...treeSnapshot(path, `${key}/`)];
+		return [`${key} = ${readFileSync(path, "utf8")}`];
+	}).sort();
+}
+
+// The copy reads the workspace and writes only `$s/work`: the workspace, HOME, TMP and the
+// directory holding the scratch keep every byte and link, and nothing appears beside `work`.
+test("#2818: the scratch copy writes only inside $s/work", () => {
+	const command = verify.match(SCRATCH_COPY)?.[1];
+	assert.ok(command);
+	const root = mkdtempSync(join(scratch, "confine-"));
+	const workspace = join(root, "workspace");
+	mkdirSync(join(workspace, "target"), { recursive: true });
+	writeFileSync(join(workspace, "target", "value.txt"), "value\n");
+	writeFileSync(join(workspace, "file.txt"), "file\n");
+	symlinkSync("file.txt", join(workspace, "file-link"));
+	symlinkSync("target", join(workspace, "dir-link"), "dir");
+	for (const name of ["home", "tmp"]) mkdirSync(join(root, name));
+	writeFileSync(join(root, "home", "user-data.txt"), "user\n");
+	// Like a verifier's `s=$(mktemp -d)`, the scratch lives in the temp directory the copy runs with.
+	const s = mkdtempSync(join(root, "tmp", "s-"));
+	const scratchKey = `${relative(root, s).split(sep).join("/")}/`;
+	const outside = () => treeSnapshot(root).filter((entry) => !entry.startsWith(scratchKey));
+	const before = outside();
+	const result = runInScratch(command, workspace, s, { HOME: join(root, "home"), USERPROFILE: join(root, "home"), TMP: join(root, "tmp"), TEMP: join(root, "tmp"), TMPDIR: join(root, "tmp") });
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(outside(), before);
+	assert.deepEqual(readdirSync(s), ["work"]);
+	assert.equal(readFileSync(join(s, "work", "dir-link", "value.txt"), "utf8"), "value\n");
 });
 
 test("#3009: the prescribed tar copy skips a live Unix socket and keeps candidate input", { skip: process.platform === "win32" }, async (t) => {
@@ -379,7 +632,7 @@ test("#3009: the prescribed tar copy skips a live Unix socket and keeps candidat
 	const socket = join(workspace, ".cache", "socket");
 	await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socket, resolve); });
 	const s = mkdtempSync(join(scratch, "socket-copy-"));
-	const result = spawnSync("bash", ["-c", command], { cwd: workspace, env: { ...process.env, s }, encoding: "utf8" });
+	const result = runInScratch(command, workspace, s);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(existsSync(join(s, "work", ".cache", "socket")), false);
 	assert.equal(readFileSync(join(s, "work", "intended-untracked.txt"), "utf8"), "candidate\n");
