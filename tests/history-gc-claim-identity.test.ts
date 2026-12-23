@@ -257,6 +257,61 @@ test("late bytes behind a replaced claim name survive a failed compact append", 
   assert.equal(fs.readFileSync(path.join(storeDir(root), recovery), "utf8"), line("LATE-PROMPT"));
 });
 
+// Replacement before the complete-line carry, with the compact append refused:
+// the catch must route the unlinked descriptor to the recovery file too.
+test("late bytes behind a replaced claim name survive a failed complete-line append", (t) => {
+  const root = makeRoot(t);
+  storeFile(root, "a.jsonl", ["a-0", "a-1"], 1000);
+  storeFile(root, "b.jsonl", ["b-0"], 2000);
+  let replaced: string | null = null;
+  let refused = 0;
+  let result;
+  patched(
+    "renameSync",
+    (real) =>
+      ((from: fs.PathLike, to: fs.PathLike) => {
+        real(from, to);
+        // The compact file has landed; replace the claim before its late carry.
+        if (replaced === null && path.basename(String(to)).startsWith("compact-")) {
+          const claim = fs.readdirSync(storeDir(root)).find((n) => n.startsWith("a.jsonl.gc-"));
+          assert.ok(claim, "the candidate must be claimed");
+          replaced = path.join(storeDir(root), claim);
+          const aside = asideOf(replaced);
+          real(replaced, aside);
+          fs.writeFileSync(replaced, line("REPLACEMENT"), { flag: "wx" });
+          fs.appendFileSync(aside, line("LATE-PROMPT"));
+          fs.unlinkSync(aside);
+        }
+      }) as typeof fs.renameSync,
+    () => {
+      patched(
+        "appendFileSync",
+        (real) =>
+          ((p: fs.PathOrFileDescriptor, data: string | Uint8Array, opts?: fs.WriteFileOptions) => {
+            if (path.basename(String(p)).startsWith("compact-")) {
+              refused += 1;
+              throw Object.assign(new Error(`ENOSPC: no space left on device, write '${p}'`), { code: "ENOSPC" });
+            }
+            return real(p, data, opts);
+          }) as typeof fs.appendFileSync,
+        () => {
+          result = gcProjectDir(root, PROJECT, GC);
+        },
+      );
+    },
+  );
+  assert.ok(replaced !== null, "the compact file must land");
+  assert.equal(refused, 2, "both complete-line and orphaned compact appends were refused");
+  assert.deepEqual(result, { compacted: true, merged: 2 });
+  assert.deepEqual(projectPrompts(root), ["LATE-PROMPT", "REPLACEMENT", "a-0", "a-1", "b-0"]);
+  assert.equal(fs.readFileSync(replaced!, "utf8"), line("REPLACEMENT"));
+  const names = fs.readdirSync(storeDir(root)).sort();
+  assert.equal(names.length, 3, `compact, replacement and one recovery file remain: ${names}`);
+  const recovery = names.find((n) => n.startsWith(`${path.basename(replaced!)}.carry-`));
+  assert.ok(recovery, `a recovery file must hold the late bytes: ${names}`);
+  assert.equal(fs.readFileSync(path.join(storeDir(root), recovery), "utf8"), line("LATE-PROMPT"));
+});
+
 // A claim another sweeper moves away before GC reads it belongs to that
 // sweeper now: GC skips it and every byte stays under the aside.
 test("a claim moved away before GC reads it is skipped, its bytes kept", { skip: WINDOWS_ONLY }, (t) => {

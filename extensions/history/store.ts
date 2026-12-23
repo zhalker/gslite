@@ -1418,8 +1418,16 @@ function compactFiles(
     try {
       carryCompleteLines(c, compact, hidden);
     } catch {
-      // the claim keeps every byte; it is merged again by a later GC
-      fs.closeSync(c.fd);
+      let named = false;
+      try {
+        named = namesDescriptor(c.claim, c.fd);
+      } catch {
+        // a name gone or unprovable does not reach this descriptor
+      }
+      if (named) {
+        // the claim keeps every byte; it is merged again by a later GC
+        fs.closeSync(c.fd);
+      } else carryOrphaned(c, compact, hidden);
       continue;
     }
     let owned = false;
