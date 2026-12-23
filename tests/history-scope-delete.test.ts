@@ -122,6 +122,19 @@ test(
     writeLines(readable, ["victim", "keep"]);
     writeLines(sealed, ["victim"]);
     fs.chmodSync(sealed, 0o000);
+    // On Windows chmod 000 only sets the read-only attribute (mode 444): the
+    // file stays readable. There the open is denied as an ACL would deny it.
+    const realOpen = fs.openSync;
+    if (process.platform === "win32") {
+      fs.openSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+        if (String(file) === sealed) {
+          throw Object.assign(new Error("EACCES: permission denied, open"), {
+            code: "EACCES",
+          });
+        }
+        return (realOpen as (...args: unknown[]) => number)(file, ...rest);
+      }) as typeof fs.openSync;
+    }
     try {
       const result = deleteFromProject(root, PROJECT_A, "victim");
       // The unreadable file may still hold a copy: it is counted as a
@@ -131,6 +144,7 @@ test(
       assert.deepEqual(fileTexts(readable), ["keep"]);
       assert.equal(fs.existsSync(sealed), true);
     } finally {
+      fs.openSync = realOpen;
       fs.chmodSync(sealed, 0o644); // restore before cleanup
     }
   },
@@ -179,8 +193,10 @@ function withAppendBeforeRename(
 ): void {
   const realRename = fs.renameSync;
   let fired = false;
+  // POSIX renames the rewrite onto the file; Windows first moves the file
+  // aside (from === target). Either is the sweep's rename of the swept file.
   fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
-    if (!fired && String(to) === target) {
+    if (!fired && (String(to) === target || String(from) === target)) {
       fired = true;
       fs.appendFileSync(target, appended, "utf8");
     }
@@ -232,7 +248,9 @@ test("a failed rewrite is counted, keeps the original, and leaves no tmp file", 
   writeLines(healthy, ["victim", "healthy-keep"]);
   const realRename = fs.renameSync;
   fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
-    if (String(to) === broken) {
+    // The rewrite's rename: onto the file (POSIX) or the file's move aside
+    // (Windows).
+    if (String(to) === broken || String(from) === broken) {
       throw Object.assign(new Error("simulated EIO"), { code: "EIO" });
     }
     return realRename(from, to);

@@ -147,7 +147,7 @@ test("torn and malformed lines parse to null (crash garbage never resurfaces)", 
   });
 });
 
-test("a torn final line is tolerated: skipped by readers, later appends continue", () => {
+test("a torn final line is tolerated: skipped by readers, and the next append is preserved", () => {
   const root = makeRoot();
   const writer = openSessionWriter(root, PROJECT_A, "torn");
   appendSessionCapture(writer, "before-crash");
@@ -156,19 +156,35 @@ test("a torn final line is tolerated: skipped by readers, later appends continue
   // parseStoreLine skips the torn tail instead of throwing...
   assert.equal(parseStoreLine('{"v":1,"text":"tor'), null);
   // ...and the instance keeps capturing. The first append after a
-  // newline-less torn tail merges with the fragment (one accepted lost
-  // entry — the same crash window the design documents for lost writes);
-  // the next full line parses cleanly again.
+  // newline-less torn tail starts on a fresh line, so the fragment stays
+  // its own skipped line and no captured entry is lost.
   appendSessionCapture(writer, "after-crash");
   appendSessionCapture(writer, "after-crash-2");
   assert.equal(writer.lineCount, 3);
-  const lines = fs.readFileSync(writer.filePath, "utf8").trim().split("\n");
-  assert.equal(lines.length, 3);
-  assert.equal((JSON.parse(lines[0]) as { text: string }).text, "before-crash");
-  assert.equal(parseStoreLine(lines[1]), null); // torn fragment + merged entry
+  const raw = fs.readFileSync(writer.filePath, "utf8");
+  assert.ok(raw.endsWith("\n"), "every record ends its own line");
+  const lines = raw.slice(0, -1).split("\n");
+  assert.deepEqual(lines, [
+    JSON.stringify({ v: 1, text: "before-crash" }),
+    `{"v":1,"text":"tor`, // the torn fragment, byte-for-byte, on its own line
+    JSON.stringify({ v: 1, text: "after-crash" }),
+    JSON.stringify({ v: 1, text: "after-crash-2" }),
+  ]);
+  assert.equal(parseStoreLine(lines[1]), null);
+  assert.deepEqual(
+    lines.map((l) => parseStoreLine(l)?.text ?? null),
+    ["before-crash", null, "after-crash", "after-crash-2"],
+  );
+});
+
+test("appends to a file that ends with a newline add no blank line", () => {
+  const root = makeRoot();
+  const writer = openSessionWriter(root, PROJECT_A, "framing");
+  appendSessionCapture(writer, "one");
+  appendSessionCapture(writer, "two");
   assert.equal(
-    (JSON.parse(lines[2]) as { text: string }).text,
-    "after-crash-2",
+    fs.readFileSync(writer.filePath, "utf8"),
+    `${JSON.stringify({ v: 1, text: "one" })}\n${JSON.stringify({ v: 1, text: "two" })}\n`,
   );
 });
 

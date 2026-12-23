@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -73,13 +73,44 @@ sealedDirTest(
     const open = path.join(root, "--open--");
     writeFileAt(path.join(sealed, "hidden-session.jsonl"));
     writeFileAt(path.join(open, "visible-session.jsonl"));
-    fs.chmodSync(sealed, 0o000);
-    try {
-      // One directory whose readdir fails skips itself — never fatal — and
-      // the sibling directories still contribute their files.
+    // One directory whose readdir fails skips itself — never fatal — and
+    // the sibling directories still contribute their files.
+    const assertSealedSkipped = () => {
       assert.deepEqual(listSessionFiles(root), [
         path.join(open, "visible-session.jsonl"),
       ]);
+    };
+    if (process.platform === "win32") {
+      // Windows has no POSIX mode bits: chmod 000 on a directory leaves it
+      // listable. Deny exactly the sealed directory's readdir with the EPERM
+      // a Windows ACL denial reports, scoped to this call and restored.
+      const original = fs.readdirSync as (...args: unknown[]) => unknown;
+      let denied = 0;
+      const readdirMock = mock.method(fs, "readdirSync", function (
+        this: unknown,
+        dir: unknown,
+        ...rest: unknown[]
+      ) {
+        if (typeof dir === "string" && path.resolve(dir) === path.resolve(sealed)) {
+          denied += 1;
+          throw Object.assign(
+            new Error(`EPERM: operation not permitted, scandir '${dir}'`),
+            { errno: -4048, code: "EPERM", syscall: "scandir", path: dir },
+          );
+        }
+        return original.call(this, dir, ...rest);
+      } as never);
+      try {
+        assertSealedSkipped();
+      } finally {
+        readdirMock.mock.restore();
+      }
+      assert.equal(denied, 1, "the sealed directory's readdir hit the denial");
+      return;
+    }
+    fs.chmodSync(sealed, 0o000);
+    try {
+      assertSealedSkipped();
     } finally {
       fs.chmodSync(sealed, 0o755); // restore before cleanup
     }

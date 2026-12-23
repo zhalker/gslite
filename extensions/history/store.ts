@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { threadId } from "node:worker_threads";
 import {
   isPromptHidden,
   promptIdentity,
@@ -244,7 +245,11 @@ export function openSessionWriter(
 
 /**
  * Append one prompt line to the instance's own file (write-through).
- * Skips empty/whitespace-only and command-like prompts.
+ * Skips empty/whitespace-only and command-like prompts. When the file ends
+ * mid-line — an append killed half-way, by this instance or by a delete
+ * sweep's carry-over — the record starts on a fresh line, so the fragment
+ * stays a separate line that readers skip instead of fusing with (and
+ * costing) this record.
  */
 export function appendSessionCapture(
   state: SessionWriterState,
@@ -257,8 +262,32 @@ export function appendSessionCapture(
   const entry: StoreEntry = { v: 1, text };
   if (ts !== undefined) entry.ts = ts;
   fs.mkdirSync(path.dirname(state.filePath), { recursive: true, mode: PRIVATE_DIR });
-  fs.appendFileSync(state.filePath, serializeEntry(entry) + "\n", PRIVATE_FILE);
+  const separator = endsMidLine(state.filePath) ? "\n" : "";
+  fs.appendFileSync(state.filePath, `${separator}${serializeEntry(entry)}\n`, PRIVATE_FILE);
   state.lineCount += 1;
+}
+
+/**
+ * Whether `file` exists and its last byte is not a newline. A file that
+ * cannot be read answers false: the append then behaves as before.
+ */
+function endsMidLine(file: string): boolean {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, "r");
+  } catch {
+    return false;
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    if (size === 0) return false;
+    const last = Buffer.alloc(1);
+    return fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a;
+  } catch {
+    return false;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 
@@ -509,9 +538,15 @@ function readFrom(fd: number, position: number): Buffer {
  * of vanishing with the replaced inode. On failure the tmp file is removed,
  * the original stays in place unless the rename already happened, and the
  * error is rethrown.
+ *
+ * Windows refuses to replace a file while any descriptor is open on it,
+ * and its rename replaces whatever file holds the name at that moment —
+ * possibly one recreated after another sweeper moved this file away, which
+ * this sweep never read. There the sweep closes its descriptor and rewrites
+ * through sweepExclusive, which never replaces a name.
  */
 function sweepFile(file: string, key: string): number {
-  const fd = fs.openSync(file, "r");
+  let fd: number | null = fs.openSync(file, "r");
   let tmp: string | null = null;
   try {
     const snapshot = readFrom(fd, 0);
@@ -529,8 +564,24 @@ function sweepFile(file: string, key: string): number {
       }
     }
     if (removed === 0) return 0;
+    const rewrite = kept.length > 0 ? kept.join("\n") + "\n" : "";
+    if (process.platform === "win32") {
+      // This descriptor would itself defeat the exclusive open.
+      fs.closeSync(fd);
+      fd = null;
+      try {
+        sweepExclusive(file, snapshot.subarray(0, complete), rewrite);
+      } catch (error) {
+        // The file was open and read: a name missing now means it moved
+        // mid-rewrite and may still hold a copy, not that it vanished.
+        throw (error as NodeJS.ErrnoException).code === "ENOENT"
+          ? new Error(`history sweep: ${file} moved during the rewrite`, { cause: error })
+          : error;
+      }
+      return removed;
+    }
     tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmp, kept.length > 0 ? kept.join("\n") + "\n" : "", PRIVATE_FILE);
+    fs.writeFileSync(tmp, rewrite, PRIVATE_FILE);
     fs.renameSync(tmp, file);
     tmp = null;
     // Lines another instance appended to the replaced inode since the read.
@@ -547,7 +598,219 @@ function sweepFile(file: string, key: string): number {
     }
     throw error;
   } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+/**
+ * libuv's UV_FS_O_EXLOCK (Windows only; Node does not export it): open with
+ * no sharing. Where honoured, it fails with EBUSY while any other handle is
+ * open and, while held, makes every other open of the file fail. Nothing
+ * here assumes a runtime honours it: openExclusive proves it on each use.
+ */
+const EXCLUSIVE_OPEN = 0x10000000;
+/** Waits before each exclusive-open attempt: an append in flight ends fast. */
+const EXCLUSIVE_WAITS_MS = [0, 1, 2, 5, 10, 20, 50, 100] as const;
+/** Sibling suffixes this store creates; stripped so names never stack up. */
+const SIBLING_SUFFIXES = /(\.carry-[0-9a-z-]+\.jsonl)+$/i;
+/** An in-progress sweep's aside: `.carry-sweep-<pid>-<thread>-<ts>-<seq>.jsonl`. */
+const SWEEP_ASIDE = /\.carry-sweep-(\d+)-(\d+)-(\d+)-\d+\.jsonl$/;
+/** Older asides are adopted whatever their pid says (see isLiveSweepAside). */
+const STALE_ASIDE_MS = 10 * 60 * 1000;
+
+let siblingSequence = 0;
+/** Sibling names created by the scope delete in progress (see sweepScope). */
+const createdSiblings = new Set<string>();
+
+/**
+ * A fresh `.jsonl` sibling of `file`: `sweep` for the moved original while a
+ * sweep works on it, `kept` for a rewrite published beside a recreated
+ * name. Drains read both like any store file, and the `.carry-` prefix
+ * keeps the global seed's siblings listed. Sibling suffixes already on
+ * `file` are stripped first, so names keep a bounded length.
+ */
+function siblingName(file: string, kind: "sweep" | "kept"): string {
+  siblingSequence += 1;
+  const base = file.replace(SIBLING_SUFFIXES, "");
+  const name = `${base}.carry-${kind}-${process.pid}-${threadId}-${Date.now()}-${siblingSequence}.jsonl`;
+  createdSiblings.add(path.resolve(name));
+  return name;
+}
+
+/**
+ * Whether `file` is the aside of a sweep that may still be running: one of
+ * another live process, or of another thread of this one. Sweeps are
+ * synchronous, so this thread's own asides are never in progress here, and
+ * a dead owner's aside is an ordinary store file. A reused pid makes a dead
+ * owner look alive; the age bound (STALE_ASIDE_MS) then adopts the aside.
+ * Adopting one whose owner is in fact still mid-protocol loses no kept
+ * line: the owner holds it exclusively (every move fails), or has already
+ * published its rewrite before it removes the aside.
+ */
+function isLiveSweepAside(file: string): boolean {
+  const match = SWEEP_ASIDE.exec(file);
+  if (!match) return false;
+  // A sweep holds its aside for about a second; an older aside belongs to
+  // no sweep in progress, even if its pid now names an unrelated process.
+  const age = Date.now() - Number(match[3]);
+  if (age > STALE_ASIDE_MS) return false;
+  const pid = Number(match[1]);
+  if (pid === process.pid) return Number(match[2]) !== threadId;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** Whether `file` may hold a line of prompt `key`; unreadable means maybe. */
+function mayHoldPrompt(file: string, key: string): boolean {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  return raw.split("\n").some((lineText) => {
+    const parsed = parseStoreLine(lineText);
+    return parsed !== null && promptKey(parsed.text) === key;
+  });
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Open `file` exclusively; null when another handle stays open throughout.
+ * Each success is proven before it is trusted: a second open must then be
+ * refused with EBUSY. A runtime that ignores the flag fails here (fail
+ * closed) instead of letting a held handle pass as absent.
+ */
+function openExclusive(file: string): number | null {
+  for (const wait of EXCLUSIVE_WAITS_MS) {
+    if (wait > 0) sleepSync(wait);
+    let fd: number;
+    try {
+      fd = fs.openSync(file, fs.constants.O_RDONLY | EXCLUSIVE_OPEN);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EBUSY") continue;
+      throw error;
+    }
+    let probe: number;
+    try {
+      probe = fs.openSync(file, "r");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EBUSY") return fd;
+      fs.closeSync(fd);
+      throw error;
+    }
+    fs.closeSync(probe);
     fs.closeSync(fd);
+    throw new Error("history sweep: this runtime does not enforce exclusive opens");
+  }
+  return null;
+}
+
+/**
+ * Windows rewrite of `file` (see sweepFile). `read` holds the complete
+ * lines the sweep filtered; `rewrite` is what replaces them. Every byte
+ * stays under a `.jsonl` name at each step, no name is ever replaced, and
+ * no live name is ever written partially:
+ *
+ * 1. Rename whatever holds the name to a fresh `sweep` sibling. A writer
+ *    appending by path now creates a new file under the original name;
+ *    only a handle opened before the rename still reaches the moved one.
+ *    A refused rename moved nothing.
+ * 2. Open the moved file exclusively, waiting out an append in flight. A
+ *    proven exclusive open means no other handle is open and none can open
+ *    it while held, so its bytes are final. If a handle stays open (a
+ *    long-lived writer), or exclusivity cannot be proven, the original is
+ *    restored and the sweep fails.
+ * 3. Its bytes must start with `read`. Anything else (another sweeper
+ *    moved the file this sweep read, and the name now held a file it never
+ *    read) is restored untouched and the sweep fails.
+ * 4. Write `rewrite` to a private tmp file, then publish it with a hard
+ *    link, which never replaces a file and is atomic: a kill leaves either
+ *    no file or the whole rewrite under the name. If a writer recreated
+ *    the name, the tmp file is renamed to a fresh `kept` sibling instead.
+ * 5. Carry the final bytes past `read` into the rewrite (carryIntoRewrite).
+ * 6. Remove the moved original, only while its name still reaches the
+ *    inode the sweep read; then drop the tmp name.
+ *
+ * Another live sweep's aside is never moved (see sweepFiles), so no other
+ * sweep publishes under this aside's name while this one removes it. Any
+ * throw leaves a copy of the deleted prompt or the tmp link, so the caller
+ * counts the file as failed; no byte is lost on any path.
+ */
+function sweepExclusive(file: string, read: Buffer, rewrite: string): void {
+  const aside = siblingName(file, "sweep");
+  fs.renameSync(file, aside);
+  let exclusive: number | null = null;
+  let tmp: string | null = null;
+  let published = false;
+  try {
+    exclusive = openExclusive(aside);
+    if (exclusive === null) {
+      throw new Error(`history sweep: ${file} is held open by another handle`);
+    }
+    const final = readFrom(exclusive, 0);
+    const identity = fs.fstatSync(exclusive, { bigint: true });
+    if (final.length < read.length || !final.subarray(0, read.length).equals(read)) {
+      throw new Error(`history sweep: ${file} changed during the rewrite`);
+    }
+    tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, rewrite, PRIVATE_FILE);
+    let target = file;
+    try {
+      fs.linkSync(tmp, file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      target = siblingName(file, "kept");
+      fs.renameSync(tmp, target);
+      tmp = null;
+    }
+    published = true;
+    const raced = final.subarray(read.length);
+    if (raced.length > 0) carryIntoRewrite(target, raced);
+    fs.closeSync(exclusive);
+    exclusive = null;
+    const named = fs.statSync(aside, { bigint: true });
+    if (named.ino !== identity.ino || named.dev !== identity.dev) {
+      throw new Error(`history sweep: ${aside} no longer names the swept file`);
+    }
+    fs.unlinkSync(aside);
+    if (tmp !== null) fs.unlinkSync(tmp);
+  } catch (error) {
+    if (exclusive !== null) fs.closeSync(exclusive);
+    if (tmp !== null) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // a tmp link only repeats the published rewrite, under no .jsonl name
+      }
+    }
+    if (!published) restoreOriginal(file, aside);
+    throw error;
+  }
+}
+
+/**
+ * Put the moved original back under `file` without replacing anything: a
+ * hard link, then the sibling name is dropped. When `file` was recreated,
+ * or links are unsupported, the original stays readable as the sibling.
+ */
+function restoreOriginal(file: string, aside: string): void {
+  try {
+    fs.linkSync(aside, file);
+  } catch {
+    return;
+  }
+  try {
+    fs.unlinkSync(aside);
+  } catch {
+    // both names reach the same inode; drains dedupe its lines
   }
 }
 
@@ -594,29 +857,57 @@ function trimTornTail(file: string): void {
 }
 
 /**
- * Remove every line whose prompt identity matches `text` from each file in
- * `files`, one atomic rewrite per affected file (see sweepFile). Files whose
+ * Remove every line whose prompt identity matches `text` from each file of
+ * a scope, one atomic rewrite per affected file (see sweepFile). Files whose
  * every line matched are kept as empty files (never removed — the instance
  * owning a session file may still append to it). A file that cannot be
- * read or rewritten is counted in `failed` and the sweep moves on; a file
- * that vanished before it could be opened holds nothing to delete.
+ * read or rewritten is counted in `failed` and the sweep moves on. The
+ * aside of a sweep that may still be running (isLiveSweepAside) is never
+ * touched; it counts as failed when it may hold the prompt.
+ *
+ * Store files only disappear by moving: a GC claim or compaction, or
+ * another sweep's aside. So a listed file gone when opened counts as
+ * failed (its copy may live on under a new name, and the caller must then
+ * still write the tombstone), and `list` is read once more after the first
+ * pass to sweep every name that appeared meanwhile — the claim, compact or
+ * aside now holding the moved lines. Names this delete created itself (its
+ * asides and kept siblings) are not swept again: a failure on them is
+ * already counted, and a kept sibling holds no copy.
  */
-function sweepFiles(files: string[], text: string): SweepResult {
+function sweepScope(list: () => string[], text: string): SweepResult {
   const key = promptKey(text);
   const result: SweepResult = { filesAffected: 0, removed: 0, failed: 0 };
-  for (const file of files) {
-    try {
-      const removed = sweepFile(file, key);
-      if (removed > 0) {
-        result.filesAffected += 1;
-        result.removed += removed;
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      result.failed += 1;
+  const swept = new Set<string>();
+  createdSiblings.clear();
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const id of createdSiblings) swept.add(id);
+    for (const file of list()) {
+      const id = path.resolve(file);
+      if (swept.has(id)) continue;
+      swept.add(id);
+      sweepListedFile(file, key, result);
     }
   }
   return result;
+}
+
+function sweepListedFile(file: string, key: string, result: SweepResult): void {
+  // Another live sweep may be mid-protocol on its aside: never move it. A
+  // copy of the prompt in it means this delete is not clean.
+  if (isLiveSweepAside(file)) {
+    if (mayHoldPrompt(file, key)) result.failed += 1;
+    return;
+  }
+  try {
+    const removed = sweepFile(file, key);
+    if (removed > 0) {
+      result.filesAffected += 1;
+      result.removed += removed;
+    }
+  } catch {
+    // Unreadable, not rewritten, or moved away after it was listed.
+    result.failed += 1;
+  }
 }
 
 /** Delete every copy of a prompt from the CURRENT project's scope. */
@@ -625,10 +916,8 @@ export function deleteFromProject(
   cwd: string,
   text: string,
 ): SweepResult {
-  return sweepFiles(
-    listProjectFiles(path.join(root, "projects", projectHash(cwd))),
-    text,
-  );
+  const dir = path.join(root, "projects", projectHash(cwd));
+  return sweepScope(() => listProjectFiles(dir), text);
 }
 
 /**
@@ -636,6 +925,11 @@ export function deleteFromProject(
  * seed, and the seed's carry siblings).
  */
 export function deleteFromGlobal(root: string, text: string): SweepResult {
+  return sweepScope(() => listGlobalScope(root), text);
+}
+
+/** Every store file of the global scope: the seed, its carries, all projects. */
+function listGlobalScope(root: string): string[] {
   const files: string[] = [];
   const globalSeed = globalSeedPath(root);
   if (fs.existsSync(globalSeed)) files.push(globalSeed);
@@ -654,7 +948,7 @@ export function deleteFromGlobal(root: string, text: string): SweepResult {
       ...listProjectFiles(path.join(root, "projects", dirEntry.name)),
     );
   }
-  return sweepFiles(files, text);
+  return files;
 }
 
 // ---------------------------------------------------------------------------
@@ -996,17 +1290,30 @@ function keepVisibleLines(text: string, hidden: ReadonlySet<string>): string {
 }
 
 /**
- * Claim a merge candidate: open it FIRST (an unreadable file is skipped
- * untouched), then rename it to a claim name that still ends in `.jsonl`,
- * so drains keep reading it until the compact file lands. After the
- * rename, a live writer appending by path creates a fresh file under the
- * original name; a write through a descriptor opened before the rename
- * lands in the claimed inode, which the kept descriptor still reads.
+ * Claim a merge candidate: rename it to a claim name that still ends in
+ * `.jsonl`, so drains keep reading it until the compact file lands, and
+ * read it only through the claim name. An unreadable candidate is skipped
+ * untouched: it is probed before the rename, and a claim that cannot be
+ * opened is put back under its name (restoreOriginal).
+ *
+ * The descriptor is opened AFTER the rename on purpose. A delete sweep may
+ * move the candidate aside at any moment and its owner then recreates the
+ * name by appending, so a descriptor opened before the rename can read one
+ * file while the rename claims another, which GC would then remove unread.
+ * Opened after it, the descriptor reads whatever the rename claimed; a
+ * claim moved away in between is another sweeper's now and is skipped.
+ * After the rename, a live writer appending by path creates a fresh file
+ * under the original name; a write through a descriptor opened before the
+ * rename lands in the claimed inode. On POSIX the kept descriptor reads
+ * it until the claim is removed (carryCompleteLines, carryOver). Windows
+ * removes a file even while such a descriptor is open, and its write could
+ * land after GC's last read, so there the claim is first proven free of
+ * every other handle (settleClaim): the descriptor is then the only way
+ * left to write to it, since writers open by the original name only.
  */
 function claimFile(file: string): ClaimedFile | null {
-  let fd: number;
   try {
-    fd = fs.openSync(file, "r");
+    fs.closeSync(fs.openSync(file, "r"));
   } catch {
     return null;
   }
@@ -1014,10 +1321,43 @@ function claimFile(file: string): ClaimedFile | null {
   try {
     fs.renameSync(file, claim);
   } catch {
-    fs.closeSync(fd);
+    return null;
+  }
+  let fd: number;
+  try {
+    if (process.platform === "win32") settleClaim(claim);
+    fd = fs.openSync(claim, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      restoreOriginal(file, claim);
+    }
     return null;
   }
   return { claim, fd, consumed: 0 };
+}
+
+/**
+ * Windows: wait out an append that opened the claimed file before its
+ * rename, and prove no other handle stays open (openExclusive). A handle
+ * that stays open, or exclusivity that cannot be proven, throws: the
+ * caller then gives the file back under its name.
+ */
+function settleClaim(claim: string): void {
+  const exclusive = openExclusive(claim);
+  if (exclusive === null) {
+    throw new Error(`history gc: ${claim} is held open by another handle`);
+  }
+  fs.closeSync(exclusive);
+}
+
+/**
+ * Whether `name` still reaches the file `fd` reads. A file system that
+ * reports no file identity cannot prove it, so the answer is then no.
+ */
+function namesDescriptor(name: string, fd: number): boolean {
+  const held = fs.fstatSync(fd, { bigint: true });
+  const named = fs.statSync(name, { bigint: true });
+  return held.ino !== 0n && named.ino === held.ino && named.dev === held.dev;
 }
 
 /**
@@ -1025,7 +1365,14 @@ function claimFile(file: string): ClaimedFile | null {
  * atomically (tmp + rename) BEFORE any claim is removed. A failure before
  * the compact file lands leaves every claim in place (still a readable
  * store file); a claim that cannot be removed survives as a harmless
- * duplicate (drains dedupe by identity). Complete lines that reached a
+ * duplicate (drains dedupe by identity). A claim is removed only while its
+ * name still reaches the file its descriptor read (namesDescriptor): one
+ * moved away meanwhile leaves whatever now holds the name untouched.
+ * On Windows nothing can publish a different file under a claim name while
+ * its descriptor is open (a sweep must first open it exclusively), so the
+ * check and the removal reach the same file. On POSIX a sweep may replace
+ * the name in between with its rewrite, which holds only bytes of the
+ * claimed file that the descriptor still reads. Complete lines that reached a
  * claim after its read are appended to the compact file BEFORE the claim
  * is removed — if that fails, the claim stays with every byte. After the
  * removal the descriptor is drained once more for a write that landed in
@@ -1066,6 +1413,9 @@ function compactFiles(
   for (const c of claimed) {
     try {
       carryCompleteLines(c, compact, hidden);
+      if (!namesDescriptor(c.claim, c.fd)) {
+        throw new Error(`history gc: ${c.claim} no longer names the merged file`);
+      }
       fs.rmSync(c.claim);
     } catch {
       // the claim keeps every byte; it is merged again by a later GC

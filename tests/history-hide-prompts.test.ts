@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -43,6 +43,43 @@ function assertUntrusted(
   assert.ok(read.message.includes("hidden.json"));
   assert.ok(/restore|delete/.test(read.message));
   return read.message;
+}
+
+/**
+ * Windows has no POSIX mode bits: chmod 000 on a file only sets the
+ * read-only attribute (still readable) and chmod 555 on a directory does not
+ * block creating files in it. Deny exactly the calls `matches` selects on
+ * `fs[method]` with the EPERM a Windows ACL denial reports, run `fn`, and
+ * restore. Returns how many calls were denied (the fault must actually fire).
+ */
+function withIoDenied(
+  method: "readFileSync" | "writeFileSync",
+  syscall: string,
+  matches: (file: string) => boolean,
+  fn: () => void,
+): number {
+  const original = fs[method] as (...args: unknown[]) => unknown;
+  let denied = 0;
+  const ioMock = mock.method(fs, method, function (
+    this: unknown,
+    file: unknown,
+    ...rest: unknown[]
+  ) {
+    if (typeof file === "string" && matches(path.resolve(file))) {
+      denied += 1;
+      throw Object.assign(
+        new Error(`EPERM: operation not permitted, ${syscall} '${file}'`),
+        { errno: -4048, code: "EPERM", syscall, path: file },
+      );
+    }
+    return original.call(this, file, ...rest);
+  } as never);
+  try {
+    fn();
+  } finally {
+    ioMock.mock.restore();
+  }
+  return denied;
 }
 
 /** Assert a trusted read and return its key set. */
@@ -224,7 +261,8 @@ test("malformed hidden.json fails closed for reads and writes; junk items in a v
 
 // Unreadable file: a hidden.json that cannot be read at all fails closed
 // for reads, and the write half refuses too. Skipped as root, where chmod
-// 000 does not block reads; permissions are restored in finally.
+// 000 does not block reads; permissions are restored in finally. On
+// Windows a scoped deterministic read denial stands in for chmod 000.
 test(
   "an unreadable hidden.json fails closed for reads and refuses writes",
   { skip: process.getuid?.() === 0 },
@@ -232,16 +270,31 @@ test(
     const stateDir = makeStateDir("sealed");
     const hidePath = path.join(stateDir, "hidden.json");
     fs.writeFileSync(hidePath, '["kept-key"]', "utf8");
-    fs.chmodSync(hidePath, 0o000);
-    try {
+    const assertFailsClosed = () => {
       const message = assertUntrusted(stateDir, "unreadable");
       assert.deepEqual(hidePrompt(stateDir, "beta prompt"), {
         status: "error",
         message,
       });
-    } finally {
-      fs.chmodSync(hidePath, 0o644); // restore before cleanup
+    };
+    if (process.platform === "win32") {
+      const denied = withIoDenied(
+        "readFileSync",
+        "open",
+        (file) => file === path.resolve(hidePath),
+        assertFailsClosed,
+      );
+      assert.ok(denied >= 2, "both the read and the refused write hit the denial");
+    } else {
+      fs.chmodSync(hidePath, 0o000);
+      try {
+        assertFailsClosed();
+      } finally {
+        fs.chmodSync(hidePath, 0o644); // restore before cleanup
+      }
     }
+    // The refusal never rewrote the untrusted file.
+    assert.equal(fs.readFileSync(hidePath, "utf8"), '["kept-key"]');
   },
 );
 
@@ -251,25 +304,42 @@ test(
 // existing hidden.json stays readable (a state dir whose PATH is blocked
 // by a regular file is now the untrusted-refusal case instead — the READ
 // half fails closed before any write). Skipped as root, where chmod-based
-// write blocking does not apply; permissions are restored in finally.
+// write blocking does not apply; permissions are restored in finally. On
+// Windows a scoped deterministic denial of the staging-file write in the
+// state dir stands in for chmod 555.
 test(
   "hide write failure returns the exact error shape for the delete-flow toast",
   { skip: process.getuid?.() === 0 },
   () => {
     const stateDir = makeStateDir("fail");
-    fs.writeFileSync(
-      path.join(stateDir, "hidden.json"),
-      '["kept-key"]',
-      "utf8",
-    );
-    fs.chmodSync(stateDir, 0o555); // read+execute, no write → EACCES on tmp
-    try {
+    const hidePath = path.join(stateDir, "hidden.json");
+    fs.writeFileSync(hidePath, '["kept-key"]', "utf8");
+    const assertWriteError = () => {
       assert.deepEqual(hidePrompt(stateDir, "kept prompt"), {
         status: "error",
         message: "Could not write the hide file; the prompt may reappear.",
       });
-    } finally {
-      fs.chmodSync(stateDir, 0o700); // restore before cleanup
+    };
+    if (process.platform === "win32") {
+      const denied = withIoDenied(
+        "writeFileSync",
+        "open",
+        (file) =>
+          path.dirname(file) === path.resolve(stateDir) &&
+          path.basename(file).startsWith("hidden.json.tmp-"),
+        assertWriteError,
+      );
+      assert.equal(denied, 1, "the staging write hit the denial");
+    } else {
+      fs.chmodSync(stateDir, 0o555); // read+execute, no write → EACCES on tmp
+      try {
+        assertWriteError();
+      } finally {
+        fs.chmodSync(stateDir, 0o700); // restore before cleanup
+      }
     }
+    // The failed write left the trusted file and no staging file behind.
+    assert.equal(fs.readFileSync(hidePath, "utf8"), '["kept-key"]');
+    assert.deepEqual(fs.readdirSync(stateDir), ["hidden.json"]);
   },
 );
