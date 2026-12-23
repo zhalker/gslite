@@ -692,49 +692,209 @@ test("S2: on Windows what this session's boxes held before they were private is 
 	await h.deliver();
 	assert.deepEqual(h.calls.cancelJob, ["j1"]);
 	assert.equal(h.result("x8").ok, true);
+	const sent = Object.fromEntries(["x1", "x3", "x4"].map((id) => [id, readFileSync(join(h.outbox, `${id}.json`), "utf8")]));
 	h.fire("session_shutdown", { reason: "quit" }, h.ctx);
-	// The three refusals were never read: the session end takes them back, due again.
-	const [dueAgain] = setAsideOf(h.inbox, "untrusted");
-	assert.ok(dueAgain, "the inbox set aside is due again");
-	assert.deepEqual(setAsideOf(h.inbox, "refused"), []);
+	// The desktop leaves answers in place: the session end keeps the three refusals where it reads them
+	// (every other answer goes), answered once, never taken back to be sent again.
+	assert.deepEqual(readdirSync(h.outbox).sort(), ["x1.json", "x3.json", "x4.json"], "the refusals stay, the live answer goes");
+	for (const [id, text] of Object.entries(sent)) assert.equal(readFileSync(join(h.outbox, `${id}.json`), "utf8"), text, `${id} as sent`);
+	assert.deepEqual(setAsideOf(h.inbox, "refused"), [oldInbox], "still answered: none is due again");
+	assert.deepEqual(setAsideOf(h.inbox, "untrusted"), []);
 	const [work] = setAsideOf(h.inbox, "refusals");
-	assert.deepEqual(readdirSync(work!).filter((name) => name.endsWith(".tmp") && !name.startsWith(".")).sort(), ["x1.tmp", "x3.tmp", "x4.tmp"], "staged again");
-	assert.ok(existsSync(join(dueAgain!, "notes.txt")), "the session's own clean-up never touches what was set aside");
+	assert.deepEqual(readdirSync(work!).filter((name) => name.endsWith(".tmp") && !name.startsWith(".")), [], "none staged again");
+	assert.ok(existsSync(join(oldInbox, "notes.txt")), "the session's own clean-up never touches what was set aside");
 	sweepDesktopActionOrphans(h.agentDir, "other", Date.now() + 24 * 60 * 60_000);
-	assert.ok(existsSync(join(dueAgain!, "notes.txt")) && existsSync(join(oldOutbox, "x2.json")) && existsSync(join(work!, "x1.tmp")), "nor does the orphan sweep");
+	assert.ok(existsSync(join(oldInbox, "notes.txt")) && existsSync(join(oldOutbox, "x2.json")) && existsSync(join(work!, "ledger.json")), "nor does the orphan sweep");
 });
 
-test("S2: on Windows refusals not read yet survive the prune and the session end, and are each read exactly once", { skip: WINDOWS_ONLY }, async (t) => {
+/** The `.json` names in `outbox` (none when it is gone). */
+const outboxJson = (outbox: string): string[] => existsSync(outbox) ? readdirSync(outbox).filter((entry) => entry.endsWith(".json")).sort() : [];
+
+/** Sets the time of each answer in `outbox` `ms` back (by default past the 10 minutes an answer is kept). */
+function ageOutbox(outbox: string, ms = 11 * 60_000) {
+	const when = (Date.now() - ms) / 1000;
+	for (const name of outboxJson(outbox)) utimesSync(join(outbox, name), when, when);
+}
+
+/**
+ * The desktop as docs/desktop-feed.md describes it: it reads each answer and
+ * leaves it in place (Herdr mods write only under the app's own folder). A
+ * refusal counts once each time it appears in the outbox, so one sent again
+ * after it left (taken back, pruned, cleared) counts twice.
+ */
+function leaveInPlaceReader(outbox: string) {
+	const seen = new Map<string, number>();
+	let before = new Set<string>();
+	return {
+		seen,
+		read() {
+			const now = new Set(outboxJson(outbox));
+			for (const name of now) {
+				if (before.has(name)) continue;
+				const answer = JSON.parse(readFileSync(join(outbox, name), "utf8"));
+				assert.deepEqual(answer.error, UNPRIVATE, name);
+				assert.equal(answer.kind, null, name);
+				seen.set(answer.id, (seen.get(answer.id) ?? 0) + 1);
+			}
+			before = now;
+		},
+	};
+}
+
+test("S3: on Windows refusals the desktop leaves in place survive the prune and the session end, each sent exactly once", { skip: WINDOWS_ONLY }, async (t) => {
 	const ids = ["u1", "u2", "u3"];
 	const s = unprivateSession(t, Object.fromEntries(ids.map((id) => [`${id}.json`, actionFor(id, "cancel_job", { id: "j1" })])));
+	const reader = leaveInPlaceReader(s.outbox);
 	const first = directInbox(s.agentDir);
 	assert.equal(first.inbox.start(), true);
+	reader.read();
 	for (const id of ids) assert.deepEqual(first.answer(id).error, UNPRIVATE, id);
-	// 40 live actions answered after them: the prune keeps 32 answers, never an unread refusal.
+	const sent = Object.fromEntries(ids.map((id) => [id, readFileSync(join(s.outbox, `${id}.json`), "utf8")]));
+	// 40 live actions answered after them: the prune keeps 32 answers, never a refusal still in its 10 minutes.
 	for (let i = 0; i < 40; i++) writeFileSync(join(first.inbox.inbox, `l${i}.json`), actionFor(`l${i}`, "cancel_job", { id: "j1" }));
 	await first.deliver();
 	await first.deliver();
 	assert.equal(first.calls.length, 40, "the live actions ran");
 	for (const id of ids) assert.deepEqual(first.answer(id)?.error, UNPRIVATE, `${id} kept`);
-	// The session ends before the desktop read them.
+	assert.equal(outboxJson(s.outbox).length, 32 + ids.length, "32 live answers and the refusals");
+	// The session ends: the refusals stay where the desktop reads them, as sent; the live answers go.
 	first.inbox.close();
-	assert.equal(existsSync(s.outbox), false, "the outbox is cleared, as at every session end");
-	const seen = new Map<string, number>();
+	reader.read();
+	assert.deepEqual(outboxJson(s.outbox), ids.map((id) => `${id}.json`), "only the refusals are left");
+	for (const id of ids) assert.equal(readFileSync(join(s.outbox, `${id}.json`), "utf8"), sent[id], `${id} as sent`);
 	const second = directInbox(s.agentDir);
 	assert.equal(second.inbox.start(), true);
-	for (const name of readdirSync(s.outbox).filter((entry) => entry.endsWith(".json"))) {
-		assert.deepEqual(JSON.parse(readFileSync(join(s.outbox, name), "utf8")).error, UNPRIVATE);
-		seen.set(name, (seen.get(name) ?? 0) + 1);
-		unlinkSync(join(s.outbox, name));
-	}
-	assert.deepEqual([...seen.keys()].sort(), ids.map((id) => `${id}.json`), "sent again by the next session");
+	second.clock.run();
+	reader.read();
+	assert.equal(second.clock.armed, 0, "nothing left to send");
+	assert.equal(setAsideOf(s.inbox, "refused").length, 1, "still answered");
+	// Their 10 minutes pass: the next session end removes them, and none is ever sent again.
+	ageOutbox(s.outbox);
 	second.inbox.close();
+	reader.read();
+	assert.equal(existsSync(s.outbox), false, "the outbox is cleared once no refusal is in its 10 minutes");
 	const third = directInbox(s.agentDir);
 	assert.equal(third.inbox.start(), true);
-	assert.deepEqual(readdirSync(s.outbox).filter((entry) => entry.endsWith(".json")), [], "read ones are never sent again");
+	third.clock.run();
+	reader.read();
+	assert.deepEqual(outboxJson(s.outbox), [], "never sent again");
+	assert.deepEqual([...reader.seen.keys()].sort(), ids);
+	assert.deepEqual([...reader.seen.values()].filter((count) => count !== 1), [], "each once");
 	assert.equal(setAsideOf(s.inbox, "refused").length, 1);
 	assert.deepEqual([...second.calls, ...third.calls], []);
 	third.inbox.close();
+});
+
+test("S3: on Windows with a desktop that leaves answers in place, refusals past the first 16 follow as the 10 minutes pass, each once, across a session end", { skip: WINDOWS_ONLY }, async (t) => {
+	const ids = Array.from({ length: 40 }, (_value, i) => `k${String(i).padStart(2, "0")}`);
+	const s = unprivateSession(t, Object.fromEntries(ids.map((id) => [`${id}.json`, actionFor(id, "cancel_job", { id: "j1" })])));
+	const reader = leaveInPlaceReader(s.outbox);
+	const first = directInbox(s.agentDir);
+	assert.equal(first.inbox.start(), true);
+	reader.read();
+	assert.equal(reader.seen.size, 16, "16 at once");
+	first.clock.run();
+	reader.read();
+	assert.equal(reader.seen.size, 16, "the rest wait while those are kept for the desktop");
+	assert.equal(first.clock.armed, 1, "and are due again");
+	ageOutbox(s.outbox);
+	first.clock.run();
+	reader.read();
+	assert.equal(reader.seen.size, 32, "once their 10 minutes pass, the next 16 follow");
+	assert.equal(outboxJson(s.outbox).length, 16, "the first 16 left with the age prune");
+	first.inbox.close();
+	reader.read();
+	assert.equal(outboxJson(s.outbox).length, 16, "the session end leaves the refusals still in their 10 minutes");
+	const second = directInbox(s.agentDir);
+	assert.equal(second.inbox.start(), true);
+	reader.read();
+	assert.equal(reader.seen.size, 32, "the next session sends none again");
+	assert.equal(second.clock.armed, 1, "the last 8 wait for room");
+	ageOutbox(s.outbox);
+	second.clock.run();
+	reader.read();
+	assert.deepEqual([...reader.seen.keys()].sort(), ids, "every action answered");
+	assert.deepEqual([...reader.seen.values()].filter((count) => count !== 1), [], "none twice");
+	assert.deepEqual([...first.calls, ...second.calls], [], "none run");
+	assert.equal(setAsideOf(s.inbox, "refused").length, 1, "marked answered");
+	assert.equal(second.clock.armed, 0, "nothing left to try");
+	second.inbox.close();
+});
+
+test("S3: on Windows the prune never removes a refusal in the outbox, whether its record is held or its move is not recorded yet", { skip: WINDOWS_ONLY }, async (t) => {
+	const live = async (one: ReturnType<typeof directInbox>) => {
+		for (let i = 0; i < 40; i++) writeFileSync(join(one.inbox.inbox, `l${i}.json`), actionFor(`l${i}`, "cancel_job", { id: "j1" }));
+		await one.deliver();
+		await one.deliver();
+		assert.equal(one.calls.length, 40, "the live actions ran");
+	};
+	const refusalsIn = (outbox: string) => outboxJson(outbox).filter((name) => JSON.parse(readFileSync(join(outbox, name), "utf8")).error?.message === UNPRIVATE.message);
+	// 1. A record that can no longer be trusted, while its 16 refusals are in the outbox.
+	const ids = Array.from({ length: 20 }, (_value, i) => `h${String(i).padStart(2, "0")}`);
+	const s = unprivateSession(t, Object.fromEntries(ids.map((id) => [`${id}.json`, actionFor(id, "cancel_job", { id: "j1" })])));
+	const first = directInbox(s.agentDir);
+	assert.equal(first.inbox.start(), true);
+	assert.equal(refusalsIn(s.outbox).length, 16);
+	const [work] = setAsideOf(s.inbox, "refusals");
+	writeFileSync(join(work!, "ledger.json"), "{not json");
+	first.clock.run();
+	assert.equal(first.inbox.refusalDiagnostics()[0]?.code, "refusals_corrupt", "held");
+	ageOutbox(s.outbox, 60_000);
+	await live(first);
+	assert.deepEqual(refusalsIn(s.outbox), ids.slice(0, 16).map((id) => `${id}.json`), "each refusal is kept");
+	assert.equal(outboxJson(s.outbox).length, 32 + 16, "the count prunes only live answers");
+	first.inbox.close();
+	// 2. Refusals moved into the outbox, then a crash before the record says so.
+	const r = unprivateSession(t, Object.fromEntries(["r1", "r2", "r3"].map((id) => [`${id}.json`, actionFor(id, "cancel_job", { id: "j1" })])));
+	let crashed = false;
+	setDesktopActionAclRunnerForTesting((script, input, next) => {
+		const output = next(script, input);
+		if (script.includes("[System.IO.File]::Move") && !crashed) { crashed = true; throw new Error("crash after the move"); }
+		return output;
+	});
+	t.after(() => setDesktopActionAclRunnerForTesting());
+	const second = directInbox(r.agentDir);
+	assert.equal(second.inbox.start(), true);
+	assert.equal(crashed, true);
+	assert.deepEqual(refusalsIn(r.outbox), ["r1.json", "r2.json", "r3.json"], "moved");
+	const moved = Object.fromEntries(["r1", "r2", "r3"].map((id) => [id, readFileSync(join(r.outbox, `${id}.json`), "utf8")]));
+	ageOutbox(r.outbox, 60_000);
+	await live(second);
+	assert.deepEqual(refusalsIn(r.outbox), ["r1.json", "r2.json", "r3.json"], "each refusal is kept before its move is recorded");
+	second.clock.run();
+	for (const id of ["r1", "r2", "r3"]) assert.equal(readFileSync(join(r.outbox, `${id}.json`), "utf8"), moved[id], `${id} not sent again`);
+	assert.equal(setAsideOf(r.inbox, "refused").length, 1, "recorded sent");
+	second.inbox.close();
+});
+
+test("S3: on Windows refusals a session end leaves in the outbox stay through the orphan sweep for their 10 minutes, and are never sent again", { skip: WINDOWS_ONLY }, async (t) => {
+	const ids = ["o1", "o2", "o3"];
+	const s = unprivateSession(t, Object.fromEntries(ids.map((id) => [`${id}.json`, actionFor(id, "cancel_job", { id: "j1" })])));
+	const first = directInbox(s.agentDir);
+	assert.equal(first.inbox.start(), true);
+	const sent = Object.fromEntries(ids.map((id) => [id, readFileSync(join(s.outbox, `${id}.json`), "utf8")]));
+	first.inbox.close();
+	assert.equal(existsSync(join(s.inbox, ".owner")), false, "the session announces no owner any more");
+	assert.deepEqual(outboxJson(s.outbox), ids.map((id) => `${id}.json`), "the refusals stay");
+	// Sent 5 minutes ago, in a folder unchanged for 11 (a folder's time is no proof of its files').
+	ageOutbox(s.outbox, 5 * 60_000);
+	const folderOld = (Date.now() - 11 * 60_000) / 1000;
+	utimesSync(s.outbox, folderOld, folderOld);
+	sweepDesktopActionOrphans(s.agentDir, "other");
+	for (const id of ids) assert.equal(readFileSync(join(s.outbox, `${id}.json`), "utf8"), sent[id], `${id} kept by the sweep`);
+	// Once their 10 minutes pass, the sweep removes the dead session's outbox.
+	ageOutbox(s.outbox);
+	utimesSync(s.outbox, folderOld, folderOld);
+	sweepDesktopActionOrphans(s.agentDir, "other");
+	assert.equal(existsSync(s.outbox), false, "swept");
+	const second = directInbox(s.agentDir);
+	assert.equal(second.inbox.start(), true);
+	second.clock.run();
+	assert.deepEqual(outboxJson(s.outbox), [], "a restart sends none again");
+	assert.equal(setAsideOf(s.inbox, "refused").length, 1);
+	assert.equal(second.clock.armed, 0);
+	assert.deepEqual([...first.calls, ...second.calls], []);
+	second.inbox.close();
 });
 
 test("S2: on Windows a box that cannot be set aside keeps the inbox shut, and the retry still refuses what it held", { skip: WINDOWS_ONLY }, async (t) => {
@@ -1125,7 +1285,7 @@ test("S2: on Windows more action names than a record chunk holds are all answere
 	assert.ok(reader.seen.size >= 500 && reader.seen.size < 1024, `${reader.seen.size} read before the restart`);
 	const second = directInbox(s.agentDir);
 	assert.equal(second.inbox.start(), true);
-	// An answer the desktop has not read yet, under a name of the second chunk (a session ending clears its outbox, so after the restart).
+	// An answer the desktop has not read yet, under a name of the second chunk (a session ending clears its live answers, so after the restart).
 	writeFileSync(join(s.outbox, "a1027.json"), legit);
 	for (let round = 0; round < 400 && reader.seen.size < ids.length - 1; round++) { reader.consume(); second.clock.run(); }
 	assert.deepEqual(crashes, { advance: 2, chunk: 2, moved: 1 }, "each crash happened, then the write went through");

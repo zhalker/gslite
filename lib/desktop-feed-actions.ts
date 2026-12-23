@@ -718,11 +718,16 @@ const UUID_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
  */
 const SET_ASIDE = /\.(?:untrusted|refusals|refused|kept)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** Refusals in the outbox at once: half of what it keeps, so none is pruned before it is read. */
+/**
+ * Refusals in the outbox at once: half of what it keeps. The desktop reads
+ * answers in place and never tells it read one (docs/desktop-feed.md), so each
+ * refusal stays the `resultAgeMs` any answer is kept, never removed by the
+ * count, and its slot frees once it leaves (the age prune, or removed).
+ */
 const REFUSAL_SLOTS = DESKTOP_ACTION_LIMITS.results / 2;
 /**
- * How soon refusals still to send are tried again (the outbox frees as the
- * desktop reads it): doubled after each pass that moves none, up to the most.
+ * How soon refusals still to send are tried again (the outbox frees as
+ * earlier refusals leave it): doubled after each pass that moves none, up to the most.
  */
 const REFUSAL_RETRY_MS = 2_000;
 const REFUSAL_RETRY_MAX_MS = 30_000;
@@ -892,6 +897,22 @@ function moveWithoutReplacing(moves: ReadonlyArray<{ from: string; to: string }>
 	return results as MoveResult[];
 }
 
+/**
+ * Whether `path` is a refusal of an action an inbox held before it was private
+ * (as `refuseSetAside` writes it) for a session `session` accepts, still in
+ * the `resultAgeMs` it is kept for the desktop at `now`. Never follows a link.
+ */
+function refusalInItsTime(path: string, session: (sessionId: unknown) => boolean, now: number): boolean {
+	try {
+		const stat = fs.lstatSync(path);
+		if (!stat.isFile() || stat.size > 4096 || now - stat.mtimeMs > DESKTOP_ACTION_LIMITS.resultAgeMs) return false;
+		const value = record(JSON.parse(fs.readFileSync(path, "utf8")));
+		const error = record(value?.error);
+		return value?.schema === DESKTOP_ACTION_RESULT_SCHEMA && session(value.sessionId) && value.kind === null && value.ok === false
+			&& error?.code === UNPRIVATE_ERROR.code && error.message === UNPRIVATE_ERROR.message;
+	} catch { return false; }
+}
+
 function exists(path: string): boolean {
 	try { fs.lstatSync(path); return true; } catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -902,14 +923,15 @@ function exists(path: string): boolean {
 /**
  * Removes what a session folder holds, then the folder: links and files are
  * unlinked (never followed), owned subfolders are cleared the same way, a few
- * levels deep at most.
+ * levels deep at most. An entry `keep` answers true for stays, and so does the folder.
  */
-function clearDirectory(dir: string, depth = 0): void {
+function clearDirectory(dir: string, depth = 0, keep?: (path: string) => boolean): void {
 	try {
 		safeDirectory(dir);
 		for (const name of fs.readdirSync(dir).slice(0, DESKTOP_ACTION_LIMITS.sweepEntries)) {
 			try {
 				const path = join(dir, name);
+				if (keep?.(path)) continue;
 				const stat = fs.lstatSync(path);
 				if (stat.isDirectory() && !stat.isSymbolicLink()) { if (depth < 3) clearDirectory(path, depth + 1); }
 				else fs.unlinkSync(path);
@@ -934,7 +956,10 @@ function recordedPid(file: string): unknown {
  * later session start removes the folders that have not changed for
  * `orphanMs` and whose session is proven gone: the pid it recorded in its
  * inbox (or, for a folder without one, in its snapshot) no longer runs, or it
- * has neither. A live session's folders stay however long it is idle.
+ * has neither. A live session's folders stay however long it is idle. On
+ * Windows, a dead session's outbox that still holds one of its inbox refusals
+ * in the 10 minutes it is kept for the desktop stays until they pass (its
+ * session end left it there to be read, and it is never sent again).
  */
 export function sweepDesktopActionOrphans(agentDir: string, keepSessionId: string, now: number = Date.now()): void {
 	const keep = desktopFeedName(keepSessionId);
@@ -957,6 +982,10 @@ export function sweepDesktopActionOrphans(agentDir: string, keepSessionId: strin
 				if (fs.existsSync(marker) || fs.existsSync(snapshot)) {
 					const pid = recordedPid(fs.existsSync(marker) ? marker : snapshot);
 					if (!desktopFeedProcessGone(pid)) continue;
+				}
+				if (box === "outbox" && process.platform === "win32") {
+					const ofSession = (sessionId: unknown) => typeof sessionId === "string" && desktopFeedName(sessionId) === name;
+					if (fs.readdirSync(dir).slice(0, DESKTOP_ACTION_LIMITS.sweepEntries).some((entry) => entry.endsWith(".json") && refusalInItsTime(join(dir, entry), ofSession, now))) continue;
 				}
 				clearDirectory(dir);
 			} catch { /* never touch what cannot be proven an orphan */ }
@@ -1074,25 +1103,28 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 		finally { if (temporary) { try { fs.unlinkSync(temporary); } catch { /* best effort */ } } }
 	};
 
-	// The mod removes each answer it read; anything left is pruned by age and count.
+	// The desktop leaves each answer in place (docs/desktop-feed.md): answers are pruned by age and count.
 	const prune = () => {
 		// File times are the real clock's.
 		const now = Date.now();
-		const answers: Array<{ path: string; mtime: number }> = [];
+		const answers: Array<{ path: string; mtime: number; refusal: boolean }> = [];
 		for (const name of fs.readdirSync(outbox)) {
-			// A refusal the desktop has not read yet is never pruned (at most REFUSAL_SLOTS at once).
-			if (!name.endsWith(".json") || unreadRefusals.has(name)) continue;
+			if (!name.endsWith(".json")) continue;
 			try {
-				const stat = fs.lstatSync(join(outbox, name));
-				if (stat.isFile()) answers.push({ path: join(outbox, name), mtime: stat.mtimeMs });
+				const path = join(outbox, name);
+				const stat = fs.lstatSync(path);
+				// A refusal in the outbox, whatever its record says, is kept from the count for its 10 minutes (at most REFUSAL_SLOTS at once).
+				if (stat.isFile()) answers.push({ path, mtime: stat.mtimeMs, refusal: process.platform === "win32" && isRefusal(path, now) });
 			} catch { /* gone */ }
 		}
 		answers.sort((a, b) => b.mtime - a.mtime);
-		answers.forEach((answer, index) => {
-			if (index >= DESKTOP_ACTION_LIMITS.results || now - answer.mtime > DESKTOP_ACTION_LIMITS.resultAgeMs) {
+		let counted = 0;
+		for (const answer of answers) {
+			const over = !answer.refusal && (counted += 1) > DESKTOP_ACTION_LIMITS.results;
+			if (over || now - answer.mtime > DESKTOP_ACTION_LIMITS.resultAgeMs) {
 				try { fs.unlinkSync(answer.path); } catch { /* gone */ }
 			}
-		});
+		}
 	};
 
 	const remove = (path: string) => { try { fs.unlinkSync(path); } catch { /* gone */ } };
@@ -1157,70 +1189,15 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 		}
 	};
 
-	/** Outbox names holding this session's refusals not read yet (kept from the prune). */
-	const unreadRefusals = new Set<string>();
-
-	/** Whether `path` is still this session's own refusal, as it sent it. */
-	const isRefusal = (path: string): boolean => {
-		try {
-			const stat = fs.lstatSync(path);
-			if (!stat.isFile() || stat.size > 4096) return false;
-			const value = record(JSON.parse(fs.readFileSync(path, "utf8")));
-			const error = record(value?.error);
-			return value?.schema === DESKTOP_ACTION_RESULT_SCHEMA && value.sessionId === options.sessionId && value.kind === null && value.ok === false
-				&& error?.code === UNPRIVATE_ERROR.code && error.message === UNPRIVATE_ERROR.message;
-		} catch { return false; }
-	};
+	/**
+	 * Whether `path` is this session's own refusal, as it sent it, still in the
+	 * 10 minutes it is kept for the desktop. Read from the outbox itself, never
+	 * from a record: a move not recorded yet, or a record held, keeps it too.
+	 */
+	const isRefusal = (path: string, now = Date.now()): boolean => refusalInItsTime(path, (sessionId) => sessionId === options.sessionId, now);
 
 	/** The `.json` names in the outbox now: bounded by the prune, so a pass reads no more than that. */
 	const outboxAnswers = (): Set<string> => new Set(fs.readdirSync(outbox).filter((name) => name.endsWith(".json") && !name.startsWith(".")));
-
-	/** A record's sent refusals still in the outbox: kept from the prune, and taken back at close. */
-	const unreadOf = (refusals: Refusals, answers: Set<string>): string[] =>
-		refusals.sent.filter((name) => answers.has(`${name}.json`) && isRefusal(join(outbox, `${name}.json`)));
-
-	/**
-	 * At close the outbox is cleared: each refusal not read yet is taken back
-	 * first, to be sent again by a later session. In this order, so a crash
-	 * anywhere leaves it in the outbox or due again, never lost: the record
-	 * marks it `prepared`, the inbox set aside is due again, then the refusal
-	 * moves back to its staged name (a `prepared` refusal whose staged file is
-	 * gone counts as sent). Answers whether every one was taken back; if not,
-	 * the outbox is left as it is.
-	 */
-	const takeBackRefusals = (): boolean => {
-		if (process.platform !== "win32") return true;
-		// An outbox put in place of this session's is never cleared, so there is nothing to take back.
-		try { checkBox(outbox); } catch { return true; }
-		let complete = true;
-		let ids: string[];
-		let answers: Set<string>;
-		try { ids = setAsideIds(inbox, "refusals"); answers = outboxAnswers(); } catch { return false; }
-		for (const id of ids) {
-			try {
-				const work = `${inbox}.refusals-${id}`;
-				const file = join(work, REFUSALS_FILE);
-				if (!exists(file)) continue;
-				let refusals: Refusals;
-				// A record that cannot be trusted takes nothing back: the last check below keeps the outbox if it holds a refusal.
-				try { refusals = readRefusals(file); } catch (error) { if (error instanceof UnusableRefusals) continue; throw error; }
-				const unread = unreadOf(refusals, answers);
-				if (unread.length === 0) continue;
-				writeRefusals(file, { ...refusals, prepared: [...refusals.prepared, ...unread], sent: refusals.sent.filter((name) => !unread.includes(name)) });
-				if (exists(`${inbox}.refused-${id}`)) fs.renameSync(`${inbox}.refused-${id}`, `${inbox}.untrusted-${id}`);
-				for (const name of unread) {
-					const staged = join(work, `${name}.tmp`);
-					if (exists(staged)) { complete = false; continue; }
-					try { fs.renameSync(join(outbox, `${name}.json`), staged); } catch { /* read meanwhile: it counts as sent */ }
-				}
-			} catch { complete = false; }
-		}
-		// The outbox is cleared only if no refusal is left in it, whatever record it came from.
-		try {
-			for (const name of outboxAnswers()) if (isRefusal(join(outbox, name))) complete = false;
-		} catch { complete = false; }
-		return complete;
-	};
 
 	/** Inboxes set aside whose refusals are held this session (until a later start), by uuid. */
 	const held = new Map<string, DesktopActionRefusalDiagnostic>();
@@ -1244,18 +1221,6 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 
 	/** Inboxes set aside made private this session: looked through only once their DACL is trusted. */
 	const privateAside = new Set<string>();
-
-	/** Records read for what they sent, kept while unchanged: a pass reads each again only once it changed. */
-	const readRecords = new Map<string, { key: string; refusals: Refusals }>();
-	const readRecord = (file: string): Refusals => {
-		const stat = fs.lstatSync(file, { bigint: true });
-		const key = `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
-		const known = readRecords.get(file);
-		if (known?.key === key) return known.refusals;
-		const refusals = readRefusals(file);
-		readRecords.set(file, { key, refusals });
-		return refusals;
-	};
 
 	let refusalTimer: unknown;
 	let refusing = false;
@@ -1287,11 +1252,14 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 	 *    name taken by another answer waits, and costs no PowerShell run;
 	 * 3. a `prepared` refusal whose staged file is gone was moved (only the
 	 *    move removes it), so a crash anywhere neither loses nor repeats one;
-	 * 4. once a chunk is sent and read, the record moves past it (`after`) and
-	 *    the next look takes the next chunk, names after it only, so none is
-	 *    taken twice; a chunk with fewer than REFUSALS_CHUNK names is the
-	 *    last, so once its refusals are sent and read the inbox set aside is
-	 *    marked `refused`. There is no fixed count to run out of: a name an
+	 * 4. a refusal in the outbox is answered: the desktop reads it in place, so
+	 *    it stays there its 10 minutes (kept from the count, and at close) and
+	 *    is never taken back or sent again; its slot frees once it leaves;
+	 * 5. once a chunk is sent and none of it is left in the outbox, the record
+	 *    moves past it (`after`) and the next look takes the next chunk, names
+	 *    after it only, so none is taken twice; a chunk with fewer than
+	 *    REFUSALS_CHUNK names is the last, so once its refusals are sent the
+	 *    inbox set aside is marked `refused`. There is no fixed count to run out of: a name an
 	 *    untrusted writer adds before the folder is private can only add
 	 *    refusals or fall past `end`, never displace an original one.
 	 * Anything left is tried again on a timer (soon while a look goes on, later
@@ -1307,16 +1275,12 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 		let progress = false;
 		try {
 			const runner = aclRunner();
+			// Refusals whose 10 minutes passed leave with the age prune, and free their slots.
+			try { checkBox(outbox); prune(); } catch { /* the move checks the outbox again */ }
 			const answers = outboxAnswers();
-			unreadRefusals.clear();
-			for (const id of setAsideIds(inbox, "refusals")) {
-				if (held.has(id)) continue;
-				try {
-					const file = join(`${inbox}.refusals-${id}`, REFUSALS_FILE);
-					if (exists(file)) for (const name of unreadOf(readRecord(file), answers)) unreadRefusals.add(`${name}.json`);
-				} catch { /* read again next time */ }
-			}
-			let room = REFUSAL_SLOTS - answers.size;
+			// The refusals in the outbox, from the outbox itself (whatever record sent them).
+			const inOutbox = new Set([...answers].filter((name) => isRefusal(join(outbox, name))));
+			let room = REFUSAL_SLOTS - inOutbox.size;
 			let budget = REFUSAL_SCAN_ENTRIES;
 			/** Goes on with the look for `id`; answers it once through, closed. */
 			const look = (id: string, open: () => NameScan): NameScan | undefined => {
@@ -1367,8 +1331,8 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 					const chunkSent = () => { const all = new Set(refusals.sent); return refusals.names.every((name) => all.has(name)); };
 					// `final` is set by the look: once the whole range after `after` fit in one chunk.
 					if (chunkSent() && !refusals.final) {
-						// The next chunk, once none of this one's refusals waits in the outbox (each stays in the record until read).
-						if (refusals.sent.some((name) => unreadRefusals.has(`${name}.json`))) { left = true; continue; }
+						// The next chunk, once none of this one's refusals is left in the outbox.
+						if (refusals.sent.some((name) => inOutbox.has(`${name}.json`))) { left = true; continue; }
 						if (refusals.names.length > 0) {
 							// Move past this chunk. `final: false` with an empty `names` marks the next look as
 							// pending, so a crash here resumes the look instead of mistaking the empty chunk for the end.
@@ -1398,14 +1362,16 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 					const toMove = [...waiting, ...fresh];
 					refusals = { ...refusals, prepared: toMove, sent: [...refusals.sent, ...moved] };
 					if (moved.length > 0 || fresh.length > 0) { writeRefusals(file, refusals); progress = true; }
-					// Only to a name free in the outbox: one taken waits for the desktop to read it, with no PowerShell run.
-					// The move itself still never replaces a file that appears meanwhile.
-					const free = toMove.filter((name) => !exists(join(outbox, `${name}.json`)));
+					// Only to a name free in the outbox: one taken waits for that answer to leave, with no PowerShell run.
+					// The move itself still never replaces a file that appears meanwhile. The staged file's time is set
+					// first (in this session's own folder; the move keeps it), so its 10 minutes start in the outbox.
+					const touched = (name: string) => { try { const at = new Date(); fs.utimesSync(staged(name), at, at); return true; } catch { return false; } };
+					const free = toMove.filter((name) => !exists(join(outbox, `${name}.json`)) && touched(name));
 					if (free.length > 0) {
 						checkBox(outbox);
 						const results = moveWithoutReplacing(free.map((name) => ({ from: staged(name), to: join(outbox, `${name}.json`) })), runner);
 						const done = free.filter((_name, index) => results[index] === "moved");
-						for (const name of done) unreadRefusals.add(`${name}.json`);
+						for (const name of done) inOutbox.add(`${name}.json`);
 						refusals = { ...refusals, prepared: toMove.filter((name) => !done.includes(name)), sent: [...refusals.sent, ...done] };
 						if (done.length > 0) { writeRefusals(file, refusals); progress = true; }
 					}
@@ -1525,13 +1491,14 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 			stopRefusals();
 			try { unwatch?.(); } catch { /* owner teardown */ }
 			if (!started) return;
-			// A box replaced since start is not this session's to clear.
-			// Refusals not read yet are taken back first; if any cannot be, the outbox is kept as it is.
-			const outboxClear = takeBackRefusals();
+			// A box replaced since start is not this session's to clear. The desktop reads answers in place, so
+			// each refusal still in its 10 minutes stays where it reads it (never taken back or sent again; the
+			// orphan sweep keeps it as long), and with it the outbox.
+			const now = Date.now();
+			const keep = process.platform === "win32" ? (path: string) => path.endsWith(".json") && isRefusal(path, now) : undefined;
 			for (const box of [inbox, outbox]) {
-				if (box === outbox && !outboxClear) continue;
 				try { checkBox(box); } catch { continue; }
-				clearDirectory(box);
+				clearDirectory(box, 0, box === outbox ? keep : undefined);
 			}
 		},
 	};
