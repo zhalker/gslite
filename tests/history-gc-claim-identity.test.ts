@@ -49,7 +49,7 @@ function asideOf(file: string): string {
   return `${file}.carry-sweep-${process.pid}-99-${Date.now()}-1.jsonl`;
 }
 
-type Hookable = "renameSync" | "openSync" | "rmSync";
+type Hookable = "renameSync" | "openSync" | "rmSync" | "statSync" | "appendFileSync";
 
 /** Replace `fs[name]` for the duration of `run`. */
 function patched<K extends Hookable>(
@@ -167,6 +167,94 @@ test("a claim name that reaches a file GC never read is not removed", { skip: WI
   assert.equal(result!.compacted, true);
   assert.deepEqual(projectPrompts(root), ["UNREAD-PROMPT", "a-0", "a-1", "b-0"]);
   assert.deepEqual(fs.readFileSync(swapped!, "utf8"), line("UNREAD-PROMPT"));
+});
+
+/**
+ * Right as GC checks a claim's name, after its last carry: a sweep replaces
+ * the name with its rewrite (`REPLACEMENT`), a writer still holding the
+ * claimed file appends `LATE-PROMPT` to it, and the sweep's aside is then
+ * removed, so only GC's descriptor still reaches those bytes (as on POSIX
+ * once a rename replaces the name). Returns the claim name once replaced.
+ */
+function replaceClaimWithLateAppend(root: string, run: () => void): string | null {
+  let replaced: string | null = null;
+  patched(
+    "statSync",
+    (real) =>
+      ((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+        if (replaced === null && isClaim(p) && path.basename(String(p)).startsWith("a.jsonl.")) {
+          replaced = String(p);
+          const aside = asideOf(replaced);
+          fs.renameSync(replaced, aside);
+          fs.writeFileSync(replaced, line("REPLACEMENT"), { flag: "wx" });
+          fs.appendFileSync(aside, line("LATE-PROMPT"));
+          fs.unlinkSync(aside);
+        }
+        return real(p, opts);
+      }) as typeof fs.statSync,
+    run,
+  );
+  return replaced;
+}
+
+// The claim name is never written or removed once it reaches another file,
+// but bytes only GC's descriptor still reaches must not vanish with it.
+test("late bytes behind a replaced claim name reach the compact file", (t) => {
+  const root = makeRoot(t);
+  storeFile(root, "a.jsonl", ["a-0", "a-1"], 1000);
+  storeFile(root, "b.jsonl", ["b-0"], 2000);
+  let result;
+  const replaced = replaceClaimWithLateAppend(root, () => {
+    result = gcProjectDir(root, PROJECT, GC);
+  });
+  assert.ok(replaced !== null, "GC must check the claim's name");
+  assert.deepEqual(result, { compacted: true, merged: 2 });
+  assert.deepEqual(projectPrompts(root), ["LATE-PROMPT", "REPLACEMENT", "a-0", "a-1", "b-0"]);
+  assert.equal(fs.readFileSync(replaced!, "utf8"), line("REPLACEMENT"));
+  const names = fs.readdirSync(storeDir(root)).sort();
+  assert.equal(names.length, 2, `only the compact file and the replacement remain: ${names}`);
+  const compact = names.find((n) => /^compact-\d+-\d+\.jsonl$/.test(n));
+  assert.ok(compact, `the compact file must land: ${names}`);
+  assert.equal(
+    fs.readFileSync(path.join(storeDir(root), compact), "utf8"),
+    ["a-0", "a-1", "b-0", "LATE-PROMPT"].map(line).join(""),
+  );
+});
+
+// If the compact file refuses that append, a fresh recovery file keeps the
+// bytes; the replacement under the claim name still stays untouched.
+test("late bytes behind a replaced claim name survive a failed compact append", (t) => {
+  const root = makeRoot(t);
+  storeFile(root, "a.jsonl", ["a-0", "a-1"], 1000);
+  storeFile(root, "b.jsonl", ["b-0"], 2000);
+  let refused = 0;
+  let result;
+  const replaced = replaceClaimWithLateAppend(root, () => {
+    patched(
+      "appendFileSync",
+      (real) =>
+        ((p: fs.PathOrFileDescriptor, data: string | Uint8Array, opts?: fs.WriteFileOptions) => {
+          if (path.basename(String(p)).startsWith("compact-")) {
+            refused += 1;
+            throw Object.assign(new Error(`ENOSPC: no space left on device, write '${p}'`), { code: "ENOSPC" });
+          }
+          return real(p, data, opts);
+        }) as typeof fs.appendFileSync,
+      () => {
+        result = gcProjectDir(root, PROJECT, GC);
+      },
+    );
+  });
+  assert.ok(replaced !== null, "GC must check the claim's name");
+  assert.equal(refused, 1, "only the orphaned carry appends to the compact file");
+  assert.deepEqual(result, { compacted: true, merged: 2 });
+  assert.deepEqual(projectPrompts(root), ["LATE-PROMPT", "REPLACEMENT", "a-0", "a-1", "b-0"]);
+  assert.equal(fs.readFileSync(replaced!, "utf8"), line("REPLACEMENT"));
+  const names = fs.readdirSync(storeDir(root)).sort();
+  assert.equal(names.length, 3, `compact, replacement and one recovery file remain: ${names}`);
+  const recovery = names.find((n) => n.startsWith(`${path.basename(replaced!)}.carry-`));
+  assert.ok(recovery, `a recovery file must hold the late bytes: ${names}`);
+  assert.equal(fs.readFileSync(path.join(storeDir(root), recovery), "utf8"), line("LATE-PROMPT"));
 });
 
 // A claim another sweeper moves away before GC reads it belongs to that

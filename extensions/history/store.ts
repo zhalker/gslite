@@ -1376,7 +1376,11 @@ function namesDescriptor(name: string, fd: number): boolean {
  * claim after its read are appended to the compact file BEFORE the claim
  * is removed — if that fails, the claim stays with every byte. After the
  * removal the descriptor is drained once more for a write that landed in
- * between (written back under the claim name if its append fails).
+ * between (written back under the claim name if its append fails). A claim
+ * whose name no longer reaches its descriptor's file is never written or
+ * removed, but its descriptor may hold the only copy of bytes written after
+ * the last carry (the replaced file is gone on POSIX): they are carried out
+ * before the descriptor closes (carryOrphaned).
  */
 function compactFiles(
   dir: string,
@@ -1413,9 +1417,22 @@ function compactFiles(
   for (const c of claimed) {
     try {
       carryCompleteLines(c, compact, hidden);
-      if (!namesDescriptor(c.claim, c.fd)) {
-        throw new Error(`history gc: ${c.claim} no longer names the merged file`);
-      }
+    } catch {
+      // the claim keeps every byte; it is merged again by a later GC
+      fs.closeSync(c.fd);
+      continue;
+    }
+    let owned = false;
+    try {
+      owned = namesDescriptor(c.claim, c.fd);
+    } catch {
+      // a name gone or unprovable is not this claim's to remove
+    }
+    if (!owned) {
+      carryOrphaned(c, compact, hidden);
+      continue;
+    }
+    try {
       fs.rmSync(c.claim);
     } catch {
       // the claim keeps every byte; it is merged again by a later GC
@@ -1425,6 +1442,44 @@ function compactFiles(
     carryOver(c, compact, hidden);
   }
   return { compacted: true, merged: claimed.length };
+}
+
+/**
+ * Keep the bytes past a claim's cursor when its name no longer reaches the
+ * file its descriptor reads: a sweep may have replaced the name, unlinking
+ * that file, while a writer still appends to it through an older
+ * descriptor. They go to the compact file or, if that append fails, to a
+ * fresh recovery store file; the claim name itself now holds another file
+ * and is never written. A torn last line is completed so the copy stays
+ * parseable. Bytes still in a file that lives on elsewhere are duplicates
+ * that drains dedupe by identity. Never throws; always closes the
+ * descriptor.
+ */
+function carryOrphaned(
+  c: ClaimedFile,
+  compact: string,
+  hidden: ReadonlySet<string>,
+): void {
+  try {
+    const late = readFrom(c.fd, c.consumed);
+    if (late.length === 0) return;
+    const text = late.toString("utf8");
+    const kept = keepVisibleLines(text.endsWith("\n") ? text : `${text}\n`, hidden);
+    if (kept.length === 0) return;
+    try {
+      fs.appendFileSync(compact, kept);
+    } catch {
+      trimTornTail(compact);
+      fs.writeFileSync(`${c.claim}.carry-${process.pid}-${Date.now()}.jsonl`, kept, {
+        flag: "wx",
+        mode: 0o600,
+      });
+    }
+  } catch {
+    // nothing else can hold these bytes; no free name could be written
+  } finally {
+    fs.closeSync(c.fd);
+  }
 }
 
 /**

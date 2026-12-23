@@ -283,40 +283,6 @@ function sealFile(file: string): () => void {
   });
 }
 
-/**
- * chmod 0o555 `dir` (POSIX) or, on Windows, deny what a read-only directory
- * denies: creating, renaming, linking or removing an entry directly inside
- * it. Opening or writing an existing entry and creating `dir` itself (it
- * already exists) stay allowed, as on POSIX.
- */
-function sealDirectory(dir: string): () => void {
-  if (process.platform !== "win32") {
-    fs.chmodSync(dir, 0o555);
-    return () => fs.chmodSync(dir, 0o755);
-  }
-  const sealed = pathKey(dir);
-  const inDir = (p: unknown) =>
-    typeof p === "string" && pathKey(path.dirname(path.resolve(p))) === sealed;
-  const creates = (p: unknown) => inDir(p) && !fs.existsSync(p as string);
-  const createFlag = (flags: unknown) =>
-    typeof flags === "number"
-      ? (flags & fs.constants.O_CREAT) !== 0
-      : typeof flags === "string" && /[wax]/.test(flags);
-  return injectDenials({
-    mkdirSync: ([p]) => (creates(p) ? "mkdir" : null),
-    openSync: ([p, flags]) => (creates(p) && createFlag(flags) ? "open" : null),
-    writeFileSync: ([p]) => (creates(p) ? "open" : null),
-    appendFileSync: ([p]) => (creates(p) ? "open" : null),
-    copyFileSync: ([, to]) => (creates(to) ? "copyfile" : null),
-    linkSync: ([, to]) => (inDir(to) ? "link" : null),
-    symlinkSync: ([, to]) => (inDir(to) ? "symlink" : null),
-    renameSync: ([from, to]) => (inDir(from) || inDir(to) ? "rename" : null),
-    unlinkSync: ([p]) => (inDir(p) ? "unlink" : null),
-    rmdirSync: ([p]) => (inDir(p) ? "rmdir" : null),
-    rmSync: ([p]) => (inDir(p) ? "rm" : null),
-  });
-}
-
 // node:test has no test.skipIf (Bun-ism): root skips via the options
 // object — chmod 000 is invisible to the superuser.
 const sealedLegacyTest = (name: string, fn: () => void) =>
@@ -326,15 +292,12 @@ const sealedLegacyTest = (name: string, fn: () => void) =>
     fn,
   );
 
-// chmod-based failure injection is also invisible to the superuser.
-const seedFailureTest = (name: string, fn: () => void) =>
-  test(
-    name,
-    { skip: process.getuid?.() === 0 ? "requires non-root" : false },
-    fn,
-  );
-
-seedFailureTest(
+// The seed's staging write is denied (EACCES, as a full or read-only store
+// would refuse it) only once the migration lock is held, so the failure lands
+// AFTER the lock is taken and the sources are read but BEFORE any rename.
+// Injected at the fs export store.ts resolves at call time, on every
+// platform and for every user; the lock itself is created and removed for real.
+test(
   "a failed seed write leaves legacy sources untouched for retry",
   () => {
     const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "migrate-fail-"));
@@ -346,17 +309,25 @@ seedFailureTest(
     );
     const v1Bytes = fs.readFileSync(v1);
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "migrate-fail-root-"));
-    // A read-only store root makes the seed write fail AFTER the sources
-    // have been read but BEFORE any rename.
-    const unseal = sealDirectory(root);
+    const seed = globalSeedPath(root);
+    const lock = `${seed}.migration-lock`;
+    const staging = (p: unknown) =>
+      typeof p === "string" &&
+      pathKey(path.dirname(path.resolve(p))) === pathKey(root) &&
+      path.basename(p).startsWith(`${path.basename(seed)}.tmp-`);
+    const lockHeldAtDenial: boolean[] = [];
+    const unseal = injectDenials({
+      writeFileSync: ([p]) => {
+        if (!staging(p)) return null;
+        lockHeldAtDenial.push(fs.existsSync(lock) && fs.statSync(lock).isDirectory());
+        return "open";
+      },
+    });
     try {
-      // Precondition on every platform: the root really refuses new entries,
-      // so the failure below cannot pass vacuously.
-      assert.throws(
-        () => fs.writeFileSync(path.join(root, "probe"), ""),
-        { code: "EACCES" },
-      );
       assert.throws(() => migrateLegacyStores(root, agentDir), { code: "EACCES" });
+      // The failure cannot pass vacuously: exactly the staging write was
+      // denied, and only while this migration held its lock.
+      assert.deepEqual(lockHeldAtDenial, [true]);
       // The source was NOT renamed: the retry path is intact.
       assert.equal(fs.existsSync(v1), true);
       assert.equal(fs.existsSync(`${v1}.imported`), false);

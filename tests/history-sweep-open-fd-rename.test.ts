@@ -278,6 +278,8 @@ test("a file recreated after another sweeper moved the original is never replace
 
 // Verifier finding 2: a sweep killed while writing must not leave a partial
 // line on a live name, where the owner's next append would merge into it.
+// The kill must land on a real write of the rewrite (a store file or the
+// sweep's `<file>.tmp-<pid>-<ts>` staging file): exit 9 proves it did.
 test("a sweep killed mid-write never costs the owner's next line", (t) => {
   const root = makeRoot(t);
   const state = openSessionWriter(root, PROJECT, "owner");
@@ -302,9 +304,10 @@ test("a sweep killed mid-write never costs the owner's next line", (t) => {
       }
       return realWrite(fd, data, ...rest);
     };
+    const rewriteTarget = (p) => /\\.jsonl(\\.tmp-\\d+-\\d+)?$/.test(String(p));
     fs.writeFileSync = (p, data, options) => {
       const text = String(data);
-      if (String(p).endsWith(".jsonl") && text.includes("keeper")) {
+      if (rewriteTarget(p) && text.includes("keeper")) {
         realWriteFile(p, text.slice(0, Math.floor(text.length / 2)), options);
         kill();
       }
@@ -321,7 +324,7 @@ test("a sweep killed mid-write never costs the owner's next line", (t) => {
       timeout: 20_000,
     },
   );
-  assert.ok(run.status === 0 || run.status === 9, `child failed: ${run.status} ${run.stderr}`);
+  assert.equal(run.status, 9, `the rewrite must be killed mid-write: ${run.status} ${run.stderr}`);
   appendSessionCapture(state, "after");
   const prompts = projectPrompts(root);
   assert.ok(prompts.includes("keeper"), "a kept line was lost");
