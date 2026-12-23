@@ -51,6 +51,17 @@ const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { s
 appendFileSync($DIR + "/pids", process.pid + " " + child.pid + "\\n");
 setTimeout(() => {}, 30000);`;
 const recordedPids = (dir: string) => readFileSync(join(dir, "pids"), "utf8").trim().split(/\s+/).map(Number);
+// Creates $DIR/release once the runner has judged the probe alive at the end of window `count`, so a probe that
+// waits for it spans at least that many windows whatever the host load (each Windows CPU sample is a PowerShell
+// process that can take longer than a whole window).
+function releaseAfterAliveWindow(child: ReturnType<typeof spawn>, count: number, dir: string) {
+	const alive = new RegExp(`^\\[probe-runner\\] window ${count} \\(attempt 1,.*: alive`, "m");
+	let stderr = "", released = false;
+	child.stderr?.on("data", chunk => {
+		stderr += chunk;
+		if (!released && alive.test(stderr)) { released = true; writeFileSync(join(dir, "release"), ""); }
+	});
+}
 
 test("a fast command finishes in one attempt with its output passed through unchanged", async t => {
 	const { command } = probe(t, `process.stdout.write("ok-output");`);
@@ -71,8 +82,12 @@ test("a failing command returns its own exit code", async t => {
 });
 
 test("a command that keeps printing past its window stays alive and is not restarted", async t => {
-	const { command } = probe(t, `let n = 0; const timer = setInterval(() => { console.log("tick " + ++n); if (n === 10) clearInterval(timer); }, 300);`);
-	const run = await start(["--window", "1", "--budget", "6"], command).done;
+	// It prints at least 10 ticks and keeps printing until the runner has judged it alive in two windows.
+	const { dir, command } = probe(t, `import { existsSync } from "node:fs";
+let n = 0; const timer = setInterval(() => { console.log("tick " + ++n); if (n >= 10 && existsSync($DIR + "/release")) clearInterval(timer); }, 300);`);
+	const { child, done } = start(["--window", "1", "--budget", "60"], command);
+	releaseAfterAliveWindow(child, 2, dir);
+	const run = await done;
 	assert.equal(run.code, 0, run.stderr);
 	assert.equal(run.receipt?.finished, true);
 	assert.equal(run.receipt?.attempts, 1);
@@ -80,17 +95,27 @@ test("a command that keeps printing past its window stays alive and is not resta
 	assert.ok((run.receipt?.windows as number) >= 2, `windows: ${run.receipt?.windows}`);
 	assert.ok(run.stdout.startsWith(Array.from({ length: 10 }, (_, i) => `tick ${i + 1}\n`).join("")));
 	assert.match(run.stderr, /^\[probe-runner\] window 1 .*alive/m);
+	assert.match(run.stderr, /^\[probe-runner\] window 2 .*: alive \(output \+[1-9]\d* bytes/m);
+	assert.doesNotMatch(run.stderr, /stuck/);
 });
 
 test("a silent CPU-busy command stays alive through CPU progress", async t => {
-	const { command } = probe(t, `const end = Date.now() + 2500; while (Date.now() < end);`);
-	const run = await start(["--window", "1", "--budget", "6"], command).done;
+	// Silent: it spins for at least 2.5s and keeps spinning until the runner has judged it alive in two windows.
+	const { dir, command } = probe(t, `import { existsSync } from "node:fs";
+const release = $DIR + "/release", end = Date.now() + 2500;
+while (Date.now() < end || !existsSync(release)) for (const stop = Date.now() + 50; Date.now() < stop;);`);
+	const { child, done } = start(["--window", "1", "--budget", "60"], command);
+	releaseAfterAliveWindow(child, 2, dir);
+	const run = await done;
 	if (run.receipt?.cpuSignal === "unavailable") return t.skip("process-tree CPU time is unavailable on this host");
 	assert.equal(run.code, 0, run.stderr);
 	assert.equal(run.receipt?.cpuSignal, "ok");
 	assert.equal(run.receipt?.finished, true);
+	assert.equal(run.receipt?.attempts, 1);
 	assert.equal(run.receipt?.restarts, 0);
 	assert.ok((run.receipt?.windows as number) >= 2, `windows: ${run.receipt?.windows}`);
+	for (const window of [1, 2]) assert.match(run.stderr, new RegExp(`^\\[probe-runner\\] window ${window} .*: alive \\(output \\+0 bytes, cpu \\+`, "m"), `window ${window}`);
+	assert.doesNotMatch(run.stderr, /stuck/);
 });
 
 test("a silent stuck command is killed, restarted once, then stopped as stuck with no surviving process", async t => {
@@ -185,7 +210,14 @@ test("S23: with --scratch the probe starts with only the runner-built clean envi
 		// Git Bash adds its own variables and PATH entries, so Windows checks the required ones by name.
 		for (const name of ["TMP", "TEMP"]) assert.equal(samePath(env[name]), samePath(join(scratch, "tmp")), name);
 		assert.equal(samePath(env.USERPROFILE), samePath(join(scratch, "home")));
-		for (const name of WINDOWS_ROOTS) if (process.env[name] !== undefined) assert.equal(env[name], process.env[name], name);
+		// Windows variable names are case-insensitive and Git Bash rewrites some of them (SystemRoot reaches the
+		// probe as SYSTEMROOT), so the name is matched without case; the forwarded value must stay exact.
+		for (const name of WINDOWS_ROOTS) {
+			if (process.env[name] === undefined) continue;
+			const values = Object.entries(env).filter(([key]) => key.toUpperCase() === name.toUpperCase()).map(([, value]) => value);
+			assert.ok(values.length > 0, `${name} reaches the probe`);
+			for (const value of values) assert.equal(value, process.env[name], name);
+		}
 		assert.ok(env.PATH, "PATH");
 		return;
 	}
@@ -200,15 +232,18 @@ test("S24: toolchain locations under the real home reach the probe; unset ones w
 	const { command } = probe(t, printEnv);
 	const parent: NodeJS.ProcessEnv = { ...parentWithSecret, HOME: home, USERPROFILE: home };
 	for (const name of TOOLCHAIN_LOCATIONS) delete parent[name];
-	parent.JAVA_HOME = "/opt/jdk";
-	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch, "--env", "CARGO_HOME=/override"], command, parent).done;
+	// Git Bash rewrites POSIX-looking values (/opt/jdk becomes C:/Program Files/Git/opt/jdk) on its way to a
+	// native probe, so Windows uses native paths that both the runner and the shell must pass through verbatim.
+	const javaHome = win32 ? "C:\\opt\\jdk" : "/opt/jdk", cargoOverride = win32 ? "C:\\override" : "/override";
+	parent.JAVA_HOME = javaHome;
+	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch, "--env", `CARGO_HOME=${cargoOverride}`], command, parent).done;
 	assert.equal(run.code, 0, run.stderr);
 	const env = JSON.parse(run.stdout.split("\n")[0]) as Record<string, string>;
 	assert.equal(samePath(env.HOME), samePath(join(scratch, "home")), "HOME stays in the scratch");
 	assert.equal(samePath(env.RUSTUP_HOME), samePath(join(home, ".rustup")));
 	assert.equal(samePath(env.GOPATH), samePath(join(home, "go")));
-	assert.equal(env.JAVA_HOME, "/opt/jdk", "a location the runner has set is forwarded as is");
-	assert.equal(env.CARGO_HOME, "/override", "--env still wins");
+	assert.equal(env.JAVA_HOME, javaHome, "a location the runner has set is forwarded as is");
+	assert.equal(env.CARGO_HOME, cargoOverride, "--env still wins");
 	assert.equal(env.GRADLE_USER_HOME, undefined, "no directory, nothing forwarded");
 	assert.equal(env.PYENV_ROOT, undefined);
 	assert.equal(env.SECRET_X, undefined);

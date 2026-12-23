@@ -587,7 +587,10 @@ const nestedWorktree = (t: any) => {
 	};
 	return { ...l, prepare };
 };
-const nodeIn = (dir: string, code: string) => spawnSync(process.execPath, ["-e", code], { cwd: dir, encoding: "utf8" });
+// `node --test` sets FORCE_COLOR=1 for test files when its reporter writes to a color terminal; inherited, it makes this
+// probe's console.log print numbers as ANSI-colored inspect output. Drop only that inherited variable from the probe child.
+const { FORCE_COLOR: _inheritedForceColor, ...probeEnv } = process.env;
+const nodeIn = (dir: string, code: string) => spawnSync(process.execPath, ["-e", code], { cwd: dir, env: probeEnv, encoding: "utf8" });
 
 test("S24: a linked worktree without node_modules links the main worktree's into work and baseline; neither worktree changes", t => {
 	const l = nestedWorktree(t), before = l.snapshot();

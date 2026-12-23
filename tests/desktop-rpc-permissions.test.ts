@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
@@ -9,8 +10,38 @@ import { DESKTOP_RPC_SCHEMA, DESKTOP_RPC_WIDGET } from "../lib/desktop-rpc.ts";
 import { PERMISSION_MODE_SCHEMA, permissionModePolicyFile, writePermissionModePolicy } from "../lib/permission-mode-policy.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { registerYoloSessionPolicy } from "../lib/yolo-session-policy.ts";
+import { validatePrivateWindowsDacl, validatePrivateWindowsOwner } from "../lib/review-candidate-view-owner.ts";
 
 type WidgetCall = { key: string; lines: string[] };
+
+// Windows has no POSIX mode bits (Node reports 0o666 for any writable file), so the
+// privacy proof there is the DACL. The policy writer sets no DACL itself: the file only
+// inherits the config home's DACL. The test gives its own temp home an owner-only
+// protected DACL and proves the persisted default keeps exactly that, with no explicit
+// or broader ACE. It does not prove privacy under a broader real config home.
+function windowsAcl(path: string): { user: string; localAdministrator: string; owner: string; dacl: string } {
+	const system32 = realpathSync.native("\\\\?\\GLOBALROOT\\SystemRoot\\System32");
+	const script = "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$p=$env:GENTLE_TEST_ACL_PATH;$s=[System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access;$a=if([System.IO.Directory]::Exists($p)){[System.IO.Directory]::GetAccessControl($p,$s)}else{[System.IO.File]::GetAccessControl($p,$s)};@{user=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;localAdministrator=(New-Object System.Security.AccessControl.RawSecurityDescriptor 'D:(A;;FA;;;LA)').DiscretionaryAcl[0].SecurityIdentifier.Value;owner=$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;dacl=$a.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)}|ConvertTo-Json -Compress";
+	return JSON.parse(execFileSync(join(system32, "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: { ...process.env, SystemRoot: dirname(system32), GENTLE_TEST_ACL_PATH: path } }));
+}
+
+function privateWindowsHome(home: string): void {
+	const system32 = realpathSync.native("\\\\?\\GLOBALROOT\\SystemRoot\\System32");
+	execFileSync(join(system32, "icacls.exe"), [home, "/inheritance:r", "/grant:r", `*${windowsAcl(home).user}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"], { timeout: 30_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+	const acl = windowsAcl(home);
+	validatePrivateWindowsOwner(acl.owner, acl.user);
+	validatePrivateWindowsDacl(acl.dacl, acl.user, true, acl.localAdministrator);
+}
+
+function assertPrivatePolicyFile(path: string): void {
+	if (process.platform !== "win32") {
+		assert.equal(statSync(path).mode & 0o777, 0o600);
+		return;
+	}
+	const acl = windowsAcl(path);
+	validatePrivateWindowsOwner(acl.owner, acl.user);
+	validatePrivateWindowsDacl(acl.dacl, acl.user, false, acl.localAdministrator);
+}
 
 function isolatedEnvironment(t: test.TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "gentle-desktop-permissions-"));
@@ -195,6 +226,7 @@ test("set_permission_mode applies every mode immediately with one ordered event"
 
 test("set_permission_mode persists the default only when explicitly requested", async (t) => {
 	const app = desktopHost(t);
+	if (process.platform === "win32") privateWindowsHome(app.home);
 	app.start();
 	await app.invoke("set_permission_mode", { mode: "yolo" });
 	assert.equal(existsSync(app.policyFile), false);
@@ -202,7 +234,7 @@ test("set_permission_mode persists the default only when explicitly requested", 
 
 	await app.invoke("set_permission_mode", { mode: "auto", persist: true });
 	assert.equal(readFileSync(app.policyFile, "utf8"), `${JSON.stringify({ schema: PERMISSION_MODE_SCHEMA, mode: "auto" })}\n`);
-	assert.equal(statSync(app.policyFile).mode & 0o777, 0o600);
+	assertPrivatePolicyFile(app.policyFile);
 	assert.deepEqual(app.lines().at(-2).data, { mode: "auto", default_mode: "auto", persisted: true, changed: true });
 	assert.deepEqual(app.lines().at(-1).data, {
 		mode: "auto",

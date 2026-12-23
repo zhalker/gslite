@@ -1057,7 +1057,10 @@ test("Windows bootstrap startup control", { skip: process.platform !== "win32", 
 	if (result.stderr !== "") assert.fail("Windows bootstrap startup control emitted unexpected diagnostics");
 });
 
-test("Windows-native bootstrap pins ancestors, creates exact private boundaries, and remains partial", { skip: process.platform !== "win32", timeout: 20_000 }, async (t) => {
+// Fourteen sequential Windows PowerShell launches (ten ACL baseline captures and
+// comparisons, two measures, two helper runs) took 17.8-18.8s isolated on
+// Windows 11, so 20s left no headroom; 60s matches the longest native sibling.
+test("Windows-native bootstrap pins ancestors, creates exact private boundaries, and remains partial", { skip: process.platform !== "win32", timeout: 60_000 }, async (t) => {
 	const diagnostics: BootstrapDiagnosticContext = t;
 	const root = await mkdtemp(join(os.tmpdir(), "gentle-pi-bootstrap-"));
 	const agentHome = join(root, "profile", "agent");
