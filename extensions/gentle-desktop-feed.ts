@@ -556,6 +556,12 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 				now,
 				timers,
 				watch: options.actionWatch ?? watchDesktopActionInbox,
+				// Windows: actions left before the inbox was private are answered unsafe_file; when
+				// their record cannot be trusted that stops, and the person is told where and what to do.
+				onRefusalDiagnostic: (diagnostic) => {
+					if (!current(session)) return;
+					try { session.ctx.ui?.notify?.(diagnostic.message, "warning"); } catch { /* the UI is gone */ }
+				},
 				owners: {
 					setPermissionMode: (mode) => session.permissionBridge.handle("set_permission_mode", { mode }),
 					cancelJob: (id) => session.jobsBridge.handle("cancel_job", { id }),

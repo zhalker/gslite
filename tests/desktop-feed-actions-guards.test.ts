@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createDesktopFeedExtension, type DesktopFeedOptions } from "../extensions/gentle-desktop-feed.ts";
@@ -13,6 +13,7 @@ import {
 	DESKTOP_ACTION_SCHEMA,
 	desktopActionInboxDir,
 	desktopActionOutboxDir,
+	privateWindowsDirectories,
 	providerDecisionIn,
 	questionShape,
 	sweepDesktopActionOrphans,
@@ -521,8 +522,39 @@ test("S5: relayed consent and maintenance authorization are recognised from the 
 
 // ---- Verifier regressions (350f066c6 re-verify) ----
 
+/** The session's five private folders, parents first (as the inbox makes them private). */
+const sessionBoxes = (h: { inbox: string; outbox: string }) => {
+	const desktop = dirname(dirname(h.inbox));
+	return [desktop, join(desktop, "inbox"), join(desktop, "outbox"), h.inbox, h.outbox];
+};
+const UNPRIVATE = { code: "unsafe_file", message: "Refused an action file left in the inbox before it was private" };
+
+/**
+ * An escalation file dropped before session_start into an inbox that is
+ * already private. On Windows a folder made with mkdir inherits its parent's
+ * DACL, so the folders are made private first, as an earlier session would
+ * have left them; POSIX folders are private by their 0o700 mode.
+ */
 test("S2: an escalation file present before session_start is refused with zero owner calls", async (t) => {
 	const h = sessionHarness(t);
+	mkdirSync(h.inbox, { recursive: true, mode: 0o700 });
+	mkdirSync(h.outbox, { recursive: true, mode: 0o700 });
+	if (process.platform === "win32") privateWindowsDirectories(sessionBoxes(h));
+	writeFileSync(join(h.inbox, "early.json"), actionText("early", "set_permission_mode", { mode: "super-yolo" }), { mode: 0o600 });
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	await h.start();
+	await h.flush();
+	assert.deepEqual(h.setModes, [], "the owner is never asked");
+	assert.equal(h.snapshot().permission!.mode, "normal");
+	const result = join(h.outbox, "early.json");
+	assert.ok(existsSync(result), "the refusal is answered");
+	assert.deepEqual(JSON.parse(readFileSync(result, "utf8")).error, BUSY);
+	assert.deepEqual(h.inboxFiles(), []);
+});
+
+test("S2: on Windows an escalation file left in an inbox that was not private yet is refused unread as unsafe_file", { skip: process.platform === "win32" ? false : "only Windows folders inherit a DACL that can let others write" }, async (t) => {
+	const h = sessionHarness(t);
+	// mkdir under the scratch temp folder: the DACL is inherited, not private.
 	mkdirSync(h.inbox, { recursive: true, mode: 0o700 });
 	mkdirSync(h.outbox, { recursive: true, mode: 0o700 });
 	writeFileSync(join(h.inbox, "early.json"), actionText("early", "set_permission_mode", { mode: "super-yolo" }), { mode: 0o600 });
@@ -533,7 +565,10 @@ test("S2: an escalation file present before session_start is refused with zero o
 	assert.equal(h.snapshot().permission!.mode, "normal");
 	const result = join(h.outbox, "early.json");
 	assert.ok(existsSync(result), "the refusal is answered");
-	assert.deepEqual(JSON.parse(readFileSync(result, "utf8")).error, BUSY);
+	const answer = JSON.parse(readFileSync(result, "utf8"));
+	assert.deepEqual(answer.error, UNPRIVATE);
+	assert.equal(answer.ok, false);
+	assert.equal(answer.kind, null, "the file was never read");
 	assert.deepEqual(h.inboxFiles(), []);
 });
 
