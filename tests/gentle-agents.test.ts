@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -5238,20 +5238,28 @@ test("a task that finishes before its launch save settles ends terminal on disk 
 	harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }] });
 	harness.children[0].emit({ type: "agent_settled" });
 	const tasksDir = historyDir(home);
+	const taskFile = join(tasksDir, `${id}.json`);
 	const pendingWrites = () => { try { return readdirSync(tasksDir).filter((name) => name.startsWith(`${id}.json.`)).length; } catch { return 1; } };
-	let stored = await loadStoredTask(tasksDir, id);
-	// A 32 MiB thread stringifies and writes slowly on Windows under load; allow the
-	// queued launch write to finish before checking that it cannot overwrite the terminal record.
-	for (let attempt = 0; attempt < 1200 && (stored?.task.status !== TASK_STATUS.COMPLETED || pendingWrites() > 0); attempt += 1) {
+	// Read only the task prefix (the record starts with `task`) so polling never holds or
+	// reads the 32 MiB thread while the queued terminal rename is landing on Windows.
+	const terminalLanded = () => {
+		let fd: number;
+		try { fd = openSync(taskFile, "r"); } catch { return false; }
+		try {
+			const buf = Buffer.alloc(4096);
+			const length = readSync(fd, buf, 0, buf.length, 0);
+			return buf.subarray(0, length).toString("utf8").includes(`"status":"${TASK_STATUS.COMPLETED}"`);
+		} catch { return false; } finally { closeSync(fd); }
+	};
+	for (let attempt = 0; attempt < 1200 && (pendingWrites() > 0 || !terminalLanded()); attempt += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 25));
-		stored = await loadStoredTask(tasksDir, id);
 	}
 	// Give any stale launch write that is still in flight time to land.
 	for (let settle = 0; settle < 8; settle += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 50));
-		assert.equal(pendingWrites(), 0);
+		assert.equal(pendingWrites(), 0, `pending history writes: ${existsSync(tasksDir) ? readdirSync(tasksDir).join(", ") : "no tasks dir"}`);
 	}
-	stored = await loadStoredTask(tasksDir, id);
+	const stored = await loadStoredTask(tasksDir, id);
 	assert.equal(stored?.task.status, TASK_STATUS.COMPLETED, "the terminal record is never overwritten by a launch write");
 	assert.equal(stored?.task.result, "done");
 });
