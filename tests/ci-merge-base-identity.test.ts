@@ -9,11 +9,17 @@ const workflow = readFileSync(process.env.CI_MERGE_BASE_IDENTITY_WORKFLOW ?? new
 const identityError = "Checkout is not the declared PR synthetic merge of base and head";
 
 function windowsPowerShell(): string | undefined {
+  const failures: string[] = [];
+  let allMissing = true;
   for (const candidate of ["pwsh", "powershell.exe"]) {
     const probe = spawnSync(candidate, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "exit 0"], { encoding: "utf8", timeout: 10_000, windowsHide: true });
     if (probe.error === undefined && probe.status === 0) return candidate;
+    const code = (probe.error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") allMissing = false;
+    failures.push(`${candidate}: ${probe.error ? `${code ?? "error"} ${probe.error.message}` : `exit ${probe.status}${probe.signal ? ` signal ${probe.signal}` : ""}${probe.stderr ? ` stderr ${probe.stderr.trim()}` : ""}`}`);
   }
-  return undefined;
+  if (allMissing) return undefined;
+  throw new Error(`PowerShell probe failed for a reason other than ENOENT: ${failures.join("; ")}`);
 }
 
 // Windows PowerShell 5.1 emits UTF-16LE on redirected stdout and Tee-Object logs; PowerShell 7 uses UTF-8.
