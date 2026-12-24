@@ -8,11 +8,36 @@ import test from "node:test";
 const workflow = readFileSync(process.env.CI_MERGE_BASE_IDENTITY_WORKFLOW ?? new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
 const identityError = "Checkout is not the declared PR synthetic merge of base and head";
 
+function windowsPowerShell(): string | undefined {
+  const failures: string[] = [];
+  let allMissing = true;
+  for (const candidate of ["pwsh", "powershell.exe"]) {
+    const probe = spawnSync(candidate, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "exit 0"], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+    if (probe.error === undefined && probe.status === 0) return candidate;
+    const code = (probe.error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") allMissing = false;
+    failures.push(`${candidate}: ${probe.error ? `${code ?? "error"} ${probe.error.message}` : `exit ${probe.status}${probe.signal ? ` signal ${probe.signal}` : ""}${probe.stderr ? ` stderr ${probe.stderr.trim()}` : ""}`}`);
+  }
+  if (allMissing) return undefined;
+  throw new Error(`PowerShell probe failed for a reason other than ENOENT: ${failures.join("; ")}`);
+}
+
+// Windows PowerShell 5.1 emits UTF-16LE on redirected stdout and Tee-Object logs; PowerShell 7 uses UTF-8.
+function decodePowerShell(data: Buffer | string | null | undefined): string {
+  if (data === null || data === undefined) return "";
+  const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.subarray(2).toString("utf16le");
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return bytes.subarray(3).toString("utf8");
+  return bytes.toString("utf8");
+}
+
 test("Windows CI executes its checkout identity regressions", () => {
   assert.match(workflow, /name: Test immutable checkout identity\r?\n\s+shell: pwsh\r?\n\s+run: node --experimental-strip-types --test tests\/ci-merge-base-identity\.test\.ts/);
 });
 
 test("CI checkout identity through native Windows PowerShell", { skip: process.platform !== "win32" }, async (t) => {
+  const powershell = windowsPowerShell();
+  if (!powershell) { t.skip("no Windows PowerShell executable is available"); return; }
   const step = workflow.indexOf("      - name: Verify merged inventory and run focused routing cases");
   const run = workflow.indexOf("        run: |", step);
   const inventory = workflow.indexOf("          $names = @(", run);
@@ -89,21 +114,21 @@ test("CI checkout identity through native Windows PowerShell", { skip: process.p
         mkdirSync(evidenceDir);
         const eventPath = join(evidenceDir, "event.json");
         writeFileSync(eventPath, JSON.stringify({ pull_request: { head: { sha: head }, base: { sha: entry.base } } }));
-        const result = spawnSync("pwsh", ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", script], {
-          cwd: repo, encoding: "utf8", timeout: 30_000,
+        const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", script], {
+          cwd: repo, timeout: 30_000,
           env: { ...cleanEnv, RUNNER_TEMP: evidenceDir, GITHUB_EVENT_PATH: eventPath, GITHUB_SHA: entry.run, ...(entry.override ? { GIT_DIR: entry.override } : {}) },
         });
         assert.equal(result.error, undefined, String(result.error));
         assert.equal(result.signal, null);
-        assert.equal(result.status, entry.status, result.stderr);
-        const stdout = result.stdout.replace(/\r\n/g, "\n");
-        const stderr = result.stderr.replace(/\r\n/g, "\n");
+        const stdout = decodePowerShell(result.stdout).replace(/\r\n/g, "\n");
+        const stderr = decodePowerShell(result.stderr).replace(/\r\n/g, "\n");
+        assert.equal(result.status, entry.status, stderr);
         const expected = entry.override
           ? "Blocked inherited Git overrides (names only): GIT_DIR\n"
           : `checkout=${entry.checkout} parents=${[entry.checkout, ...parents.get(entry.checkout)!].join(" ")} prHead=${head} prBase=${entry.base ?? ""} runMerge=${entry.run} node=${process.version} pnpm=fixture-pnpm\n`;
         assert.equal(stdout, expected);
         assert.equal(stderr, entry.status === 0 ? "" : `${entry.override ? "Inherited Git environment equivalence is unproved" : identityError}\n`);
-        assert.equal(readFileSync(join(evidenceDir, "review-routing-focused-windows.tap.log"), "utf8").replace(/\r\n/g, "\n"), expected);
+        assert.equal(decodePowerShell(readFileSync(join(evidenceDir, "review-routing-focused-windows.tap.log"))).replace(/\r\n/g, "\n"), expected);
         assert.equal(snapshot(), before, "guard must not mutate checkout data or refs");
         if (entry.override) assert.ok(!stdout.includes(entry.override) && !stderr.includes(entry.override));
       });

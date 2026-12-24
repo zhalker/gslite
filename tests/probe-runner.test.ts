@@ -254,7 +254,19 @@ test("S24: without a home the runner forwards no default toolchain location and 
 	const { command } = probe(t, printEnv);
 	const parent: NodeJS.ProcessEnv = { ...parentWithSecret };
 	for (const name of [...TOOLCHAIN_LOCATIONS, "HOME", "USERPROFILE"]) delete parent[name];
-	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch], command, parent).done;
+	// Windows process creation restores USERPROFILE from this process's environment when the
+	// child environment omits it; remove it here while spawning so the runner really has no home.
+	const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+	delete process.env.HOME;
+	delete process.env.USERPROFILE;
+	let run: Run | undefined;
+	try {
+		run = await start(["--window", "5", "--budget", "20", "--scratch", scratch], command, parent).done;
+	} finally {
+		if (saved.HOME !== undefined) process.env.HOME = saved.HOME;
+		if (saved.USERPROFILE !== undefined) process.env.USERPROFILE = saved.USERPROFILE;
+	}
+	assert.ok(run);
 	assert.equal(run.code, 0, run.stderr);
 	const env = JSON.parse(run.stdout.split("\n")[0]) as Record<string, string>;
 	for (const name of TOOLCHAIN_LOCATIONS) assert.equal(env[name], undefined, name);
