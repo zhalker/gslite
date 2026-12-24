@@ -1851,7 +1851,7 @@ test("orchestrator routes generic roles without static RDD lens routing", () => 
 test("the GSLite package manifest declares the release version", () => {
 	const packageJson = readPackageJson();
 	assert.equal(packageJson.name, "@zhalker/gslite", "the published name is the scoped GSLite package");
-	assert.equal(packageJson.version, "0.5.0", "the release manifest must be explicitly pinned to v0.5.0");
+	assert.equal(packageJson.version, "0.5.1", "the release manifest must be explicitly pinned to v0.5.1");
 	assert.equal(packageJson.scripts?.test, "node scripts/run-test-suite.mjs");
 	assert.ok(packageJson.files?.includes("assets/"));
 	assert.ok(packageJson.files?.includes("contracts/"));
