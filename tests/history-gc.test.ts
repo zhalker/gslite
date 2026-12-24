@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import util from "node:util";
 import { hidePrompt } from "../extensions/history/hide-prompts.ts";
 import {
   drainProject,
@@ -125,6 +126,52 @@ function withRmSyncPatched(
   }
 }
 
+/**
+ * Make `file` unreadable until the returned restore runs. On POSIX this is
+ * the real permission (chmod 000, invisible to the superuser, hence the
+ * skip). Windows ignores mode 000 (chmod only toggles the read-only
+ * attribute, which never denies reads), so there the same denial is
+ * injected at the fs exports store.ts resolves at call time: every
+ * path-based open of `file` fails with the EACCES a POSIX open(2) returns,
+ * while stat/readdir/rename stay real, as for a mode-000 file in a
+ * writable directory.
+ */
+function sealFile(file: string): () => void {
+  if (process.platform !== "win32") {
+    fs.chmodSync(file, 0o000);
+    return () => fs.chmodSync(file, 0o644);
+  }
+  type AnyFn = (...args: unknown[]) => unknown;
+  const target = fs as unknown as Record<string, AnyFn>;
+  const sealedKey = path.resolve(file).toLowerCase();
+  const uvEacces = [...util.getSystemErrorMap()].find(
+    ([, [name]]) => name === "EACCES",
+  )?.[0];
+  const originals = new Map<string, AnyFn>();
+  for (const name of [
+    "openSync",
+    "readFileSync",
+    "writeFileSync",
+    "appendFileSync",
+  ]) {
+    const original = target[name];
+    originals.set(name, original);
+    target[name] = (...args: unknown[]) => {
+      const p = args[0];
+      if (typeof p === "string" && path.resolve(p).toLowerCase() === sealedKey) {
+        throw Object.assign(
+          new Error(`EACCES: permission denied, open '${p}'`),
+          { errno: uvEacces, code: "EACCES", syscall: "open", path: p },
+        );
+      }
+      return original.apply(fs, args);
+    };
+  }
+  return () => {
+    for (const [name, original] of originals) target[name] = original;
+  };
+}
+
 test("under both thresholds: GC is a no-op", () => {
   const root = makeRoot();
   const dir = projectRoot(root);
@@ -230,8 +277,13 @@ test(
     writeFile(dir, "readable-old.jsonl", 5, 1000);
     const sealed = writeFile(dir, "sealed-old.jsonl", 5, 2000);
     writeFile(dir, "newest.jsonl", 5, 3000);
-    fs.chmodSync(sealed, 0o000);
+    const sealedBytes = fs.readFileSync(sealed);
+    const unseal = sealFile(sealed);
     try {
+      // Precondition on every platform: the seal really denies reads, so
+      // the GC assertions below cannot pass vacuously.
+      assert.throws(() => fs.readFileSync(sealed, "utf8"), { code: "EACCES" });
+      assert.throws(() => fs.openSync(sealed, "r"), { code: "EACCES" });
       const result = gcProjectDir(root, CWD, {
         fileThreshold: 2,
         lineThreshold: 100000,
@@ -247,13 +299,21 @@ test(
       ]);
       assert.equal(fs.existsSync(sealed), true);
       assert.equal(fs.readdirSync(dir).includes("newest.jsonl"), true);
+      // Exactly: the compact file, the kept newest, and the sealed file under
+      // its own name (never claimed/renamed); the readable original is gone
+      // and no claim or tmp file is left behind.
+      const names = fs.readdirSync(dir).sort();
+      assert.equal(names.length, 3);
+      assert.match(names[0], /^compact-.*\.jsonl$/);
+      assert.deepEqual(names.slice(1), ["newest.jsonl", "sealed-old.jsonl"]);
     } finally {
-      fs.chmodSync(sealed, 0o644);
+      unseal();
     }
     assert.equal(
       fs.readFileSync(sealed, "utf8").trim().split("\n").length,
       5,
     );
+    assert.deepEqual(fs.readFileSync(sealed), sealedBytes);
   },
 );
 
@@ -681,6 +741,12 @@ test("a torn last line in a merged file is carried over, not dropped", () => {
 // reach a claim after its merge read are copied into the compact file
 // BEFORE the claim is removed, so a failed copy leaves the claim — and every
 // byte in it — on disk instead of depending on a post-removal fallback.
+// Only POSIX claims a file a writer still holds open: Windows first proves
+// no other handle is open on a claim and otherwise gives the file back
+// under its name (tests/history-gc-claim-identity.test.ts).
+const POSIX_CARRY = process.platform === "win32"
+  ? "Windows never claims a file another handle holds open"
+  : false;
 
 /**
  * Replace fs.renameSync for the duration of fn; `after` runs right after a
@@ -701,7 +767,7 @@ function withAfterCompactRename(after: () => void, fn: () => void): void {
   }
 }
 
-test("late bytes reach the compact file before their claim is removed", () => {
+test("late bytes reach the compact file before their claim is removed", { skip: POSIX_CARRY }, () => {
   const root = makeRoot();
   const dir = projectRoot(root);
   fs.mkdirSync(dir, { recursive: true });
@@ -743,7 +809,7 @@ test("late bytes reach the compact file before their claim is removed", () => {
   assert.equal(dirTexts(dir).filter((t) => t === "late-by-fd").length, 1);
 });
 
-test("a failed carry-over keeps the whole claim on disk", () => {
+test("a failed carry-over keeps the whole claim on disk", { skip: POSIX_CARRY }, () => {
   const root = makeRoot();
   const dir = projectRoot(root);
   fs.mkdirSync(dir, { recursive: true });

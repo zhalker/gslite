@@ -68,6 +68,14 @@ function contextFor(cwd: string, notifications: Array<{ message: string; severit
 	} as unknown as ExtensionContext;
 }
 
+// The fixture binary is a POSIX shell script. Windows cannot execute it without a shell
+// (execFile runs no script interpreter), so there the probe fails and the surface must
+// fall back to the exact "version unavailable" marker while still naming path and digest.
+const FIXTURE_VERSION = process.platform === "win32" ? "version unavailable" : "9.9.9-dev+surface";
+function activeOverrideLine(devBinary: string, sha256: string): string {
+	return `Gentle AI dev binary override active (unpinned, field-test only): ${devBinary} ${FIXTURE_VERSION} sha256:${sha256.slice(0, 16)}`;
+}
+
 async function withDevOverride<T>(callback: (state: { devBinary: string; sha256: string; home: string }) => Promise<T>): Promise<T> {
 	const home = await mkdtemp(join(tmpdir(), "gentle-pi-dev-surface-home-"));
 	const bin = await mkdtemp(join(tmpdir(), "gentle-pi-dev-surface-bin-"));
@@ -93,7 +101,7 @@ test("gentle:dev-binary status surfaces the active dev-binary override loudly", 
 			const { pi, commands } = harness();
 			createGentleAiExtension({ nativeReviewCli: null })(pi);
 			const cwd = await mkdtemp(join(tmpdir(), "gentle-pi-dev-cwd-"));
-			const expected = `Gentle AI dev binary override active (unpinned, field-test only): ${devBinary} 9.9.9-dev+surface sha256:${sha256.slice(0, 16)}`;
+			const expected = activeOverrideLine(devBinary, sha256);
 			for (const args of ["", "status"]) {
 				const notifications: Array<{ message: string; severity: string }> = [];
 				await commands.get("gentle:dev-binary")!.handler(args, contextFor(cwd, notifications));
@@ -224,7 +232,7 @@ test("session start defers the active-override announcement to the shell card", 
 			const cwd = await mkdtemp(join(tmpdir(), "gentle-pi-dev-cwd-"));
 			const notifications: Array<{ message: string; severity: string }> = [];
 			await sessionStart({}, contextFor(cwd, notifications));
-			const expected = `Gentle AI dev binary override active (unpinned, field-test only): ${devBinary} 9.9.9-dev+surface sha256:${sha256.slice(0, 16)}`;
+			const expected = activeOverrideLine(devBinary, sha256);
 			const announcement = notifications.find((entry) => entry.message.includes(expected));
 			assert.equal(announcement, undefined, JSON.stringify(notifications));
 		});
@@ -254,7 +262,7 @@ test("a child session keeps exactly one warning fallback even when the shell is 
 		const { sessionStart } = await sessionStartHarness();
 		const notifications: Array<{ message: string; severity: string }> = [];
 		await sessionStart({}, contextFor(home, notifications));
-		const expected = `Gentle AI dev binary override active (unpinned, field-test only): ${devBinary} 9.9.9-dev+surface sha256:${sha256.slice(0, 16)}`;
+		const expected = activeOverrideLine(devBinary, sha256);
 		assert.equal(notifications.length, 1, JSON.stringify(notifications));
 		assert.ok(notifications[0]!.message.includes(expected));
 		assert.equal(notifications[0]!.severity, "warning");
@@ -294,7 +302,7 @@ test("session start keeps the loud toast as fallback when the shell card is unav
 			const cwd = await mkdtemp(join(tmpdir(), "gentle-pi-dev-cwd-"));
 			const notifications: Array<{ message: string; severity: string }> = [];
 			await sessionStart({}, contextFor(cwd, notifications));
-			const expected = `Gentle AI dev binary override active (unpinned, field-test only): ${devBinary} 9.9.9-dev+surface sha256:${sha256.slice(0, 16)}`;
+			const expected = activeOverrideLine(devBinary, sha256);
 			const announcement = notifications.find((entry) => entry.message.includes(expected));
 			assert.ok(announcement, JSON.stringify(notifications));
 			assert.equal(announcement!.severity, "warning");

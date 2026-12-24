@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, readFileSync, statSync, writeFileSync, rmSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { validatePrivateWindowsDacl, validatePrivateWindowsOwner } from "../lib/review-candidate-view-owner.ts";
 import { registerYoloSessionPolicy, discoverYoloUiAdapter } from "../lib/yolo-session-policy.ts";
 import { isPermissionMode, parsePermissionModePolicyFile, resolvePermissionModePolicy, writePermissionModePolicy, permissionModePolicyFile, PERMISSION_MODE_SCHEMA } from "../lib/permission-mode-policy.ts";
 
@@ -13,6 +15,29 @@ function fixture(t: test.TestContext) {
  const home = mkdtempSync(join(tmpdir(), "gentle-mode-"));
  t.after(() => rmSync(home, { recursive: true, force: true }));
  return { gentlePiConfigHome: home };
+}
+// Windows has no POSIX mode bits (Node reports 0o666 for any writable file), so the
+// privacy proof there is the DACL. writePermissionModePolicy sets no DACL itself: the
+// file only inherits the config home's DACL. The test gives its own temp home an
+// owner-only protected DACL and proves the atomic write keeps exactly that, with no
+// explicit or broader ACE. It does not prove privacy under a broader real config home.
+function windowsAcl(path: string): { user: string; localAdministrator: string; owner: string; dacl: string } {
+ const system32 = realpathSync.native("\\\\?\\GLOBALROOT\\SystemRoot\\System32");
+ const script = "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$p=$env:GENTLE_TEST_ACL_PATH;$s=[System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access;$a=if([System.IO.Directory]::Exists($p)){[System.IO.Directory]::GetAccessControl($p,$s)}else{[System.IO.File]::GetAccessControl($p,$s)};@{user=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;localAdministrator=(New-Object System.Security.AccessControl.RawSecurityDescriptor 'D:(A;;FA;;;LA)').DiscretionaryAcl[0].SecurityIdentifier.Value;owner=$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;dacl=$a.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)}|ConvertTo-Json -Compress";
+ return JSON.parse(execFileSync(join(system32, "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: { ...process.env, SystemRoot: dirname(system32), GENTLE_TEST_ACL_PATH: path } }));
+}
+function privateWindowsHome(home: string): void {
+ const system32 = realpathSync.native("\\\\?\\GLOBALROOT\\SystemRoot\\System32");
+ execFileSync(join(system32, "icacls.exe"), [home, "/inheritance:r", "/grant:r", `*${windowsAcl(home).user}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"], { timeout: 30_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+ const acl = windowsAcl(home);
+ validatePrivateWindowsOwner(acl.owner, acl.user);
+ validatePrivateWindowsDacl(acl.dacl, acl.user, true, acl.localAdministrator);
+}
+function assertPrivatePolicyFile(path: string): void {
+ if (process.platform !== "win32") { assert.equal(statSync(path).mode & 0o777, 0o600); return; }
+ const acl = windowsAcl(path);
+ validatePrivateWindowsOwner(acl.owner, acl.user);
+ validatePrivateWindowsDacl(acl.dacl, acl.user, false, acl.localAdministrator);
 }
 function host(home: string, env: NodeJS.ProcessEnv = {}, onChange?: () => void) {
  const commands = new Map<string, { handler(args: string, context: ExtensionContext): Promise<void> }>();
@@ -60,12 +85,13 @@ test("superseded YOLO enables stay silent while genuine activation failure warns
 
 test("strict global policy defaults Normal; round trips all modes atomically and privately", t => {
  const options = fixture(t);
+ if (process.platform === "win32") privateWindowsHome(options.gentlePiConfigHome);
  assert.equal(resolvePermissionModePolicy(options).mode, "normal");
  for (const mode of ["normal", "auto", "yolo"] as const) {
   const path = writePermissionModePolicy(mode, options);
   assert.equal(path, permissionModePolicyFile(options));
   assert.equal(resolvePermissionModePolicy(options).mode, mode);
-  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assertPrivatePolicyFile(path);
   assert.deepEqual(readdirSync(options.gentlePiConfigHome), ["permission-mode.json"]);
   assert.equal(parsePermissionModePolicyFile(readFileSync(path, "utf8")), mode);
  }

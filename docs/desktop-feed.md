@@ -269,11 +269,52 @@ kind, ok, data | error, finishedAt }`, `0600`, `data` at most 4 KiB. Owner error
 keep the owner's code and message (`permission_denied`, `not_found`, …); the
 desktop shows them. The session keeps at most 32 answers for 10 minutes and
 removes the folder when it ends (Herdr mods may write files only under the app's
-own folder, so the desktop leaves answers in place). A session killed without
+own folder, so the desktop leaves answers in place; on Windows the session end
+keeps the inbox refusals below for their 10 minutes). A session killed without
 its shutdown leaves both folders behind; a later session start removes them once
 they have not changed for 10 minutes and their session is proven gone: the pid in
 `.owner` (or, without one, in its snapshot) no longer runs, or there is neither.
 A live session's folders stay however long it is idle.
+
+**Windows.** The session also makes `desktop/`, `desktop/inbox/` and
+`desktop/outbox/` private (a protected DACL for the user, SYSTEM and
+Administrators). It keeps its own inbox or outbox only if that box was already
+private; any other box is moved aside whole, unread, to
+`<box>.untrusted-<uuid>` next to it, and a fresh private box takes its place.
+Nothing in a box moved aside ever runs: each action file it held is answered
+`unsafe_file` ("Refused an action file left in the inbox before it was
+private", `kind: null`), from its name alone, exactly once, and never over an
+answer already in the outbox under that name (that refusal waits until the
+answer has left the outbox). The desktop reads a refusal in place like any
+other answer, and nothing it does is taken as a sign it read one: each refusal
+stays in the outbox for the 10 minutes an answer is kept, whatever its record
+says (the count of 32 never removes it), then leaves with the age prune, or
+sooner if something removes it. At most 16 refusals are in the outbox at once;
+the rest follow as earlier ones leave, tried again after 2 s, longer after each
+try that sends none (up to 30 s), and at the next session start. A session end
+removes every other answer but leaves each refusal still in its 10 minutes
+where the desktop reads it, so none is taken back or sent again, and the orphan
+sweep keeps an outbox holding one until its 10 minutes pass. The
+session makes the folder private first (never following a link in it; an owner
+that is not trusted keeps its DACL, so that folder's refusals stop with a
+warning instead, below), then looks through it 2048 entries at a time and
+refuses its action names in name order, 1024 at a time, recording what it sent
+in its own `<inbox>.refusals-<uuid>/ledger.json`, so a crash or a restart
+neither loses nor repeats one. There is no fixed count to run out of: once a
+chunk is sent and none of its refusals is left in the outbox the record moves
+past it, and a chunk with fewer than
+1024 names is the last. The greatest name seen when the folder is made private
+is the end of the work, so a name an untrusted writer adds later cannot extend
+it or push an original name out of the last chunk. Once all are answered the
+folder becomes `<inbox>.refused-<uuid>`; an outbox moved aside is protected and
+becomes `<outbox>.kept-<uuid>`. These folders keep everything they held and are
+never swept: remove them once they are not needed. If the folder cannot be made
+private (its owner is not trusted), or a record cannot be read or is not one the
+session wrote, that folder's refusals stop (none more is sent, none is
+repeated, and none of them ran), the session shows a warning naming the folder
+and the record with what to do, keeps it in
+`<inbox>.refusals-<uuid>/diagnostic.json`, and says it again at each start
+until it is resolved.
 
 What the desktop does without this inbox, as the person would, for a session in
 a terminal of its window (kind Herdr): it sends prompts

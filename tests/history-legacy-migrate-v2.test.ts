@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import util from "node:util";
 import { globalSeedPath, migrateLegacyStores } from "../extensions/history/store.ts";
 
 function makeDirs(): { root: string; agentDir: string } {
@@ -224,6 +225,64 @@ test("malformed v1 jsonl lines are skipped, not fatal", () => {
   assert.deepEqual(fileTexts(globalSeedPath(root)), ["good"]);
 });
 
+// Windows ignores POSIX modes: chmod 000 only toggles the read-only
+// attribute (reads still succeed) and a 0o555 directory still accepts new
+// entries. There the same denials are injected at the fs exports store.ts
+// resolves at call time, failing exactly the operations the POSIX
+// permission denies with the EACCES the kernel returns; everything else
+// (stat, readdir, reads of other paths) stays real. On POSIX the real
+// permission is used.
+type AnyFn = (...args: unknown[]) => unknown;
+
+const UV_EACCES = [...util.getSystemErrorMap()].find(
+  ([, [name]]) => name === "EACCES",
+)?.[0];
+
+function pathKey(p: string): string {
+  return path.resolve(p).toLowerCase();
+}
+
+function injectDenials(
+  guards: Record<string, (args: unknown[]) => string | null>,
+): () => void {
+  const target = fs as unknown as Record<string, AnyFn>;
+  const originals = new Map<string, AnyFn>();
+  for (const [name, guard] of Object.entries(guards)) {
+    const original = target[name];
+    originals.set(name, original);
+    target[name] = (...args: unknown[]) => {
+      const syscall = guard(args);
+      if (syscall !== null) {
+        throw Object.assign(
+          new Error(`EACCES: permission denied, ${syscall} '${String(args[0])}'`),
+          { errno: UV_EACCES, code: "EACCES", syscall, path: args[0] },
+        );
+      }
+      return original.apply(fs, args);
+    };
+  }
+  return () => {
+    for (const [name, original] of originals) target[name] = original;
+  };
+}
+
+/** chmod 000 `file` (POSIX) or deny every path-based open of it (Windows). */
+function sealFile(file: string): () => void {
+  if (process.platform !== "win32") {
+    fs.chmodSync(file, 0o000);
+    return () => fs.chmodSync(file, 0o644);
+  }
+  const sealed = pathKey(file);
+  const opens = ([p]: unknown[]) =>
+    typeof p === "string" && pathKey(p) === sealed ? "open" : null;
+  return injectDenials({
+    openSync: opens,
+    readFileSync: opens,
+    writeFileSync: opens,
+    appendFileSync: opens,
+  });
+}
+
 // node:test has no test.skipIf (Bun-ism): root skips via the options
 // object — chmod 000 is invisible to the superuser.
 const sealedLegacyTest = (name: string, fn: () => void) =>
@@ -233,15 +292,12 @@ const sealedLegacyTest = (name: string, fn: () => void) =>
     fn,
   );
 
-// chmod-based failure injection is also invisible to the superuser.
-const seedFailureTest = (name: string, fn: () => void) =>
-  test(
-    name,
-    { skip: process.getuid?.() === 0 ? "requires non-root" : false },
-    fn,
-  );
-
-seedFailureTest(
+// The seed's staging write is denied (EACCES, as a full or read-only store
+// would refuse it) only once the migration lock is held, so the failure lands
+// AFTER the lock is taken and the sources are read but BEFORE any rename.
+// Injected at the fs export store.ts resolves at call time, on every
+// platform and for every user; the lock itself is created and removed for real.
+test(
   "a failed seed write leaves legacy sources untouched for retry",
   () => {
     const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "migrate-fail-"));
@@ -251,18 +307,38 @@ seedFailureTest(
       `${JSON.stringify({ v: 1, text: "survives-retry" })}\n`,
       "utf8",
     );
+    const v1Bytes = fs.readFileSync(v1);
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "migrate-fail-root-"));
-    // A read-only store root makes the seed write fail AFTER the sources
-    // have been read but BEFORE any rename.
-    fs.chmodSync(root, 0o555);
+    const seed = globalSeedPath(root);
+    const lock = `${seed}.migration-lock`;
+    const staging = (p: unknown) =>
+      typeof p === "string" &&
+      pathKey(path.dirname(path.resolve(p))) === pathKey(root) &&
+      path.basename(p).startsWith(`${path.basename(seed)}.tmp-`);
+    const lockHeldAtDenial: boolean[] = [];
+    const unseal = injectDenials({
+      writeFileSync: ([p]) => {
+        if (!staging(p)) return null;
+        lockHeldAtDenial.push(fs.existsSync(lock) && fs.statSync(lock).isDirectory());
+        return "open";
+      },
+    });
     try {
-      assert.throws(() => migrateLegacyStores(root, agentDir));
+      assert.throws(() => migrateLegacyStores(root, agentDir), { code: "EACCES" });
+      // The failure cannot pass vacuously: exactly the staging write was
+      // denied, and only while this migration held its lock.
+      assert.deepEqual(lockHeldAtDenial, [true]);
       // The source was NOT renamed: the retry path is intact.
       assert.equal(fs.existsSync(v1), true);
       assert.equal(fs.existsSync(`${v1}.imported`), false);
       assert.equal(fs.existsSync(globalSeedPath(root)), false);
+      // Nothing landed in the root (no seed, tmp or lock) and the source
+      // directory and bytes are unchanged.
+      assert.deepEqual(fs.readdirSync(root), []);
+      assert.deepEqual(fs.readdirSync(agentDir), ["editor-history.jsonl"]);
+      assert.deepEqual(fs.readFileSync(v1), v1Bytes);
     } finally {
-      fs.chmodSync(root, 0o755);
+      unseal();
     }
     // Retry after the failure clears: full migration, then rename.
     const result = migrateLegacyStores(root, agentDir);
@@ -284,14 +360,36 @@ sealedLegacyTest(
       `${JSON.stringify({ v: 1, text: "sealed-content" })}\n`,
       "utf8",
     );
-    fs.chmodSync(sealed, 0o000);
+    const readableBytes = fs.readFileSync(readable);
+    const sealedBytes = fs.readFileSync(sealed);
+    const unseal = sealFile(sealed);
     try {
-      assert.throws(() => migrateLegacyStores(root, agentDir));
+      // Precondition on every platform: the seal really denies reads, so
+      // the deferral below cannot pass vacuously.
+      assert.throws(() => fs.readFileSync(sealed, "utf8"), { code: "EACCES" });
+      assert.throws(() => migrateLegacyStores(root, agentDir), { code: "EACCES" });
       assert.equal(fs.existsSync(globalSeedPath(root)), false);
       assert.equal(fs.existsSync(readable), true);
       assert.equal(fs.existsSync(sealed), true);
+      // Neither source is archived or changed, and the store root holds no
+      // seed, tmp or leftover migration lock.
+      assert.deepEqual(fs.readdirSync(agentDir).sort(), [
+        "editor-history.json",
+        "editor-history.jsonl",
+      ]);
+      assert.deepEqual(fs.readFileSync(readable), readableBytes);
+      assert.deepEqual(fs.readdirSync(root), []);
     } finally {
-      fs.chmodSync(sealed, 0o644);
+      unseal();
     }
+    assert.deepEqual(fs.readFileSync(sealed), sealedBytes);
+    // Once readable again, the deferred migration completes from both sources.
+    assert.deepEqual(migrateLegacyStores(root, agentDir), { migrated: 2, ran: true });
+    assert.deepEqual(fileTexts(globalSeedPath(root)), [
+      "from-array",
+      "sealed-content",
+    ]);
+    assert.equal(fs.existsSync(`${readable}.imported`), true);
+    assert.equal(fs.existsSync(sealed), true);
   },
 );

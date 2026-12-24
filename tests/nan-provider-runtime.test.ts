@@ -174,7 +174,7 @@ test("NaN alias-view loader → text stream (unbundled entry)", { timeout: 30_00
 const seamProbe = String.raw`
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-const [providerPath, code] = process.argv.slice(1);
+const [providerUrl, code] = process.argv.slice(1);
 registerHooks({
 	resolve(specifier, context, nextResolve) {
 		if (specifier === "@earendil-works/pi-ai/api/openai-completions.lazy") {
@@ -183,7 +183,7 @@ registerHooks({
 		return nextResolve(specifier, context);
 	},
 });
-const { createNanProviderConfig } = await import(providerPath);
+const { createNanProviderConfig } = await import(providerUrl);
 const provider = createNanProviderConfig();
 const model = provider.getModels().find(m => m.id === "deepseek-v4-flash");
 assert.ok(model);
@@ -199,7 +199,8 @@ const result = await stream.result();
 console.log(JSON.stringify({ requests, stopReason: result.stopReason, errorMessage: result.errorMessage ?? null }));
 `;
 
-const providerPath = fileURLToPath(new URL("../lib/nan-provider.ts", import.meta.url));
+// ESM import() needs a file: URL; a bare Windows drive path parses as scheme "c:".
+const providerUrl = new URL("../lib/nan-provider.ts", import.meta.url).href;
 
 for (const [code, expected] of [
 	["MODULE_NOT_FOUND", { requests: 1, error: /synthetic network/, rejected: /injected MODULE_NOT_FOUND/ }],
@@ -207,7 +208,7 @@ for (const [code, expected] of [
 ] as const) {
 	test(`NaN completions import seam → ${code}`, { timeout: 30_000 }, async () => {
 		const { stdout } = await run(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", seamProbe,
-			providerPath, code], { timeout: 25_000 });
+			providerUrl, code], { timeout: 25_000 });
 		const evidence = JSON.parse(stdout.trim());
 		assert.equal(evidence.requests, expected.requests);
 		assert.equal(evidence.stopReason, "error");

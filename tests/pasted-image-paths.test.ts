@@ -107,6 +107,116 @@ test("token parsing handles single quotes, double quotes, escapes and newlines",
 	assert.deepEqual(parsePathTokens("'/tmp/it'\\''s.png'"), ["/tmp/it's.png"]);
 });
 
+// Windows terminals paste native paths: backslashes separate directories, so on
+// Windows a backslash is part of the path, never an escape.
+
+function windowsFilesystem(files: Files) {
+	const checked: string[] = [];
+	const base = filesystem(files, "C:\\Users\\devel");
+	return { checked, options: { ...base, platform: "win32" as const, isFile: (path: string) => { checked.push(path); return base.isFile(path); } } };
+}
+
+test("a bare Windows temp-file path keeps its backslashes and becomes an image", () => {
+	const path = "C:\\Users\\devel\\AppData\\Local\\Temp\\gentle-paste-1\\herdr-paste-1.png";
+	const { options, checked } = windowsFilesystem({ [path]: PNG_2X1 });
+	assert.deepEqual(readPastedImagePaths(`${path}\n`, options).map((image) => image.mimeType), ["image/png"]);
+	assert.deepEqual(checked, [path]);
+});
+
+test("quoted Windows paths keep spaces and backslashes, one chip per file", () => {
+	const first = "C:\\Users\\devel\\My Pictures\\a.png";
+	const second = "D:\\drop\\it's\\b.jpg";
+	const { options } = windowsFilesystem({ [first]: PNG_2X1, [second]: JPEG });
+	assert.deepEqual(
+		readPastedImagePaths(`"${first}" '${second.replace("'", "'\\''")}'`, options).map((image) => image.mimeType),
+		["image/png", "image/jpeg"],
+	);
+});
+
+// UNC and device paths are only mocked here: isFile records the path and no
+// test touches the network or a device.
+
+test("Windows UNC and device paths that the shell-style reading named still resolve unchanged", () => {
+	const unc = "\\\\srv\\share\\a.png";
+	const rooted = "\\srv\\share\\a.png";
+	const device = "\\\\?\\C:\\a.png";
+	const cases: Array<[string, string]> = [
+		[`'${unc}'`, unc],
+		["\"\\\\\\\\srv\\\\share\\\\a.png\"", unc],
+		[`"${unc}"`, rooted],
+		["//srv/share/a.png", "//srv/share/a.png"],
+		["file:////srv/share/a.png", "//srv/share/a.png"],
+		[`'${device}'`, device],
+	];
+	for (const [pasted, path] of cases) {
+		const { options, checked } = windowsFilesystem({ [path]: PNG_2X1 });
+		assert.deepEqual(readPastedImagePaths(pasted, options).map((image) => image.mimeType), ["image/png"], pasted);
+		assert.deepEqual(checked, [path], pasted);
+	}
+});
+
+test("bare backslash UNC and device pastes still never reach a UNC or device path", () => {
+	const cases: Array<[string, string]> = [
+		["\\\\srv\\share\\a.png", "\\srvsharea.png"],
+		["\\\\?\\C:\\a.png", "\\?C:a.png"],
+		["\\\\.\\C:\\a.png", "\\.C:a.png"],
+		["file://\\\\srv\\share\\a.png", "\\srvsharea.png"],
+	];
+	for (const [pasted, shellStyle] of cases) {
+		const literal = parsePathTokens(pasted, { windows: true })[0].replace(/^file:\/\//, "");
+		const { options, checked } = windowsFilesystem({ [literal]: PNG_2X1 });
+		assert.deepEqual(readPastedImagePaths(pasted, options), [], pasted);
+		// Only the local rooted path the shell-style reading always produced is checked.
+		assert.deepEqual(checked, [shellStyle], pasted);
+	}
+});
+
+test("a Windows paste the shell-style reading accepts keeps that meaning", () => {
+	const shellStyle = "C:\\My Pictures\\a.png";
+	const { options, checked } = windowsFilesystem({ [shellStyle]: PNG_2X1, "C:\\My Pictures\\\\a.png": JPEG });
+	assert.deepEqual(readPastedImagePaths("\"C:\\My Pictures\\\\a.png\"", options).map((image) => image.mimeType), ["image/png"]);
+	assert.deepEqual(checked, [shellStyle]);
+});
+
+test("Windows relative, drive-relative and control-character paths stay Pi's paste", () => {
+	const { options, checked } = windowsFilesystem({
+		"shots\\a.png": PNG_2X1,
+		"C:a.png": PNG_2X1,
+		"C:\\a\u0007.png": PNG_2X1,
+		"C:\\shot.png": PNG_2X1,
+	});
+	assert.deepEqual(readPastedImagePaths("shots\\a.png", options), []);
+	assert.deepEqual(readPastedImagePaths("C:a.png", options), []);
+	assert.deepEqual(readPastedImagePaths("\"C:\\a\u0007.png\"", options), []);
+	assert.deepEqual(readPastedImagePaths("look at C:\\shot.png", options), []);
+	assert.deepEqual(checked, []);
+});
+
+test("on POSIX a backslash still escapes and a drive path is not absolute", () => {
+	const options = { ...filesystem({ "/tmp/e f.png": PNG_2X1, "C:\\shot.png": PNG_2X1 }), platform: "linux" as const };
+	assert.deepEqual(readPastedImagePaths("/tmp/e\\ f.png", options).map((image) => image.mimeType), ["image/png"]);
+	assert.deepEqual(readPastedImagePaths("C:\\shot.png", options), []);
+	assert.deepEqual(readPastedImagePaths("\"/tmp/e f.png\"", options).map((image) => image.mimeType), ["image/png"]);
+});
+
+test("Windows token parsing keeps backslashes literal outside the '\\'' quote escape", () => {
+	assert.deepEqual(
+		parsePathTokens("C:\\a\\b.png \"C:\\c d\\e.png\" '\\\\host\\it'\\''s.png'", { windows: true }),
+		["C:\\a\\b.png", "C:\\c d\\e.png", "\\\\host\\it's.png"],
+	);
+});
+
+test("a paste of more than eight Windows paths stays Pi's paste", () => {
+	const files: Files = {};
+	const tokens: string[] = [];
+	for (let index = 0; index < 9; index += 1) {
+		files[`C:\\t\\${index}.png`] = PNG_2X1;
+		tokens.push(`C:\\t\\${index}.png`);
+	}
+	assert.deepEqual(readPastedImagePaths(tokens.join(" "), windowsFilesystem(files).options), []);
+	assert.equal(readPastedImagePaths(tokens.slice(0, 8).join(" "), windowsFilesystem(files).options).length, 8);
+});
+
 test("an oversized file is rejected before its bytes are read", () => {
 	// A sparse file keeps this cheap while still exceeding the 64 MiB cap.
 	const directory = mkdtempSync(join(tmpdir(), "gentle-pasted-path-"));

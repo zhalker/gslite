@@ -3,6 +3,7 @@ import test from "node:test";
 import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { activitySummary, ActivityPublisher, createActivityColumns, metadataArgs, metadataTransport } from "../lib/herdr-activity.ts";
 
@@ -225,7 +226,9 @@ test("geometry is cached, local/named, bounded and fail-safe without reading use
 		assert.equal(columns(), 30); body = '{"sidebar_width":25}';
 		assert.equal(columns(), 30); assert.equal(paths.length, 1);
 		now = 5000; assert.equal(columns(), 20);
-		assert.deepEqual(paths, ["/fake/named/session.json", "/fake/named/session.json"]);
+		// The snapshot sits beside the socket, joined with the platform separator (`\fake\named\session.json` on Windows).
+		const snapshot = join("/fake/named", "session.json");
+		assert.deepEqual(paths, [snapshot, snapshot]);
 		for (const invalid of ["{", "null", '{"sidebar_width":"35"}', '{"sidebar_width":-1}',
 			'{"sidebar_width":35.5}', '{"sidebar_width":9999}', "x".repeat(262145)]) {
 			body = invalid; now += 5000; assert.equal(columns(), 24);

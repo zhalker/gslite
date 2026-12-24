@@ -322,7 +322,10 @@ test("S13: session stats fold new entries instead of re-walking the session", ()
 });
 
 test("S13: untracked line counts are cached by path, size and mtime", async () => {
-	const files = new Map<string, { size: number; mtimeMs: number; text: string }>([["/r/a.txt", { size: 4, mtimeMs: 1, text: "1\n2\n" }]]);
+	// The counter joins root and Git's relative path with the host's path rules
+	// ("/r/a.txt" on POSIX, "\\r\\a.txt" on Windows); key the fake fs the same way.
+	const target = join("/r", "a.txt");
+	const files = new Map<string, { size: number; mtimeMs: number; text: string }>([[target, { size: 4, mtimeMs: 1, text: "1\n2\n" }]]);
 	let readsOf = 0;
 	const io = {
 		lstat: async (path: string) => { const file = files.get(path); if (!file) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); return { isFile: () => true, size: file.size, mtimeMs: file.mtimeMs }; },
@@ -332,14 +335,14 @@ test("S13: untracked line counts are cached by path, size and mtime", async () =
 	assert.equal(await counter.forRoot("/r")("a.txt"), 2);
 	assert.equal(await counter.forRoot("/r")("a.txt"), 2);
 	assert.equal(readsOf, 1, "an unchanged file is not read again");
-	files.set("/r/a.txt", { size: 6, mtimeMs: 2, text: "1\n2\n3\n" });
+	files.set(target, { size: 6, mtimeMs: 2, text: "1\n2\n3\n" });
 	assert.equal(await counter.forRoot("/r")("a.txt"), 3);
 	assert.equal(readsOf, 2, "a changed file is read again");
-	files.set("/r/a.txt", { size: 6, mtimeMs: 3, text: "1\0\n3\n" });
+	files.set(target, { size: 6, mtimeMs: 3, text: "1\0\n3\n" });
 	assert.equal(await counter.forRoot("/r")("a.txt"), 0);
-	assert.ok(counter.uncounted().has("/r/a.txt"));
+	assert.ok(counter.uncounted().has(target));
 	assert.equal(await counter.forRoot("/r")("a.txt"), 0, "a cached skip stays a skip");
-	assert.ok(counter.uncounted().has("/r/a.txt"));
+	assert.ok(counter.uncounted().has(target));
 	assert.equal(readsOf, 3);
 });
 

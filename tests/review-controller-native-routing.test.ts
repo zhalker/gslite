@@ -965,7 +965,10 @@ test("public INSPECT and STATUS publish the exact pi-bound binding that capture 
 function repository(t: test.TestContext): string {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-native-routing-")));
 	t.after(() => {
-		execFileSync("chmod", ["-R", "u+rwx", cwd], { stdio: "ignore" });
+		// Git Bash chmod -R exits 1 on a tree holding an NTFS junction (the
+		// sensitive-alias tests plant one), and Windows has no POSIX mode bits to
+		// restore; rmSync clears read-only attributes itself there.
+		if (process.platform !== "win32") execFileSync("chmod", ["-R", "u+rwx", cwd], { stdio: "ignore" });
 		chmodSync(cwd, 0o700);
 		rmSync(cwd, { recursive: true, force: true });
 	});

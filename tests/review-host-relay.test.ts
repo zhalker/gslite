@@ -94,7 +94,7 @@ function installNodeFake(directory: string, name: string, source: string): NodeF
 const FAKE_GENTLE_AI = `const fs = require("node:fs");
 const path = require("node:path");
 const argv = preloaded ? [path.basename(process.argv[1]), ...process.argv.slice(2)] : process.argv.slice(2);
-if (process.env.RELAY_FAKE_LOG) fs.appendFileSync(process.env.RELAY_FAKE_LOG, JSON.stringify({ argv, cwd: process.cwd(), contract: process.env.${GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV} ?? null, home: process.env.GENTLE_AI_HOME ?? null }) + "\\n");
+if (process.env.RELAY_FAKE_LOG) fs.appendFileSync(process.env.RELAY_FAKE_LOG, JSON.stringify({ argv, pid: process.pid, cwd: process.cwd(), contract: process.env.${GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV} ?? null, home: process.env.GENTLE_AI_HOME ?? null }) + "\\n");
 if (argv.some((token) => token === "--materialize" || token.startsWith("--materialize="))) {
 	const mode = process.env.RELAY_FAKE_MATERIALIZE_MODE || "ok";
 	if (mode === "ok") { process.stdout.write(Buffer.from(process.env.RELAY_FAKE_PROMPT_B64 || "", "base64")); process.exit(0); }
@@ -158,7 +158,20 @@ interface RelayHarness {
 
 function harness(t: test.TestContext, overrides: Record<string, string> = {}): RelayHarness {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-relay-harness-")));
-	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	// A killed fake child reports its exit code before Windows finishes closing
+	// its handles, so its working-directory lock can briefly outlive the exit;
+	// a bounded retry absorbs that teardown under load and still throws if the
+	// directory stays locked.
+	t.after(async () => {
+		const deadline = Date.now() + 20_000;
+		for (;;) {
+			try { await rm(directory, { recursive: true, force: true }); return; } catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (!["EPERM", "EBUSY", "ENOTEMPTY"].includes(code ?? "") || Date.now() >= deadline) throw error;
+				await new Promise<void>((resolve) => setTimeout(resolve, 100));
+			}
+		}
+	});
 	const fake = installNodeFake(directory, "gentle-ai", FAKE_GENTLE_AI);
 	const gentleAi = fake.executable;
 	const logPath = join(directory, "gentle-ai.log");
@@ -178,7 +191,7 @@ function harness(t: test.TestContext, overrides: Record<string, string> = {}): R
 	return { directory, gentleAi, logPath, submitCapturePath, targetCwd, environment };
 }
 
-function readLog(path: string): Array<{ argv: string[]; contract: string | null; cwd?: string; home?: string | null }> {
+function readLog(path: string): Array<{ argv: string[]; pid: number; contract: string | null; cwd?: string; home?: string | null }> {
 	if (!existsSync(path)) return [];
 	return readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
 }
@@ -187,6 +200,19 @@ async function waitFor(condition: () => boolean, message: string): Promise<void>
 	for (let attempt = 0; attempt < 100; attempt += 1) {
 		if (condition()) return;
 		await new Promise<void>((resolve) => setTimeout(resolve, 10));
+	}
+	throw new Error(message);
+}
+
+/** Waits, bounded, until a fake child the relay launched has really exited. */
+async function waitForProcessExit(pid: number, message: string): Promise<void> {
+	const deadline = Date.now() + 10_000;
+	while (Date.now() < deadline) {
+		try { process.kill(pid, 0); } catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+			throw error;
+		}
+		await new Promise<void>((resolve) => setTimeout(resolve, 20));
 	}
 	throw new Error(message);
 }
@@ -467,6 +493,10 @@ test("the supplied AbortSignal stays live through deferred submission", async (t
 	await waitFor(() => readLog(fixture.logPath).length === 2, "submission did not start");
 	controller.abort();
 	await rejectsWithRelayError(submission, REVIEW_HOST_RELAY_FAILURE.SUBMISSION_REFUSED, "submit");
+	// The abort rejects as soon as the kill is requested, before the child is
+	// gone; on Windows its working directory (inside the harness) stays locked
+	// until it exits, so cleanup must not race the dying process.
+	await waitForProcessExit(readLog(fixture.logPath)[1].pid, "aborted submission child did not exit");
 });
 
 test("four reviewers cross a shared barrier before any result submission can begin", async (t) => {

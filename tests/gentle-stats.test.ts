@@ -112,10 +112,11 @@ test("the command opens a full-terminal overlay that loads, renders, and closes 
 });
 
 test("stats read the active home and the user's original Pi home, falling back to the conventional one", () => {
-	assert.deepEqual(statsSessionRoots("/gs/agent", { GENTLE_SHELL_USER_PI_HOME: "/custom/pi" }, "/home/u"), ["/gs/agent/sessions", "/custom/pi/sessions"]);
+	// Roots are joined with the platform separator: POSIX keeps `/gs/agent/sessions`, Windows yields `\gs\agent\sessions`.
+	assert.deepEqual(statsSessionRoots("/gs/agent", { GENTLE_SHELL_USER_PI_HOME: "/custom/pi" }, "/home/u"), [join("/gs/agent", "sessions"), join("/custom/pi", "sessions")]);
 	// Launched directly (or by an older launcher): the conventional ~/.pi/agent, never PI_CODING_AGENT_DIR.
-	assert.deepEqual(statsSessionRoots("/gs/agent", { PI_CODING_AGENT_DIR: "/gs/agent" }, "/home/u"), ["/gs/agent/sessions", "/home/u/.pi/agent/sessions"]);
-	assert.deepEqual(statsSessionRoots("/gs/agent", { GENTLE_SHELL_USER_PI_HOME: "" }, "/home/u"), ["/gs/agent/sessions", "/home/u/.pi/agent/sessions"]);
+	assert.deepEqual(statsSessionRoots("/gs/agent", { PI_CODING_AGENT_DIR: "/gs/agent" }, "/home/u"), [join("/gs/agent", "sessions"), join("/home/u", ".pi", "agent", "sessions")]);
+	assert.deepEqual(statsSessionRoots("/gs/agent", { GENTLE_SHELL_USER_PI_HOME: "" }, "/home/u"), [join("/gs/agent", "sessions"), join("/home/u", ".pi", "agent", "sessions")]);
 });
 
 test("the overlay totals combine the Gentle Shell and regular Pi histories", async () => {

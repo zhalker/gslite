@@ -76,6 +76,8 @@ function legacyCandidateView(cwd: string, owner: Partial<CandidateViewOwner> = {
 	const parent = join(commonDir, "gentle-ai", "candidate-views");
 	mkdirSync(parent, { recursive: true, mode: 0o700 });
 	if (process.platform !== "win32") { chmodSync(join(commonDir, "gentle-ai"), 0o700); chmodSync(parent, 0o700); }
+	// Windows privacy is a protected DACL, not a mode: let the owner module enforce it as it does for current views.
+	else prepareCandidateOwnerParent(commonDir);
 	const uuid = randomUUID(), root = join(parent, uuid);
 	git(cwd, "worktree", "add", "--detach", "--no-checkout", root, "HEAD");
 	const record: CandidateViewOwner = { version: 1, uuid, token: randomUUID(), pid: process.pid, host: null, root, commonDir, ...owner };
@@ -87,6 +89,23 @@ function mockWindowsAcl(t: test.TestContext): void {
 	setWindowsAclAuthorityForTesting(() => {});
 	t.after(() => setWindowsAclAuthorityForTesting());
 }
+
+// Tests whose subject is real Windows ACL privacy: they run the PowerShell/icacls probes unmocked.
+// Tests that install their own authority do so in their body, after this default, so it is never overridden.
+const realWindowsAclTests = new Set([
+	"private candidate owner rejects a controlled foreign Windows owner",
+	"private candidate owner reads trusted Windows directory and marker file owners",
+	"private candidate owner removes unrelated explicit Windows grants during enforcement",
+	"private candidate owner ignores a spoofed SystemRoot when invoking Windows ACL tools",
+	"private candidate owner reads back a restrictive Windows DACL before worktree materialization",
+]);
+
+// Every other test creates candidate views for a non-ACL subject; on Windows each view would run dozens of
+// PowerShell ACL probes (tens of seconds per test). Default those tests to the testing authority; POSIX is unchanged.
+test.beforeEach((t) => {
+	// Root-level hooks receive each test's TestContext; this file declares no suites.
+	if (process.platform === "win32" && "after" in t && !realWindowsAclTests.has(t.name)) mockWindowsAcl(t);
+});
 
 function orphanFixture(t: test.TestContext) {
 	const cwd = repository(t);
@@ -294,6 +313,13 @@ test("private candidate owner ignores a spoofed SystemRoot when invoking Windows
 		if (typeof file === "string" && /\\(?:whoami|icacls|powershell)\.exe$/i.test(file)) {
 			aclExecutables.push(file);
 			assert.equal(file.toLowerCase().startsWith(spoofedSystemRoot.toLowerCase()), false);
+			// Windows environment names are case-insensitive: an inherited `SYSTEMROOT` beside `SystemRoot`
+			// would hand the child a duplicate, so exactly one spelling reaches it, never the spoofed value.
+			const environment = (options as { env?: NodeJS.ProcessEnv } | undefined)?.env;
+			assert.ok(environment !== undefined, file);
+			const systemRootKeys = Object.keys(environment).filter((key) => key.toUpperCase() === "SYSTEMROOT");
+			assert.deepEqual(systemRootKeys, ["SystemRoot"], file);
+			assert.equal(environment.SystemRoot!.toLowerCase().startsWith(spoofedSystemRoot.toLowerCase()), false, file);
 		}
 		return execFile(file, arguments_, options);
 	});
@@ -617,7 +643,9 @@ test("candidate owner rejects a POSIX UID mismatch before worktree creation", { 
 });
 
 test("marked registered definitively dead candidate is reclaimed before another materialization", (t) => {
-	const { cwd, view, marker } = orphanFixture(t);
+	const { cwd, view, marker, owner } = orphanFixture(t);
+	// Reclaiming needs local boot provenance (Linux/macOS); without it (Windows) a dead owner cannot be proven and survives.
+	if (owner.host === null) { t.skip("no local boot provenance; dead owners cannot be proven"); return; }
 	mockOwnerProbe(t, "ESRCH");
 	const next = new CandidateViewRegistry().create({ contributorRoot: cwd });
 	assert.equal(existsSync(view.root), false);
@@ -670,6 +698,7 @@ for (const scenario of ["self", "live", "EPERM", "unknown", "malformed", "foreig
 
 test("reaper lock excludes concurrent sweeps and rechecks marker identity before removal", (t) => {
 	const { cwd, view, marker, owner } = orphanFixture(t);
+	if (owner.host === null) { t.skip("no local boot provenance; dead owners cannot be proven"); return; }
 	mockOwnerProbe(t, "ESRCH");
 	const commonDir = realpathSync(join(cwd, ".git"));
 	const gitAt = (args: readonly string[]) => git(commonDir, ...args);
@@ -786,6 +815,8 @@ test("failed creation retains a recoverable marker when the view removal also fa
 	assert.equal(existsSync(join(cwd, ".git", "worktrees")), false);
 	removal.failing = false;
 	const owner = JSON.parse(readFileSync(ownerMarker(root), "utf8"));
+	// Recovering the retained marker needs a provably dead owner, which requires local boot provenance.
+	if (owner.host === null) { t.skip("no local boot provenance; dead owners cannot be proven"); return; }
 	writeFileSync(ownerMarker(root), JSON.stringify({ ...owner, pid: 2147483000 }));
 	mockOwnerProbe(t, "ESRCH");
 	new CandidateViewRegistry().sweepOrphans(cwd);
@@ -892,7 +923,9 @@ test("ordinary cleanup preserves mismatched owner and cleanupAll continues other
 
 for (const race of ["root", "lock"] as const) {
 	test(`orphan reaper preserves a ${race} replacement at the removal race boundary`, (t) => {
-		const { cwd, view, marker } = orphanFixture(t);
+		const { cwd, view, marker, owner } = orphanFixture(t);
+		// Without local boot provenance the sweep never reaches its removal boundary.
+		if (owner.host === null) { t.skip("no local boot provenance; dead owners cannot be proven"); return; }
 		mockOwnerProbe(t, "ESRCH");
 		const commonDir = realpathSync(join(cwd, ".git"));
 		const removal = observeCandidateRemoval(t);
@@ -1754,8 +1787,25 @@ test("review subagent dispatch rejects missing candidate views and uses the expl
 
 test("candidate view rejects control-character paths before prompt construction", (t) => {
 	const contributorRoot = repository(t);
-	writeFileSync(join(contributorRoot, "unsafe\npath.txt"), "candidate\n");
-	assert.throws(() => createCandidateView({ contributorRoot }), CandidateViewError);
+	if (process.platform !== "win32") {
+		writeFileSync(join(contributorRoot, "unsafe\npath.txt"), "candidate\n");
+		assert.throws(() => createCandidateView({ contributorRoot }), CandidateViewError);
+		return;
+	}
+	// A Windows file name cannot contain a newline, so the unsafe path is committed through Git
+	// plumbing and frozen as a committed-only candidate instead of a workspace file.
+	const baseRef = git(contributorRoot, "rev-parse", "HEAD");
+	const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: contributorRoot, input: "candidate\n", encoding: "utf8" }).trim();
+	const tracked = git(contributorRoot, "rev-parse", "HEAD:tracked.txt");
+	const tree = execFileSync("git", ["mktree", "-z"], { cwd: contributorRoot, input: `100644 blob ${tracked}\ttracked.txt\u0000100644 blob ${blob}\tunsafe\npath.txt\u0000`, encoding: "utf8" }).trim();
+	const commit = git(contributorRoot, "-c", "user.name=Candidate Test", "-c", "user.email=candidate@example.invalid", "commit-tree", tree, "-p", baseRef, "-m", "unsafe path");
+	git(contributorRoot, "update-ref", "refs/heads/main", commit);
+	// Git for Windows (core.protectNTFS) already refuses the path when the private index reads the
+	// tree; either that refusal or the candidate path guard must fail closed before any prompt.
+	assert.throws(() => createCandidateView({ contributorRoot, baseRef, committedOnly: true }), (error: unknown) => error instanceof CandidateViewError && (
+		error.message === "candidate tree contains an unsafe or noncanonical path" ||
+		(error.reason === "candidate-view-git-failure" && /invalid path 'unsafe\npath\.txt'/.test((error.diagnostics as { stderr?: string } | undefined)?.stderr ?? ""))
+	));
 });
 
 test("candidate view cleanup is confined and idempotent", (t) => {
@@ -1862,8 +1912,13 @@ test("candidate view derives deletion, rename, executable, and symlink scope fro
 		t.skip("platform does not support symlinks");
 		return;
 	}
+	// Git for Windows runs with core.filemode=false: the working tree cannot carry the executable
+	// bit, so stage the candidate with the mode set through the index and freeze that staged
+	// workspace (an empty untracked selection seeds the private index from the live index).
+	const windows = process.platform === "win32";
+	if (windows) { git(contributorRoot, "add", "-A"); git(contributorRoot, "update-index", "--chmod=+x", "script.sh"); }
 	const registry = new CandidateViewRegistry();
-	const view = registry.create({ contributorRoot });
+	const view = registry.create(windows ? { contributorRoot, intendedUntracked: [] } : { contributorRoot });
 	try {
 		// The rename source (tracked.txt) is frozen as a deletion next to its
 		// destination: native STATUS projects the rename as both paths
@@ -2145,6 +2200,16 @@ test("candidate view accepts internal relative symlink targets and rejects unsaf
 		["current directory with trailing slash", "./"],
 	] as const) {
 		const contributorRoot = repository(t);
+		if (process.platform === "win32") {
+			// Windows symlink creation and Git's readlink rewrite separators and absolute targets, so
+			// the exact unsafe link bytes are committed through Git plumbing and frozen committed-only.
+			const baseRef = git(contributorRoot, "rev-parse", "HEAD");
+			const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: contributorRoot, input: target, encoding: "utf8" }).trim();
+			git(contributorRoot, "update-index", "--add", "--cacheinfo", `120000,${blob},candidate-link`);
+			git(contributorRoot, "-c", "user.name=Candidate Test", "-c", "user.email=candidate@example.invalid", "commit", "-m", "unsafe link");
+			assert.throws(() => createCandidateView({ contributorRoot, baseRef, committedOnly: true }), (error: unknown) => error instanceof CandidateViewError, name);
+			continue;
+		}
 		try {
 			symlinkSync(target, join(contributorRoot, "candidate-link"));
 		} catch {
@@ -2187,17 +2252,62 @@ test("unchanged committed symlinks materialize as links with core.symlinks disab
 
 test("committed symlink to /dev/null materializes as an unfollowed link (#3626)", (t) => {
 	const contributorRoot = repository(t);
-	try { symlinkSync("/dev/null", join(contributorRoot, "mask.service")); }
-	catch { t.skip("native symlink creation unavailable"); return; }
-	git(contributorRoot, "add", "mask.service");
+	const windows = process.platform === "win32";
+	if (windows) {
+		// Windows symlink creation rewrites an absolute "/dev/null" target into a drive path, so
+		// the committed link blob is staged through Git plumbing instead.
+		const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: contributorRoot, input: "/dev/null", encoding: "utf8" }).trim();
+		git(contributorRoot, "update-index", "--add", "--cacheinfo", `120000,${blob},mask.service`);
+	} else {
+		try { symlinkSync("/dev/null", join(contributorRoot, "mask.service")); }
+		catch { t.skip("native symlink creation unavailable"); return; }
+		git(contributorRoot, "add", "mask.service");
+	}
 	git(contributorRoot, "-c", "user.name=Candidate Test", "-c", "user.email=candidate@example.invalid", "commit", "-m", "mask");
+	const maskCommit = git(contributorRoot, "rev-parse", "HEAD");
 	writeFileSync(join(contributorRoot, "tracked.txt"), "changed\n");
-	const view = createCandidateView({ contributorRoot });
+	// The plumbing link has no working-tree file, so a workspace projection would stage its deletion:
+	// commit the change and freeze it committed-only, keeping the link an unchanged committed entry.
+	if (windows) {
+		git(contributorRoot, "add", "tracked.txt");
+		git(contributorRoot, "-c", "user.name=Candidate Test", "-c", "user.email=candidate@example.invalid", "commit", "-m", "change");
+	}
+	const view = createCandidateView(windows ? { contributorRoot, baseRef: maskCommit, committedOnly: true } : { contributorRoot });
 	try {
 		assert.equal(lstatSync(join(view.root, "mask.service")).isSymbolicLink(), true);
-		assert.equal(readlinkSync(join(view.root, "mask.service")), "/dev/null");
+		// Windows has no /dev/null: Node resolves the absolute target against the process drive, so the
+		// unfollowed link reads back as that drive-root spelling (for example `C:\dev\null`).
+		assert.equal(readlinkSync(join(view.root, "mask.service")), windows ? resolve("/dev/null") : "/dev/null");
 		view.verify();
+		if (windows) {
+			// Only that exact drive-root spelling maps back to the committed blob; any other readback fails closed.
+			const drive = resolve("/dev/null").slice(0, 2);
+			const otherDrive = drive.toUpperCase() === "Z:" ? "Y:" : "Z:";
+			// Windows symlink creation strips a trailing separator, so `${drive}\dev\null\` cannot exist as a
+			// distinct readback: it becomes the exact accepted spelling. Other drives, other names, a deeper
+			// path, different case and UNC/device forms stay rejected.
+			for (const replacement of [`${otherDrive}\\dev\\null`, "/dev/zero", `${drive}\\dev\\null\\x`, `${drive}\\DEV\\NULL`, "\\\\server\\share\\dev\\null"]) {
+				chmodSync(view.root, 0o755);
+				rmSync(join(view.root, "mask.service"));
+				symlinkSync(replacement, join(view.root, "mask.service"), "file");
+				chmodSync(view.root, 0o555);
+				assert.throws(() => view.verify(), (error: unknown) => error instanceof CandidateViewError && error.message === "candidate view symlink target is unsafe", replacement);
+			}
+		}
 	} finally { view.cleanup(); }
+});
+
+test("drive-spelled /dev/null symlink blobs are rejected before any link is created (#3626)", (t) => {
+	// The Windows readback mapping never widens what a committed link may name: only the exact
+	// `/dev/null` bytes are accepted, so drive spellings committed through Git plumbing stay unsafe.
+	for (const target of ["C:\\dev\\null", "C:/dev/null", "c:/dev/null", "\\\\?\\C:\\dev\\null"]) {
+		const contributorRoot = repository(t);
+		const baseRef = git(contributorRoot, "rev-parse", "HEAD");
+		const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: contributorRoot, input: target, encoding: "utf8" }).trim();
+		git(contributorRoot, "update-index", "--add", "--cacheinfo", `120000,${blob},mask.service`);
+		git(contributorRoot, "-c", "user.name=Candidate Test", "-c", "user.email=candidate@example.invalid", "commit", "-m", "drive mask");
+		assert.throws(() => createCandidateView({ contributorRoot, baseRef, committedOnly: true }), (error: unknown) => error instanceof CandidateViewError && error.message === "candidate view symlink target is unsafe", target);
+	}
 });
 
 test("only the exact /dev/null absolute symlink target is accepted (#3626)", (t) => {
@@ -2842,10 +2952,18 @@ function baseTreeOf(cwd: string): string {
 	return git(cwd, "rev-parse", "HEAD^{tree}");
 }
 
+// Git for Windows ignores working-tree executable bits (core.filemode=false), so the mode is
+// also set in the index; on POSIX the chmod alone already produces the same 100755 entry.
+function executableTreeOf(cwd: string, path: string): string {
+	chmodSync(join(cwd, path), 0o755);
+	git(cwd, "add", "-A");
+	git(cwd, "update-index", "--chmod=+x", path);
+	return git(cwd, "write-tree");
+}
+
 test("deriveChangedPathManifest reports old and new mode, and flags a mode-only change", (t) => {
 	const cwd = repository(t);
-	chmodSync(join(cwd, "tracked.txt"), 0o755);
-	const candidate = treeOf(cwd);
+	const candidate = executableTreeOf(cwd, "tracked.txt");
 
 	const manifest = deriveChangedPathManifest(cwd, baseTreeOf(cwd), candidate);
 
@@ -2886,8 +3004,7 @@ test("deriveChangedPathManifest marks an added path and a deleted path", (t) => 
 
 test("a mode-only divergence is rejected even though the sorted path set matches", (t) => {
 	const cwd = repository(t);
-	chmodSync(join(cwd, "tracked.txt"), 0o755);
-	const candidate = treeOf(cwd);
+	const candidate = executableTreeOf(cwd, "tracked.txt");
 	const base = baseTreeOf(cwd);
 
 	// The provider froze the path as non-executable; Git now reports 100755.
@@ -3420,7 +3537,8 @@ test("checkout-index failure carries bounded, sanitized Git stderr without chang
 	const contributorRoot = repository(t);
 	const stderr = `error: unable to create file ${"deep/".repeat(300)}file.txt: Filename too long\nfatal: cannot checkout in \u0007${"X"}`;
 	const executor: CandidateGitExecutor = (file, arguments_, options) => {
-		if (arguments_[0] === "checkout-index") throw Object.assign(new Error("Command failed"), { status: 128, stderr: Buffer.from(`${options.cwd}\n${stderr}`) });
+		// Windows prefixes checkout-index with `-c core.longpaths=true`.
+		if (arguments_.includes("checkout-index")) throw Object.assign(new Error("Command failed"), { status: 128, stderr: Buffer.from(`${options.cwd}\n${stderr}`) });
 		return execFileSync(file, arguments_, options);
 	};
 	let failure: unknown;
@@ -3460,7 +3578,8 @@ test("Windows candidate checkout-index enables long paths and succeeds where MAX
 	}
 });
 
-test("non-Windows candidate checkout-index invocation is unchanged", (t) => {
+// A linux-platform owner needs POSIX uid and mode privacy, which a Windows host cannot provide.
+test("non-Windows candidate checkout-index invocation is unchanged", { skip: process.platform === "win32" }, (t) => {
 	const calls: string[][] = [];
 	const executor: CandidateGitExecutor = (file, arguments_, options) => {
 		if (arguments_.includes("checkout-index")) calls.push([...arguments_]);

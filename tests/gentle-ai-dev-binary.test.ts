@@ -18,7 +18,9 @@ import {
 	type GentleAiDevBinaryEnvironment,
 } from "../lib/gentle-ai-binary.ts";
 
-const PLATFORM = "linux";
+// Windows files carry no POSIX execute bits, so simulating "linux" there would reject
+// every valid fixture; each host exercises its own platform's validation rules.
+const PLATFORM = process.platform === "win32" ? "win32" : "linux";
 
 async function scratch(prefix: string): Promise<string> {
 	return await mkdtemp(join(tmpdir(), prefix));
@@ -99,11 +101,19 @@ test("invalid override sources fail closed instead of silently falling back to t
 	writeFileSync(nonExecutable, "#!/bin/sh\n");
 	chmodSync(nonExecutable, 0o644);
 
-	for (const value of ["relative/gentle-ai", symlinked, nonExecutable, join(bin, "missing-gentle-ai")]) {
+	// The POSIX execute-bit rule applies only to POSIX platforms; every other source fails closed everywhere.
+	const invalid = ["relative/gentle-ai", symlinked, join(bin, "missing-gentle-ai")];
+	if (PLATFORM !== "win32") invalid.push(nonExecutable);
+	for (const value of invalid) {
 		const env = environment(home, { [GENTLE_AI_DEV_BINARY_ENV]: value });
 		assert.throws(() => resolveGentleAiDevBinaryOverride(env, PLATFORM), isOverrideError(GENTLE_AI_DEV_BINARY_ENV), value);
 		assert.throws(() => resolveGentleAiBinary(packageRoot, PLATFORM, readFileSync, env), isOverrideError(GENTLE_AI_DEV_BINARY_ENV), value);
 	}
+	// A file without execute bits is rejected under POSIX rules on every host.
+	const nonExecutableEnv = environment(home, { [GENTLE_AI_DEV_BINARY_ENV]: nonExecutable });
+	const notPosixExecutable = isOverrideError(new RegExp(`${GENTLE_AI_DEV_BINARY_ENV}.*not a POSIX executable`));
+	assert.throws(() => resolveGentleAiDevBinaryOverride(nonExecutableEnv, "linux"), notPosixExecutable);
+	assert.throws(() => resolveGentleAiBinary(packageRoot, "linux", readFileSync, nonExecutableEnv), notPosixExecutable);
 
 	const registrationPath = writeRegistration(home, "not-json\n");
 	assert.throws(() => resolveGentleAiDevBinaryOverride(environment(home), PLATFORM), isOverrideError(registrationPath));

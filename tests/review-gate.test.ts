@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import {
 	evaluateReleaseFastPathV1,
 	recheckReleaseFastPathRemoteHeadV1,
 	resolveConfiguredPushDestinationV1,
+	setPublicationLsRemoteRunnerForTestingV1,
 	type GateTargetV1,
 	type ReleaseGateTargetV1,
 	type GhCommandRunnerV1,
@@ -410,26 +411,39 @@ test("push gate treats only successful empty output as absent and fails closed o
 		}],
 	} as const;
 	assert.equal(evaluateGateTarget(receipt, target, repository).status, GATE_RESULT.ALLOW);
-	const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-	const originalPath = process.env.PATH;
-	for (const [name, body] of [
-		["nonzero", "exit 1"],
-		["malformed", "printf 'not-a-valid-row\\n'; exit 0"],
-		["ambiguous", `printf '${finalCommit}\\trefs/heads/feature\\n${finalCommit}\\trefs/heads/feature\\n'; exit 0`],
+	// Each case answers only the gate's first destination-ref probe through its
+	// test-only ls-remote seam, on every platform (a PATH-shimmed POSIX script
+	// cannot run on Windows). Every later probe goes to the real runner against
+	// the local bare remote, so the deny must come from that probe's own check.
+	const destinationProbe = ["ls-remote", "--refs", destination.url, "refs/heads/feature"];
+	const isDestinationProbe = (args: readonly string[]): boolean =>
+		args.length === destinationProbe.length && args.every((value, index) => value === destinationProbe[index]);
+	for (const [name, answer, reason] of [
+		["nonzero", { status: 1, stdout: "" }, "push remote destination ref could not be resolved"],
+		["malformed", { status: 0, stdout: "not-a-valid-row\n" }, "push remote destination ref returned malformed output"],
+		[
+			"ambiguous",
+			{ status: 0, stdout: `${finalCommit}\trefs/heads/feature\n${finalCommit}\trefs/heads/feature\n` },
+			"push remote destination ref resolved ambiguously",
+		],
 	] as const) {
 		await t.test(name, () => {
-			const bin = join(authority.repository, `fake-git-${name}`);
-			mkdirSync(bin);
-			const fakeGit = join(bin, "git");
-			writeFileSync(fakeGit, `#!/bin/sh\nif [ "$1" = "ls-remote" ]; then ${body}; fi\nexec "${realGit}" "$@"\n`);
-			chmodSync(fakeGit, 0o755);
-			process.env.PATH = `${bin}:${originalPath ?? ""}`;
+			const answered: string[][] = [];
+			setPublicationLsRemoteRunnerForTestingV1((args, options, runDefault) => {
+				if (answered.length === 0 && isDestinationProbe(args)) {
+					answered.push([...args]);
+					return { ...answer };
+				}
+				return runDefault(args, options);
+			});
 			try {
 				const result = evaluateGateTarget(receipt, target, repository);
 				assert.equal(result.status, GATE_RESULT.DENY, result.reason);
+				assert.equal(result.reason, `Gate target identity cannot be resolved in the repository: ${reason}`);
 			} finally {
-				process.env.PATH = originalPath;
+				setPublicationLsRemoteRunnerForTestingV1(undefined);
 			}
+			assert.deepEqual(answered, [destinationProbe]);
 		});
 	}
 });

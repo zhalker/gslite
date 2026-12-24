@@ -1,8 +1,9 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
 	HISTORY_CAPTURE_SCHEMA,
 	historyCaptureEnabled,
@@ -14,6 +15,31 @@ import {
 } from "../lib/history-capture-policy.ts";
 
 const home = () => mkdtempSync(join(tmpdir(), "gentle-history-capture-"));
+
+/**
+ * Windows has no POSIX mode bits: chmod 000 only sets the read-only attribute,
+ * so the file stays readable. Deny reads of exactly `target` with the EPERM a
+ * Windows ACL denial reports, run `fn`, and restore. The policy module imports
+ * `readFileSync` by name, so the named builtin exports are re-synced on both
+ * sides. Returns how many reads were denied (the fault must actually fire).
+ */
+function withReadDenied(target: string, fn: () => void): number {
+	const original = fs.readFileSync;
+	let denied = 0;
+	const readMock = mock.method(fs, "readFileSync", function (this: unknown, file: unknown, ...rest: unknown[]) {
+		if (typeof file === "string" && resolve(file) === resolve(target)) {
+			denied += 1;
+			throw Object.assign(new Error(`EPERM: operation not permitted, open '${file}'`), { errno: -4048, code: "EPERM", syscall: "open", path: file });
+		}
+		return (original as (...args: unknown[]) => unknown).call(this, file, ...rest);
+	});
+	syncBuiltinESMExports();
+	try { fn(); } finally {
+		readMock.mock.restore();
+		syncBuiltinESMExports();
+	}
+	return denied;
+}
 
 test("env override accepts only explicit on/off values, trimmed and case-insensitive", () => {
 	for (const value of ["1", "true", "on", " TRUE ", "On"]) assert.equal(historyCaptureEnvOverride({ GENTLE_PI_HISTORY_CAPTURE: value }), "on", value);
@@ -53,7 +79,16 @@ test("invalid or unreadable preference files fail closed to off", () => {
 	const dir = home();
 	mkdirSync(join(dir, "history-capture.json"));
 	assert.deepEqual({ ...resolveHistoryCapturePolicy({ gentlePiConfigHome: dir }), globalFile: "" }, { policy: "off", source: "global_file", malformed: true, globalFile: "" });
-	if (process.getuid?.() !== 0) {
+	if (process.platform === "win32") {
+		// Scoped deterministic read denial stands in for chmod 000 (see withReadDenied).
+		const locked = home();
+		const lockedFile = writeHistoryCapturePolicy("on", { gentlePiConfigHome: locked });
+		const denied = withReadDenied(lockedFile, () => {
+			assert.equal(resolveHistoryCapture({ env: {}, gentlePiConfigHome: locked }).enabled, false);
+		});
+		assert.ok(denied > 0, "the injected read denial must reach the policy reader");
+		assert.equal(resolveHistoryCapture({ env: {}, gentlePiConfigHome: locked }).enabled, true, "only the denial, not the content, forced off");
+	} else if (process.getuid?.() !== 0) {
 		const locked = home();
 		writeHistoryCapturePolicy("on", { gentlePiConfigHome: locked });
 		chmodSync(join(locked, "history-capture.json"), 0o000);

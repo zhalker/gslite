@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import util from "node:util";
 import {
   drainGlobal,
   drainProject,
@@ -24,6 +25,52 @@ function writeTs(file: string, texts: string[], ts: number): void {
     `${texts.map((t) => JSON.stringify({ v: 1, text: t, ts })).join("\n")}\n`,
     "utf8",
   );
+}
+
+/**
+ * Make `file` unreadable until the returned restore runs. On POSIX this is
+ * the real permission (chmod 000, invisible to the superuser, hence the
+ * skip). Windows ignores mode 000 (chmod only toggles the read-only
+ * attribute, which never denies reads), so there the same denial is
+ * injected at the fs exports store.ts resolves at call time: every
+ * path-based open of `file` fails with the EACCES a POSIX open(2) returns,
+ * while stat/readdir/rename stay real, as for a mode-000 file in a
+ * writable directory.
+ */
+function sealFile(file: string): () => void {
+  if (process.platform !== "win32") {
+    fs.chmodSync(file, 0o000);
+    return () => fs.chmodSync(file, 0o644);
+  }
+  type AnyFn = (...args: unknown[]) => unknown;
+  const target = fs as unknown as Record<string, AnyFn>;
+  const sealedKey = path.resolve(file).toLowerCase();
+  const uvEacces = [...util.getSystemErrorMap()].find(
+    ([, [name]]) => name === "EACCES",
+  )?.[0];
+  const originals = new Map<string, AnyFn>();
+  for (const name of [
+    "openSync",
+    "readFileSync",
+    "writeFileSync",
+    "appendFileSync",
+  ]) {
+    const original = target[name];
+    originals.set(name, original);
+    target[name] = (...args: unknown[]) => {
+      const p = args[0];
+      if (typeof p === "string" && path.resolve(p).toLowerCase() === sealedKey) {
+        throw Object.assign(
+          new Error(`EACCES: permission denied, open '${p}'`),
+          { errno: uvEacces, code: "EACCES", syscall: "open", path: p },
+        );
+      }
+      return original.apply(fs, args);
+    };
+  }
+  return () => {
+    for (const [name, original] of originals) target[name] = original;
+  };
 }
 
 // Mechanical unwrap of the ok shape (drains can also return blocked).
@@ -86,13 +133,27 @@ test(
       new Date(Date.now() + 99999),
       new Date(Date.now() + 99999),
     );
-    fs.chmodSync(sealed, 0o000);
+    const sealedBytes = fs.readFileSync(sealed);
+    const namesBefore = fs.readdirSync(dir).sort();
+    const unseal = sealFile(sealed);
     try {
+      // Precondition on every platform: the seal really denies reads, so
+      // the drain assertion below cannot pass vacuously.
+      assert.throws(() => fs.readFileSync(sealed, "utf8"), { code: "EACCES" });
       // An unreadable file reads as zero entries and drops out of the drain;
       // the readable files keep their ts order. No throw.
       assert.deepEqual(okPrompts(drainProject(root, CWD)), ["z-new", "a-old"]);
     } finally {
-      fs.chmodSync(sealed, 0o644); // restore before cleanup
+      unseal(); // restore before cleanup
     }
+    // The drain is read-only: the sealed file and its siblings are untouched.
+    assert.deepEqual(fs.readdirSync(dir).sort(), namesBefore);
+    assert.deepEqual(fs.readFileSync(sealed), sealedBytes);
+    // Once readable again, its fresh-mtime ts (150) sorts it between the two.
+    assert.deepEqual(okPrompts(drainProject(root, CWD)), [
+      "z-new",
+      "sealed-never",
+      "a-old",
+    ]);
   },
 );

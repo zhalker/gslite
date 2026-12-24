@@ -4865,8 +4865,13 @@ test("the refresh timeout composes with a source's own abort signal instead of r
 	await settle();
 	const capturedB = captured;
 	assert.ok(capturedB && !capturedB.aborted, "the second dispatch starts un-aborted");
-	await new Promise((resolve) => setTimeout(resolve, 250));
-	assert.ok(capturedB!.aborted, "the window's expiry aborts the composed signal too");
+	// Wait for the 100 ms window's abort event itself, bounded at 2 s, instead of a fixed sleep that a
+	// loaded runner can outlast before the window's timer fires.
+	await new Promise<void>((resolve) => {
+		const bound = setTimeout(resolve, 2000);
+		capturedB.addEventListener("abort", () => { clearTimeout(bound); resolve(); }, { once: true });
+	});
+	assert.ok(capturedB.aborted, "the window's expiry aborts the composed signal too");
 });
 
 // A provider whose credential resolution outlives its window must never start

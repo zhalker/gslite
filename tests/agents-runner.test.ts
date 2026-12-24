@@ -118,6 +118,23 @@ test("S2: only a verifier with allocated scratch redirects Playwright MCP output
 	}
 });
 
+// gentle-shell#2818: the verifier's non-Git scratch copy calls the packaged helper through this variable;
+// a stale value inherited by another agent must never reach it.
+test("#2818: runner exposes the packaged scratch-copy helper only to the verifier", async () => {
+	for (const name of ["gentle-ai-verify", "explore"]) {
+		const h = harness();
+		const task = h.runner.run(request({ agent: { ...explorer, name }, env: { GENTLE_PI_VERIFIER_COPY_SCRATCH: "/stale/copy-scratch.mjs" } }));
+		await tick();
+		const helper = h.spawnOptions[0].env.GENTLE_PI_VERIFIER_COPY_SCRATCH;
+		if (name === "gentle-ai-verify") {
+			assert.ok(helper && isAbsolute(helper) && existsSync(helper), String(helper));
+			assert.equal(basename(helper), "copy-scratch.mjs");
+			assert.equal(dirname(helper), dirname(h.spawnOptions[0].env.GENTLE_PI_VERIFIER_PREPARER!));
+		} else assert.equal(helper, undefined);
+		h.runner.cancel(task.id); await tick();
+	}
+});
+
 test("#3009: runner exposes the packaged preparer only to the verifier", async () => {
 	for (const name of ["gentle-ai-verify", "explore"]) {
 		const h = harness();

@@ -65,7 +65,9 @@ function setup(commandPrefix?: string) {
 		onSettled: (job) => settled.push(job),
 	});
 	const tick = (ms: number) => { clock += ms; };
-	return { dir, fake, settled, registry, tick, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+	// On Windows a running job's log file can land while the recursive removal is
+	// walking the directory; retry the bounded ENOTEMPTY/EPERM teardown race.
+	return { dir, fake, settled, registry, tick, cleanup: () => rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) };
 }
 
 // Settling closes the job's log file first, which takes real I/O turns.
