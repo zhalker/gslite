@@ -34,6 +34,9 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 const MAX_ENTRIES = 1_000_000, MAX_HOPS = 40, MAX_MS = 300_000, started = performance.now();
+const LSTAT_ATTEMPTS = 5, LSTAT_DELAY_MS = 20;
+const TRANSIENT_LSTAT = new Set(["ENOENT", "EBUSY", "EPERM", "EAGAIN", "EMFILE", "ENFILE"]);
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const win32 = process.platform === "win32";
 const fail = (reason) => { throw new Error(reason); };
 const inside = (root, path) => { const rel = relative(root, path); return rel !== "" && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`); };
@@ -62,9 +65,16 @@ function checkScratch(arg, { fresh }) {
 	for (const part of relative(root, arg).split(sep)) {
 		current = join(current, part);
 		let stat;
-		try { stat = lstatSync(current); } catch { fail("scratch must be an existing directory"); }
+		for (let attempt = 0; ; attempt++) {
+			try { stat = lstatSync(current); break; }
+			catch (error) {
+				const retry = win32 && TRANSIENT_LSTAT.has(error?.code) && attempt < LSTAT_ATTEMPTS - 1;
+				if (retry) { sleep(LSTAT_DELAY_MS * (attempt + 1)); continue; }
+				fail(`scratch must be an existing directory (${current}: ${error?.code ?? error})`);
+			}
+		}
 		if (stat.isSymbolicLink()) fail("scratch must not pass through a link below the temp directory");
-		if (!stat.isDirectory()) fail("scratch must be an existing directory");
+		if (!stat.isDirectory()) fail(`scratch must be an existing directory (${current}: not a directory)`);
 	}
 	const scratch = realpath(current);
 	if (!roots.some((candidate) => inside(realpath(candidate), scratch))) fail("scratch must be under the system temp directory");

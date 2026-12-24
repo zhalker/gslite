@@ -203,6 +203,18 @@ test("copy-scratch rejects a missing, relative, misnamed, linked or out-of-temp 
 	});
 });
 
+// Windows can transiently report ENOENT while another process holds the directory; a bounded retry keeps a
+// healthy fresh scratch accepted, while a truly missing path still fails closed with the exact path and code.
+test("copy-scratch retries a transient Windows lstat failure and still validates the path", { skip: !win32 && "the retry is Windows-only" }, () => {
+	withFixture(({ root }) => {
+		const scratch = mkdtempSync(join(root, "s-"));
+		const preload = join(root, "flaky-lstat.mjs");
+		writeFileSync(preload, 'import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const real = fs.lstatSync; let left = 2; fs.lstatSync = (...args) => { if (left > 0) { left--; const error = new Error("transient"); error.code = "ENOENT"; throw error; } return real(...args); }; syncBuiltinESMExports();\n');
+		const result = runHelper(["check", scratch], process.env, ["--import", pathToFileURL(preload).href]);
+		assert.equal(result.status, 0, result.stderr);
+	});
+});
+
 // A failure partway through the repair (here an injected symlinkSync error after the first unlink) exits
 // non-zero, so the Bash copy command stops before probes; the damage stays inside the copy.
 test("copy-scratch exits non-zero when a repair fails partway and touches nothing outside the copy", { skip: !win32 && "only Windows repairs links; elsewhere every fixture link already resolves" }, () => {
@@ -247,8 +259,8 @@ test("copy-scratch check accepts a fresh temp scratch and refuses every other lo
 			["the system temp directory itself", win32 ? tmpdir() : "/tmp", /scratch must be under the system temp directory/],
 			["reached through a link", join(root, "via-link", "child"), /scratch must not pass through a link below the temp directory/],
 			["itself a link", join(root, "via-link"), /scratch must not pass through a link below the temp directory/],
-			["missing", join(root, "missing"), /scratch must be an existing directory/],
-			["a file", join(root, "a-file"), /scratch must be an existing directory/],
+			["missing", join(root, "missing"), /scratch must be an existing directory \(.*[\\/]missing: ENOENT\)/],
+			["a file", join(root, "a-file"), /scratch must be an existing directory \(.*[\\/]a-file: not a directory\)/],
 			["already holding work", occupied, /scratch already has a work entry/],
 		];
 		for (const [label, scratchArg, expected] of cases) {
