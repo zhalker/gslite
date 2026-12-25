@@ -36,10 +36,25 @@ function resolveCompactionThreshold(settings: unknown, model: ExtensionContext["
 	return window - reserve;
 }
 
+// Issue #26: `pi.getSettings()` is a synchronous JS→host round trip (it returns
+// a fresh merged snapshot and, on the Node backend, serializes the reply across
+// the bridge while the extension Worker blocks). The footer/header/statusbar
+// digests call `readCompactionThreshold` on every render pass, so repeating that
+// round trip per frame starves the extension thread and delays `ctx.ui.custom`.
+// Cache the resolved threshold per (settings provider, model identity, window):
+// the compaction settings only change through an explicit settings write, while
+// the live token count (the fast-changing part of headroom) is computed by the
+// caller and never needs a settings re-read. A transient throw is not cached.
+const resolvedThreshold = new WeakMap<object, { model: ExtensionContext["model"]; window: number | undefined; threshold: CompactionThreshold }>();
+
 /** A missing or throwing settings API must not break render or notifications. */
 export function readCompactionThreshold(pi: Pick<ExtensionAPI, "getSettings">, model: ExtensionContext["model"], window: number | undefined): CompactionThreshold {
+	const cached = resolvedThreshold.get(pi);
+	if (cached && cached.model === model && cached.window === window) return cached.threshold;
 	try {
-		return resolveCompactionThreshold(pi.getSettings?.(), model, window);
+		const threshold = resolveCompactionThreshold(pi.getSettings?.(), model, window);
+		resolvedThreshold.set(pi, { model, window, threshold });
+		return threshold;
 	} catch {
 		return null;
 	}
