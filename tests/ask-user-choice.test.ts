@@ -695,6 +695,40 @@ test("ask_user_choice emits a private balanced lifecycle around selection and ca
 	]);
 });
 
+test("ask_user_choice refuses to create a TUI dialog when its call was aborted before mount (#26)", async () => {
+	const registration = registerChoiceTool();
+	const controller = new AbortController();
+	const reason = new DOMException("Choice call aborted", "AbortError");
+	const theme: ChoiceTheme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
+	let mounted = false;
+	let submitted = false;
+	const execution = registration.tool.execute(
+		"late-choice",
+		{ question: "Proceed?", options, allowCustomResponse: false },
+		controller.signal,
+		undefined,
+		{
+			mode: "tui",
+			ui: {
+				custom: async (factory: ChoiceCustomFactory) => {
+					await Promise.resolve();
+					controller.abort(reason);
+					const component = factory({ requestRender() {} }, theme, undefined, () => { submitted = true; });
+					mounted = true;
+					component.handleInput("\r");
+				},
+			},
+		},
+	);
+	await assert.rejects(execution, (error) => error === reason);
+	assert.equal(mounted, false);
+	assert.equal(submitted, false);
+	assert.deepEqual(registration.emittedEvents(), [
+		{ channel: "gentle-pi:ask-user-choice:blocked", data: { active: true } },
+		{ channel: "gentle-pi:ask-user-choice:blocked", data: { active: false } },
+	]);
+});
+
 test("ask_user_choice settles its lifecycle after a custom UI error and emits nothing outside the TUI", async () => {
 	const failedRegistration = registerChoiceTool();
 	const customError = new Error("custom UI failed");

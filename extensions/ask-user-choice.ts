@@ -273,6 +273,8 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 			try {
 				pi.events.emit(ASK_USER_CHOICE_BLOCKED_EVENT, { active: true });
 				selection = await ctx.ui.custom<ChoiceResult | undefined>((tui, theme, keybindings, done) => {
+					// The host can invoke the factory after the tool call was cancelled.
+					_signal?.throwIfAborted();
 					const list = new NativeChoiceList(items, {
 						selectedPrefix: (text) => theme.fg("accent", text),
 						selectedText: (text) => theme.fg("accent", text),
