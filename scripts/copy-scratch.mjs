@@ -60,7 +60,7 @@ function checkScratch(arg, { fresh }) {
 	if (arg.split(/[\\/]+/).some((part) => part === "." || part === "..")) fail("scratch must not contain . or .. segments");
 	const roots = tempRoots();
 	const root = roots.find((candidate) => inside(candidate, arg));
-	if (!root) fail("scratch must be under the system temp directory");
+	if (!root) fail(`scratch must be under the system temp directory (arg=${arg}; tmpdir=${tmpdir()}; roots=${roots.join("|")})`);
 	let current = root;
 	for (const part of relative(root, arg).split(sep)) {
 		current = join(current, part);
@@ -77,7 +77,7 @@ function checkScratch(arg, { fresh }) {
 		if (!stat.isDirectory()) fail(`scratch must be an existing directory (${current}: not a directory) [arg=${arg}; env.s=${process.env.s ?? ""}; tmpdir=${tmpdir()}]`);
 	}
 	const scratch = realpath(current);
-	if (!roots.some((candidate) => inside(realpath(candidate), scratch))) fail("scratch must be under the system temp directory");
+	if (!roots.some((candidate) => inside(realpath(candidate), scratch))) fail(`scratch must be under the system temp directory (arg=${arg}; realpath=${scratch}; roots=${roots.join("|")})`);
 	if (!win32) {
 		const stat = lstatSync(scratch);
 		if (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) fail("scratch must be owned by you and writable by nobody else");

@@ -290,14 +290,24 @@ const SCRATCH_SHELL = process.platform === "win32" ? getShellConfig().shell : "b
 // Git Bash's tar cannot open a native `C:\...` directory (`tar: C\:\\Users\\...: Cannot open`), and a
 // verifier's own `s=$(mktemp -d)` is POSIX form, so Windows hands the shell `cygpath -u` of the
 // scratch and proves it maps back to that same directory. POSIX passes the path unchanged.
-// Git Bash mounts /tmp as the process temp directory (usertemp), so TMP/TEMP/TMPDIR overrides
-// for the copy command must be present for this conversion too or /tmp maps to another place.
+// Git Bash mounts /tmp as the process temp directory (usertemp), whose resolution follows
+// TMP/TEMP/TMPDIR; converting a path under it via /tmp makes the shell path depend on which
+// process converts it. Use the drive's cygdrive path instead, which does not depend on temp.
 function shellPath(path: string, env: NodeJS.ProcessEnv = process.env): string {
 	if (process.platform !== "win32") return path;
 	const cygpath = (flag: string, p: string) => spawnSync(SCRATCH_SHELL, ["-c", `cygpath ${flag} -- "$p"`], { env: { ...env, p }, encoding: "utf8" });
-	const posix = cygpath("-u", path);
-	assert.equal(posix.status, 0, posix.stderr);
-	const converted = posix.stdout.trim();
+	let converted: string;
+	const drive = /^([A-Za-z]):[\\/](.*)$/.exec(path);
+	if (drive) {
+		const driveRoot = cygpath("-u", `${drive[1]}:\\`);
+		assert.equal(driveRoot.status, 0, driveRoot.stderr);
+		const prefix = driveRoot.stdout.trim().replace(/\/+$/, "");
+		converted = `${prefix}/${drive[2].replaceAll("\\", "/")}`;
+	} else {
+		const posix = cygpath("-u", path);
+		assert.equal(posix.status, 0, posix.stderr);
+		converted = posix.stdout.trim();
+	}
 	const back = cygpath("-w", converted);
 	assert.ok(/^\/[^/]/.test(converted) && back.status === 0 && back.stdout.trim().toLowerCase() === path.toLowerCase(),
 		`shell path ${converted} must map back to the scratch ${path}: ${back.stderr}`);
