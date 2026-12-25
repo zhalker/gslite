@@ -297,31 +297,31 @@ test("buildShellBarModel shortens the home directory and hides effort for non-re
 });
 
 test("the context gauge uses the active model's reserve, then the ordinary reserve, then Pi's default", () => {
-	const { pi } = fakePi();
-	const { ctx } = fakeContext();
-	const model = ctx.model!;
-	ctx.getContextUsage = () => ({ contextWindow: 1_048_576, tokens: 524_288, percent: 50 });
-	Object.assign(ctx.sessionManager, { getLeafId: () => "same-leaf" });
-	let compaction: ReturnType<ExtensionAPI["getSettings"]>["compaction"] = {
-		reserveTokens: 209_715,
-		modelOverrides: { [`${model.provider}/${model.id}`]: { reserveTokens: 419_430 } },
+	// Issue #26: readCompactionThreshold memoizes its settings read per model and
+	// window, so each resolution case runs against a fresh settings provider and
+	// model identity instead of mutating one shared settings object between reads.
+	const render = (compaction: unknown, provider: string): string => {
+		const { pi } = fakePi();
+		const { ctx } = fakeContext();
+		const model = ctx.model!;
+		ctx.model = { ...model, provider };
+		ctx.getContextUsage = () => ({ contextWindow: 1_048_576, tokens: 524_288, percent: 50 });
+		Object.assign(ctx.sessionManager, { getLeafId: () => "same-leaf" });
+		pi.getSettings = () => ({ compaction } as ReturnType<ExtensionAPI["getSettings"]>);
+		const memo = createFooterStatusMemo({
+			pi, ctx, footerData: { getGitBranch: () => null, getExtensionStatuses: () => new Map(),
+				getAvailableProviderCount: () => 1, onBranchChange: () => () => {} },
+			usage: () => undefined, profile: () => undefined, jobs: () => undefined, review: () => undefined,
+			visualSettings: () => undefined, cardStyle: () => undefined,
+		});
+		return renderShellBar(memo.model(), plainTheme, 160)[0].split(" ⟡ ").find(segment => segment.startsWith("ctx "));
 	};
-	pi.getSettings = () => ({ compaction });
-	const memo = createFooterStatusMemo({
-		pi, ctx, footerData: { getGitBranch: () => null, getExtensionStatuses: () => new Map(),
-			getAvailableProviderCount: () => 1, onBranchChange: () => () => {} },
-		usage: () => undefined, profile: () => undefined, jobs: () => undefined, review: () => undefined,
-		visualSettings: () => undefined, cardStyle: () => undefined,
-	});
-	const context = () => renderShellBar(memo.model(), plainTheme, 160)[0].split(" ⟡ ").find(segment => segment.startsWith("ctx "));
-	assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 50% (105k to compact)");
+	const key = "openai-codex/gpt-5.5";
+	assert.equal(render({ reserveTokens: 209_715, modelOverrides: { [key]: { reserveTokens: 419_430 } } }, "openai-codex"), "ctx ▰▰▰▰▱▱▱▱ 50% (105k to compact)");
 	// Same model ID, different provider: the override no longer applies.
-	ctx.model = { ...model, provider: "openai" };
-	assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 50% (315k to compact)");
-	compaction = { modelOverrides: { [`${ctx.model.provider}/${ctx.model.id}`]: { keepRecentTokens: 33_000 } } };
-	assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 50% (508k to compact)");
-	compaction = { ...compaction, enabled: false };
-	assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 50% (compact off)");
+	assert.equal(render({ reserveTokens: 209_715, modelOverrides: { [key]: { reserveTokens: 419_430 } } }, "openai"), "ctx ▰▰▰▰▱▱▱▱ 50% (315k to compact)");
+	assert.equal(render({ modelOverrides: { "openai/gpt-5.5": { keepRecentTokens: 33_000 } } }, "openai"), "ctx ▰▰▰▰▱▱▱▱ 50% (508k to compact)");
+	assert.equal(render({ enabled: false }, "openai"), "ctx ▰▰▰▰▱▱▱▱ 50% (compact off)");
 });
 
 test("invalid or unreadable compaction settings leave the context gauge usable without guessing a threshold", () => {

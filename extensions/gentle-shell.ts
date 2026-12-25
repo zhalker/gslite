@@ -344,8 +344,10 @@ export function createFooterStatusMemo(deps: FooterStatusMemoDeps): { key(): str
 		const stats = sessionStats(ctx);
 		const model = ctx.model;
 		return JSON.stringify([
-			// Without leaf identity, use the computed stats by value. Keep the
-			// live compaction setting in the key even when the session is idle.
+			// Without leaf identity, use the computed stats by value. The headroom
+			// still changes with the live token count; its compaction threshold is
+			// memoized per model/window in readCompactionThreshold (issue #26) so
+			// the settings are not re-read on every frame.
 			statsKey ? [statsKey[0], statsKey[1], statsKey[2]] : stats,
 			contextHeadroom(pi, model, stats.usage),
 			model?.id ?? null,
