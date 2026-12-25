@@ -529,9 +529,10 @@ async function readOptional(path: string): Promise<Buffer | undefined> {
 const WINDOWS_REPLACE_ATTEMPTS = 8, WINDOWS_REPLACE_DELAY_MS = 20;
 const WINDOWS_REPLACE_CODES = new Set(["EACCES", "EBUSY", "EPERM"]);
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-async function replaceFile(temporary: string, path: string): Promise<void> {
+type ReplaceFile = (from: string, to: string) => Promise<void>;
+async function replaceFile(temporary: string, path: string, renameFile: ReplaceFile = rename): Promise<void> {
 	for (let attempt = 0; ; attempt++) {
-		try { await rename(temporary, path); return; }
+		try { await renameFile(temporary, path); return; }
 		catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (process.platform !== "win32" || !code || !WINDOWS_REPLACE_CODES.has(code) || attempt >= WINDOWS_REPLACE_ATTEMPTS - 1) throw error;
@@ -901,6 +902,7 @@ async function startSkillRegistryWatcher(
 }
 
 export const __testing = {
+	replaceFile,
 	projectSkillDirs,
 	userSkillDirs,
 	findSkillFiles,
