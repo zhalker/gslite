@@ -44,10 +44,10 @@ If you want the fuller harness, with everything gentle-shell ships, use [gentle-
 
 ### Standalone global command (pi-rust)
 
-Install the `gslite` command globally from a release tag. See [GitHub releases](https://github.com/zhalker/gslite/releases/latest) for the latest tag and substitute it below; this pinned example uses `v0.5.4`, the latest release:
+Install the `gslite` command globally from a release tag. See [GitHub releases](https://github.com/zhalker/gslite/releases/latest) for the latest tag and substitute it below; this pinned example uses `v0.5.5`, the latest release:
 
 ```sh
-pnpm add -g "github:zhalker/gslite#v0.5.4"
+pnpm add -g "github:zhalker/gslite#v0.5.5"
 gslite
 ```
 
