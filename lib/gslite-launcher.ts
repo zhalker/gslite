@@ -815,8 +815,10 @@ export function gsliteOwnedDirs(layout: GsliteLayout): string[] {
 // runs (the fail-closed fallback). `takeover` (issue #45): `--no-extensions`,
 // then each of `extensionPaths` with `--extension`: GSLite's extensions
 // directory, the linked home's other package directories, its local
-// extensions directory and the enabled `builtin:<name>` extensions.
-export type GsliteLaunch = { mode: "full" } | { mode: "defer" } | { mode: "takeover"; extensionPaths: string[] };
+// extensions directory and the enabled `builtin:<name>` extensions. The
+// checked project directory travels with the child injection signal so a
+// delegated child in another project does not inherit the takeover.
+export type GsliteLaunch = { mode: "full" } | { mode: "defer" } | { mode: "takeover"; extensionPaths: string[]; projectCwd?: string };
 
 // true/omitted is `full` and false is `defer`, as before takeovers existed.
 function launchOf(value: boolean | GsliteLaunch | undefined): GsliteLaunch {
@@ -859,7 +861,11 @@ export function buildGsliteEnv(baseEnv: Env, layout: GsliteLayout, options: Gsli
 	env.GENTLE_PI_AGENTS_PI = quotePiCommand(options.piRustBin);
 	const launch = options.launch ?? launchOf(options.injectPackage);
 	if (launch.mode === "defer") delete env[CHILD_PACKAGE_INJECTION_ENV];
-	else if (launch.mode === "takeover") env[CHILD_PACKAGE_INJECTION_ENV] = encodeChildPackageInjection({ noExtensions: true, extensionPaths: [...launch.extensionPaths] });
+	else if (launch.mode === "takeover") env[CHILD_PACKAGE_INJECTION_ENV] = encodeChildPackageInjection({
+		noExtensions: true,
+		extensionPaths: [...launch.extensionPaths],
+		...(launch.projectCwd === undefined ? {} : { projectCwd: launch.projectCwd }),
+	});
 	else env[CHILD_PACKAGE_INJECTION_ENV] = encodeChildPackageInjection({ noExtensions: false, extensionPaths: [options.packageRoot] });
 	// GSLite's extensions import Node modules, so pi-rust must host them on Node.
 	if (!env.PI_EXTENSION_RUNTIME) env.PI_EXTENSION_RUNTIME = "node";
@@ -1828,7 +1834,7 @@ async function gsliteLaunch(layout: GsliteLayout, args: readonly string[], deps:
 	if (decision === true) return { mode: "full" };
 	if (decision === false) return { mode: "defer" };
 	const extensionPaths = await takeoverExtensionPaths(layout, decision, deps);
-	return extensionPaths ? { mode: "takeover", extensionPaths } : { mode: "defer" };
+	return extensionPaths ? { mode: "takeover", extensionPaths, projectCwd: nodePath.resolve(decision.cwd) } : { mode: "defer" };
 }
 
 // The owned launcher dispatcher `gslite bundled-install` writes into `<home>/bin`

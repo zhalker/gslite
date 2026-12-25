@@ -49,7 +49,7 @@ import { resolveBackgroundSubagentsPolicy } from "../lib/background-subagents-po
 import { installBackgroundCacheWarming } from "../lib/background-cache-warming.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, TASK_EVENT, TASK_STATUS, TaskStore, type AskRequest, type TaskRecord } from "../lib/agents-protocol.ts";
 import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type RunningTool, type TaskRequest } from "../lib/agents-runner.ts";
-import { parseChildPackageInjection } from "../lib/child-package-injection.ts";
+import { CHILD_PACKAGE_INJECTION_ENV, childPackageInjectionAppliesToCwd, parseChildPackageInjection } from "../lib/child-package-injection.ts";
 import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
 import { ActiveSessionClient, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
 import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
@@ -236,9 +236,9 @@ export function childContextExtensionPaths(exists: (path: string) => boolean = e
 // host env carries that exact set and every child loads it too, which already
 // includes the curated entries. Without a valid signal (declared package,
 // regular gentle-pi, malformed value) children keep the curated entries.
-function childExtensionRequest(env: NodeJS.ProcessEnv, curated: string[] | undefined): Pick<TaskRequest, "extensionPaths" | "noExtensions"> {
+function childExtensionRequest(env: NodeJS.ProcessEnv, curated: string[] | undefined, childCwd: string): Pick<TaskRequest, "extensionPaths" | "noExtensions"> {
 	const injection = parseChildPackageInjection(env);
-	if (injection) return { extensionPaths: [...injection.extensionPaths], ...(injection.noExtensions ? { noExtensions: true } : {}) };
+	if (injection && childPackageInjectionAppliesToCwd(injection, childCwd)) return { extensionPaths: [...injection.extensionPaths], ...(injection.noExtensions ? { noExtensions: true } : {}) };
 	return curated && curated.length > 0 ? { extensionPaths: [...curated] } : {};
 }
 
@@ -2670,8 +2670,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			childEnv[CONTROLLED_ENGINEERING_ENV] = controlledRole;
 		}
 		if (foreign) for (const key of inheritedUnsafeGitEnvironmentKeys(childEnv)) delete childEnv[key];
-		const extensions = childExtensionRequest(deps.env, deps.childExtensionPaths);
-		if (profile.tier && !parseChildPackageInjection(deps.env)) {
+		const childCwd = target ?? parentWorktreeRoot;
+		const inheritedInjection = parseChildPackageInjection(deps.env);
+		if (inheritedInjection && !childPackageInjectionAppliesToCwd(inheritedInjection, childCwd)) delete childEnv[CHILD_PACKAGE_INJECTION_ENV];
+		const extensions = childExtensionRequest(deps.env, deps.childExtensionPaths, childCwd);
+		if (profile.tier && !parseChildPackageInjection(childEnv)) {
 			const fastPath = fileURLToPath(new URL("./gentle-fast.ts", import.meta.url));
 			if (existsSync(fastPath)) extensions.extensionPaths = [...new Set([...(extensions.extensionPaths ?? []), fastPath])];
 		}

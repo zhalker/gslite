@@ -1,4 +1,4 @@
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve as resolvePath } from "node:path";
 
 // #1690: the gentle-shell launcher injects the gentle-pi package into the
 // parent pi with `-e` instead of a settings declaration, so delegated children
@@ -18,6 +18,11 @@ export interface ChildPackageInjection {
 	// --no-extensions turns off, as exact `builtin:<name>` entries in the same
 	// list (issue #45).
 	extensionPaths: string[];
+	// The working directory of the project whose settings the launcher checked
+	// for a takeover. A delegated child may inherit the takeover only when it
+	// starts in that same project; another project must keep its own settings
+	// discovery (CodeRabbit review of #60).
+	projectCwd?: string;
 }
 
 const BUILTIN_EXTENSION_ENTRY = /^builtin:[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -27,6 +32,7 @@ export function encodeChildPackageInjection(value: ChildPackageInjection): strin
 		version: CHILD_PACKAGE_INJECTION_VERSION,
 		noExtensions: value.noExtensions,
 		extensionPaths: value.extensionPaths,
+		...(value.projectCwd === undefined ? {} : { projectCwd: value.projectCwd }),
 	});
 }
 
@@ -57,7 +63,34 @@ export function parseChildPackageInjection(
 		if (!BUILTIN_EXTENSION_ENTRY.test(path) && !pathFlavor.isAbsolute(path)) return undefined;
 		extensionPaths.push(path);
 	}
-	return { noExtensions: record.noExtensions, extensionPaths };
+	const rawProjectCwd = record.projectCwd;
+	let projectCwd: string | undefined;
+	if (rawProjectCwd !== undefined) {
+		if (typeof rawProjectCwd !== "string" || rawProjectCwd.length === 0 || !pathFlavor.isAbsolute(rawProjectCwd)) return undefined;
+		projectCwd = rawProjectCwd;
+	}
+	return {
+		noExtensions: record.noExtensions,
+		extensionPaths,
+		...(projectCwd === undefined ? {} : { projectCwd }),
+	};
+}
+
+// Whether a delegated child starts in the project whose settings a takeover
+// checked. Signals without a recorded project (package-root injection and
+// older signals) keep applying everywhere.
+export function childPackageInjectionAppliesToCwd(
+	injection: ChildPackageInjection,
+	cwd: string,
+	pathFlavor: { resolve(path: string): string } = { resolve: resolvePath },
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	if (injection.projectCwd === undefined) return true;
+	const normalize = (value: string) => {
+		const resolved = pathFlavor.resolve(value);
+		return platform === "win32" ? resolved.toLowerCase() : resolved;
+	};
+	return normalize(cwd) === normalize(injection.projectCwd);
 }
 
 // Plain argv elements for a child pi: spawned without a shell, so no quoting.

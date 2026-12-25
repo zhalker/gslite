@@ -1255,11 +1255,11 @@ function assertDeferred(d: ReturnType<typeof settingsRun>, args: readonly string
 
 // Issue #45: a confirmed linked gentle-pi whose project adds no package or
 // extension (no `.pi/extensions` either) is taken over, not deferred to.
-function assertLinkedTakeover(d: Pick<ReturnType<typeof settingsRun>, "spawned" | "err">, args: readonly string[], label: string) {
+function assertLinkedTakeover(d: Pick<ReturnType<typeof settingsRun>, "spawned" | "err">, args: readonly string[], label: string, checkedCwd = projectCwd) {
 	const paths = [gsliteExtensionsDir, ...builtinEntries];
 	assert.equal(d.spawned.length, 1, label);
 	assert.deepEqual(d.spawned[0].args, takeoverArgs(paths, args), label);
-	assert.deepEqual(parseChildPackageInjection(d.spawned[0].env), { noExtensions: true, extensionPaths: paths }, label);
+	assert.deepEqual(parseChildPackageInjection(d.spawned[0].env), { noExtensions: true, extensionPaths: paths, projectCwd: checkedCwd }, label);
 	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome, label);
 	assert.deepEqual(d.err, [], label);
 }
@@ -2355,7 +2355,7 @@ test("a linked Git worktree without its own project settings is checked against 
 		assert.deepEqual(d.err, [], label);
 	};
 	// Issue #45: project settings that add nothing let the takeover run.
-	const tookOver = (d: Awaited<ReturnType<typeof run>>, args: string[], label: string) => assertLinkedTakeover(d, [...args, "-p", "hi"], label);
+	const tookOver = (d: Awaited<ReturnType<typeof run>>, args: string[], label: string) => assertLinkedTakeover(d, [...args, "-p", "hi"], label, wt);
 	const mainSettings = join(main, ".pi", "settings.json");
 	const uncertain = (settings: string) => `gslite: ${settings} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
 	const replaces = (settings: string) => `gslite: ${settings} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`;
@@ -2585,6 +2585,9 @@ test("invocation and env build the full, deferred and takeover launch shapes", (
 	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, ["extensions", "list"], takeover), { command: piRustBin, args: ["extensions", "list"] });
 	const taken = buildGsliteEnv({ [CHILD_PACKAGE_INJECTION_ENV]: outerSignal }, layout, { ...options, launch: takeover });
 	assert.deepEqual(JSON.parse(taken[CHILD_PACKAGE_INJECTION_ENV]!), { version: 1, noExtensions: true, extensionPaths: takeover.extensionPaths });
+	const tied = { ...takeover, projectCwd: "/work/project" };
+	const tiedEnv = buildGsliteEnv({ [CHILD_PACKAGE_INJECTION_ENV]: outerSignal }, layout, { ...options, launch: tied });
+	assert.deepEqual(parseChildPackageInjection(tiedEnv), { noExtensions: true, extensionPaths: takeover.extensionPaths, projectCwd: "/work/project" });
 	assert.equal(CHILD_PACKAGE_INJECTION_ENV in buildGsliteEnv({ [CHILD_PACKAGE_INJECTION_ENV]: outerSignal }, layout, { ...options, launch: { mode: "defer" } }), false);
 	assert.equal(buildGsliteEnv({ [CHILD_PACKAGE_INJECTION_ENV]: outerSignal }, layout, { ...options, launch: { mode: "full" } })[CHILD_PACKAGE_INJECTION_ENV], injectedSignal);
 });
@@ -2624,8 +2627,8 @@ function assertTakenOver(d: ReturnType<typeof takeoverRun>, paths: readonly stri
 	assert.equal(d.spawned.length, 1, label);
 	assert.deepEqual(d.spawned[0].args, takeoverArgs(paths, args), label);
 	assert.equal(d.spawned[0].args.includes(packageRoot), false, `${label}: never the GSLite package root`);
-	assert.deepEqual(JSON.parse(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV]!), { version: 1, noExtensions: true, extensionPaths: [...paths] }, label);
-	assert.deepEqual(parseChildPackageInjection(d.spawned[0].env), { noExtensions: true, extensionPaths: [...paths] }, label);
+	assert.deepEqual(JSON.parse(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV]!), { version: 1, noExtensions: true, extensionPaths: [...paths], projectCwd }, label);
+	assert.deepEqual(parseChildPackageInjection(d.spawned[0].env), { noExtensions: true, extensionPaths: [...paths], projectCwd }, label);
 	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome, label);
 	assert.equal(d.spawned[0].env.GENTLE_SHELL_CONFIG_HOME, linkedConfigHome, label);
 	assert.deepEqual(d.prepared.map(gsliteOwnedDirs), [[join(userHome, ".gslite")]], `${label}: only the GSLite state root is prepared`);
