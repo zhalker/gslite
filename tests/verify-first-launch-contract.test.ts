@@ -290,9 +290,11 @@ const SCRATCH_SHELL = process.platform === "win32" ? getShellConfig().shell : "b
 // Git Bash's tar cannot open a native `C:\...` directory (`tar: C\:\\Users\\...: Cannot open`), and a
 // verifier's own `s=$(mktemp -d)` is POSIX form, so Windows hands the shell `cygpath -u` of the
 // scratch and proves it maps back to that same directory. POSIX passes the path unchanged.
-function shellPath(path: string): string {
+// Git Bash mounts /tmp as the process temp directory (usertemp), so TMP/TEMP/TMPDIR overrides
+// for the copy command must be present for this conversion too or /tmp maps to another place.
+function shellPath(path: string, env: NodeJS.ProcessEnv = process.env): string {
 	if (process.platform !== "win32") return path;
-	const cygpath = (flag: string, p: string) => spawnSync(SCRATCH_SHELL, ["-c", `cygpath ${flag} -- "$p"`], { env: { ...process.env, p }, encoding: "utf8" });
+	const cygpath = (flag: string, p: string) => spawnSync(SCRATCH_SHELL, ["-c", `cygpath ${flag} -- "$p"`], { env: { ...env, p }, encoding: "utf8" });
 	const posix = cygpath("-u", path);
 	assert.equal(posix.status, 0, posix.stderr);
 	const converted = posix.stdout.trim();
@@ -307,8 +309,9 @@ const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
 function runInScratch(script: string, cwd: string, s: string, extraEnv: NodeJS.ProcessEnv = {}) {
 	assert.ok(isAbsolute(s) && s.startsWith(scratch), `scratch copy target must be inside ${scratch}: ${s}`);
 	// The runner exposes the packaged link helper to the verifier (lib/agents-runner.ts).
-	const shellS = shellPath(s);
-	const env = { ...process.env, GENTLE_PI_VERIFIER_COPY_SCRATCH: join(import.meta.dirname, "..", "scripts", "copy-scratch.mjs"), ...extraEnv, s: shellS };
+	const env: NodeJS.ProcessEnv = { ...process.env, GENTLE_PI_VERIFIER_COPY_SCRATCH: join(import.meta.dirname, "..", "scripts", "copy-scratch.mjs"), ...extraEnv };
+	const shellS = shellPath(s, env);
+	env.s = shellS;
 	const seen = spawnSync(SCRATCH_SHELL, ["-c", 'printf %s "${s-}"'], { cwd, env, encoding: "utf8" });
 	assert.equal(seen.stdout, env.s, `${SCRATCH_SHELL} must receive the scratch path in $s before any write: ${seen.stderr}`);
 	// A verifier sets `s=$(mktemp -d)` as a shell variable; assign it in the script too so an
