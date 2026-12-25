@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import test from "node:test";
@@ -2171,6 +2171,44 @@ test("a process with no resolved skills cache-hits and preserves the published r
 	assert.equal(settled.result.regenerated, false, "the change must be bounded to one publish");
 	assert.equal(settled.result.reason, "cache-hit");
 	assert.deepEqual(managedFileSnapshot(fixture.registry), changedSnapshot);
+});
+
+// A real open read handle makes Windows refuse the first replace with a sharing violation.
+// Closing the handle after that observed failure lets the retry succeed; removing the retry
+// makes the first failure escape, so this regression test cannot pass without it.
+test("replaceFile retries a Windows sharing violation and publishes on the next attempt (#3020)", { skip: process.platform !== "win32" && "Windows rename sharing violation" }, async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-pi-replace-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const target = join(root, "target.json");
+	const temporary = join(root, ".target.json.tmp");
+	writeFileSync(target, "old");
+	writeFileSync(temporary, "new");
+	const handle = openSync(target, "r");
+	let closed = false;
+	const release = () => {
+		if (closed) return;
+		closed = true;
+		closeSync(handle);
+	};
+	t.after(release);
+	let attempts = 0;
+	let firstCode: string | undefined;
+	await __testing.replaceFile(temporary, target, async (from, to) => {
+		attempts += 1;
+		try { renameSync(from, to); }
+		catch (error) {
+			if (attempts === 1) {
+				firstCode = (error as NodeJS.ErrnoException).code;
+				release();
+			}
+			throw error;
+		}
+	});
+	assert.equal(attempts, 2, "the first rename fails while the reader is open and the retry succeeds after release");
+	assert.ok(["EPERM", "EACCES", "EBUSY"].includes(firstCode ?? ""), `first failure must be a sharing violation, saw ${firstCode}`);
+	assert.equal(closed, true);
+	assert.equal(readFileSync(target, "utf8"), "new");
+	assert.equal(existsSync(temporary), false);
 });
 
 const sharedCacheRoundsScript = `
