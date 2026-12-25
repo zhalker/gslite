@@ -105,7 +105,7 @@ export function resolveUserPiHome(env     , homeDir        , path             = 
 
 // The linked Pi Gentle AI config home (issue #45): Pi/Gentle AI keep model
 // profiles there, so a linked session must use it. An absolute
-// GENTLE_PI_CONFIG_HOME wins, as in Gentle AI; anything else falls back to
+// GENTLE_PI_CONFIG_HOME wins; a relative or empty value falls back to
 // ~/.pi/gentle-ai. Nested launches carry the resolved home in
 // GENTLE_SHELL_USER_PI_CONFIG_HOME because GSLite drops GENTLE_PI_CONFIG_HOME
 // for the process it starts.
