@@ -26,6 +26,7 @@ import {
 	resolveGsliteHome,
 	resolveGsliteLayout,
 	resolveHomeChoice,
+	resolveLinkedPiConfigHome,
 	resolveUserPiHome,
 	resolvePiRustOverride,
 	runGslite,
@@ -141,14 +142,14 @@ test("user Pi home resolves from the base env before GSLite overwrites it", () =
 	assert.equal(resolveUserPiHome({ GENTLE_SHELL_USER_PI_HOME: "~\\pi\\agent" }, "C:\\Users\\jane", path.win32), "C:\\Users\\jane\\pi\\agent");
 });
 
-test("resolveGsliteLayout keeps runtime and config under the GSLite root in every mode", () => {
+test("resolveGsliteLayout keeps the runtime under the GSLite root in every mode and the config there outside link mode", () => {
 	const root = join(userHome, ".gslite");
 	assert.deepEqual(resolveGsliteLayout({ mode: "isolated" }, {}, userHome), gsliteLayout(root));
 	assert.deepEqual(resolveGsliteLayout({ mode: "link" }, {}, userHome), {
 		mode: "link",
 		home: root,
 		agentDir: linkedPiHome,
-		configDir: join(root, "gentle-ai"),
+		configDir: join(userHome, ".pi", "gentle-ai"),
 		runtimeDir: join(root, "runtime", "pi-rust"),
 		ownsAgentDir: false,
 	});
@@ -156,7 +157,7 @@ test("resolveGsliteLayout keeps runtime and config under the GSLite root in ever
 	const linked = resolveGsliteLayout({ mode: "link" }, { GSLITE_HOME: custom, PI_CODING_AGENT_DIR: "/custom/pi" }, userHome);
 	assert.equal(linked.home, custom);
 	assert.equal(linked.agentDir, "/custom/pi");
-	assert.equal(linked.configDir, join(custom, "gentle-ai"));
+	assert.equal(linked.configDir, join(userHome, ".pi", "gentle-ai"), "the linked Pi config home, not <GSLITE_HOME>/gentle-ai");
 	assert.equal(linked.runtimeDir, join(custom, "runtime", "pi-rust"));
 	const chosen = resolve("/work/agent-home");
 	assert.deepEqual(resolveGsliteLayout({ mode: "path", dir: chosen }, {}, userHome), {
@@ -173,7 +174,7 @@ test("resolveGsliteLayout keeps runtime and config under the GSLite root in ever
 test("only launcher-owned directories are prepared; a linked Pi home is never created", () => {
 	const root = join(userHome, ".gslite");
 	assert.deepEqual(gsliteOwnedDirs(gsliteLayout(root)), [root, join(root, "agent"), join(root, "gentle-ai")]);
-	assert.deepEqual(gsliteOwnedDirs(resolveGsliteLayout({ mode: "link" }, {}, userHome)), [root, join(root, "gentle-ai")]);
+	assert.deepEqual(gsliteOwnedDirs(resolveGsliteLayout({ mode: "link" }, {}, userHome)), [root]);
 	const chosen = resolve("/work/agent-home");
 	assert.deepEqual(gsliteOwnedDirs(resolveGsliteLayout({ mode: "path", dir: chosen }, {}, userHome)), [root, chosen, join(root, "gentle-ai")]);
 });
@@ -300,13 +301,13 @@ test("env preserves an inherited user Pi home and explicit extension runtime", (
 	assert.equal(fallback.PI_EXTENSION_RUNTIME, "node");
 });
 
-test("linked env points pi-rust at the user Pi home and keeps GSLite config and isolation", () => {
+test("linked env points pi-rust at the user Pi home and its config home and keeps the isolation", () => {
 	const linked = resolveGsliteLayout({ mode: "link" }, {}, userHome);
 	const env = buildGsliteEnv({ GENTLE_PI_CONFIG_HOME: "/elsewhere", GENTLE_SHELL_PREFIX: "/prefix" }, linked, { packageRoot, piRustBin, userHomeDir: userHome });
 	assert.equal(env.PI_CODING_AGENT_DIR, linkedPiHome);
 	assert.equal(env.GENTLE_PI_AGENT_HOME, linkedPiHome);
 	assert.equal(env.GENTLE_SHELL_USER_PI_HOME, linkedPiHome);
-	assert.equal(env.GENTLE_SHELL_CONFIG_HOME, join(userHome, ".gslite", "gentle-ai"));
+	assert.equal(env.GENTLE_SHELL_CONFIG_HOME, join(userHome, ".pi", "gentle-ai"));
 	assert.equal(env.GSLITE_HOME, join(userHome, ".gslite"));
 	assert.equal("GENTLE_PI_CONFIG_HOME" in env, false);
 	assert.equal("GENTLE_SHELL_PREFIX" in env, false);
@@ -325,7 +326,7 @@ test("a nested linked launch still resolves the original user Pi home", () => {
 	assert.equal(innerEnv.PI_CODING_AGENT_DIR, "/user/pi-agent");
 	assert.equal(innerEnv.GENTLE_PI_AGENT_HOME, "/user/pi-agent");
 	assert.equal(innerEnv.GENTLE_SHELL_USER_PI_HOME, "/user/pi-agent");
-	assert.equal(innerEnv.GENTLE_SHELL_CONFIG_HOME, layout.configDir);
+	assert.equal(innerEnv.GENTLE_SHELL_CONFIG_HOME, join(userHome, ".pi", "gentle-ai"), "a nested linked launch uses the linked Pi config home");
 });
 
 test("env quotes a pi-rust path containing whitespace for child runners", () => {
@@ -584,7 +585,7 @@ test("--link --session spawns pi-rust on the linked Pi home with the package and
 	assert.equal(env.PI_CODING_AGENT_DIR, "/user/pi-agent");
 	assert.equal(env.GENTLE_PI_AGENT_HOME, "/user/pi-agent");
 	assert.equal(env.GENTLE_SHELL_USER_PI_HOME, "/user/pi-agent");
-	assert.equal(env.GENTLE_SHELL_CONFIG_HOME, join(custom, "gentle-ai"));
+	assert.equal(env.GENTLE_SHELL_CONFIG_HOME, "/inherited", "the absolute inherited GENTLE_PI_CONFIG_HOME is the linked config home");
 	assert.equal(env.GSLITE_HOME, custom);
 	assert.equal("GENTLE_PI_CONFIG_HOME" in env, false);
 });
@@ -1136,7 +1137,7 @@ test("a persisted link applies to sessions, setup, update, upgrade and extension
 	assert.deepEqual(prepared.map((l) => [l.mode, l.agentDir, l.ownsAgentDir]), [["link", linkedPiHome, false]]);
 	assert.deepEqual(run.spawned[0].args, ["--extension", packageRoot, "--session", "abc123"]);
 	assert.equal(run.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome);
-	assert.equal(run.spawned[0].env.GENTLE_SHELL_CONFIG_HOME, join(root, "gentle-ai"));
+	assert.equal(run.spawned[0].env.GENTLE_SHELL_CONFIG_HOME, "/inherited", "the linked config home follows the absolute inherited GENTLE_PI_CONFIG_HOME");
 	const ext = deps({ writeHomePreference: forbidden.writeHomePreference }, "link");
 	assert.equal(await runGslite(["extensions", "list"], ext.value), 7);
 	assert.deepEqual(ext.spawned[0].args, ["extensions", "list"]);
@@ -1252,6 +1253,17 @@ function assertDeferred(d: ReturnType<typeof settingsRun>, args: readonly string
 	assert.deepEqual(d.err, [], label);
 }
 
+// Issue #45: a confirmed linked gentle-pi whose project adds no package or
+// extension (no `.pi/extensions` either) is taken over, not deferred to.
+function assertLinkedTakeover(d: Pick<ReturnType<typeof settingsRun>, "spawned" | "err">, args: readonly string[], label: string, checkedCwd = projectCwd) {
+	const paths = [gsliteExtensionsDir, ...builtinEntries];
+	assert.equal(d.spawned.length, 1, label);
+	assert.deepEqual(d.spawned[0].args, takeoverArgs(paths, args), label);
+	assert.deepEqual(parseChildPackageInjection(d.spawned[0].env), { noExtensions: true, extensionPaths: paths, projectCwd: checkedCwd }, label);
+	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome, label);
+	assert.deepEqual(d.err, [], label);
+}
+
 function assertInjected(d: ReturnType<typeof settingsRun>, args: readonly string[], err: readonly string[], label: string) {
 	assert.equal(d.spawned.length, 1, label);
 	assert.deepEqual(d.spawned[0].args, ["--extension", packageRoot, ...args], label);
@@ -1281,7 +1293,7 @@ test("a linked Pi home that declares npm gentle-pi runs that package without inj
 			assert.equal(CHILD_PACKAGE_INJECTION_ENV in env, false, `${label}: no GSLite child injection, not even an inherited one`);
 			assert.equal(env.PI_CODING_AGENT_DIR, linkedPiHome, label);
 			assert.equal(env.GENTLE_PI_AGENT_HOME, linkedPiHome, label);
-			assert.equal(env.GENTLE_SHELL_CONFIG_HOME, layout.configDir, label);
+			assert.equal(env.GENTLE_SHELL_CONFIG_HOME, "/inherited", label);
 			assert.equal(env.GENTLE_PI_AGENTS_PI, piRustBin, label);
 			assert.equal(env.PI_EXTENSION_RUNTIME, "node", label);
 			assert.equal(env.PI_PROGRAM_STATUS_APP, "gslite", label);
@@ -1901,7 +1913,7 @@ test("directory extension discovery resolves a directory's own package.json entr
 	];
 	for (const [label, files] of deferred) {
 		const d = await packageTreeRun(ext, files);
-		assertDeferred(d, ["-p", "hi"], label);
+		assertLinkedTakeover(d, ["-p", "hi"], label);
 	}
 	const injected: [string, Record<string, string | Error>][] = [
 		["the listed directory's .gitignore prunes the subdirectory", { ...subEntry, "extensions/.gitignore": "sub\n" }],
@@ -1990,12 +2002,12 @@ test("listed skills, prompts and themes directories count only resources pi-rust
 	];
 	for (const [key, label, files, loads] of cases) {
 		const d = await packageTreeRun(listing(key), { ...base, ...files });
-		if (loads) assertDeferred(d, ["-p", "hi"], `${key}: ${label}`);
+		if (loads) assertLinkedTakeover(d, ["-p", "hi"], `${key}: ${label}`);
 		else assertInjected(d, ["-p", "hi"], [noLoadableWarning], `${key}: ${label}`);
 	}
 	// A listed file counts whatever its kind, as before.
 	const file = await packageTreeRun({ extensions: ["./extensions"], themes: ["./themes/dark.json"] }, { ...base, "themes/dark.json": "{}" });
-	assertDeferred(file, ["-p", "hi"], "a listed theme file");
+	assertLinkedTakeover(file, ["-p", "hi"], "a listed theme file");
 });
 
 test("a resumed session from a different project is checked against that project's settings", async () => {
@@ -2121,7 +2133,7 @@ test("the resumed session's project follows pi-rust's --session, --no-session an
 	d = await run(["--session", "new.jsonl"], { files: {} });
 	deferred(d, ["--session", "new.jsonl"], "a missing session file");
 	assert.deepEqual(d.textReads, [join(launch, "new.jsonl")]);
-	assert.deepEqual(d.existsChecks, [join(launch, ".pi", "settings.json"), join(launch, ".pi", "settings.json")]);
+	assert.deepEqual(d.existsChecks, [join(launch, ".pi", "settings.json"), join(launch, ".pi", "settings.json"), join(launch, ".pi", "extensions")]);
 	// A relative path operand without a working directory keeps the injection.
 	d = await run(["--session", "b.jsonl"], { cwd: () => { throw new Error("ENOENT: cwd"); } });
 	injected(d, ["--session", "b.jsonl"], ["gslite: could not resolve the working directory (ENOENT: cwd); injecting the GSLite package\n"], "relative path without a cwd");
@@ -2142,7 +2154,7 @@ test("the resumed session's project follows pi-rust's --session, --no-session an
 	// An existing stored directory without project settings defers.
 	d = await run(["--session", sessionOther]);
 	deferred(d, ["--session", sessionOther], "existing stored directory without .pi");
-	assert.deepEqual(d.existsChecks, [other, join(other, ".pi", "settings.json"), join(other, ".pi", "settings.json")]);
+	assert.deepEqual(d.existsChecks, [other, join(other, ".pi", "settings.json"), join(other, ".pi", "settings.json"), join(other, ".pi", "extensions")]);
 
 	// --resume lets the picker choose another project's session after the launch.
 	const resumeWarning = "gslite: --resume lets Pi open a session from another project, whose settings GSLite cannot check before the launch; injecting the GSLite package, so Pi may report resource name collisions\n";
@@ -2342,6 +2354,8 @@ test("a linked Git worktree without its own project settings is checked against 
 		assert.equal(CHILD_PACKAGE_INJECTION_ENV in d.spawned[0].env, false, label);
 		assert.deepEqual(d.err, [], label);
 	};
+	// Issue #45: project settings that add nothing let the takeover run.
+	const tookOver = (d: Awaited<ReturnType<typeof run>>, args: string[], label: string) => assertLinkedTakeover(d, [...args, "-p", "hi"], label, wt);
 	const mainSettings = join(main, ".pi", "settings.json");
 	const uncertain = (settings: string) => `gslite: ${settings} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`;
 	const replaces = (settings: string) => `gslite: ${settings} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`;
@@ -2353,7 +2367,7 @@ test("a linked Git worktree without its own project settings is checked against 
 	d = await run([], { ...linked(), [mainSettings]: filtered });
 	injected(d, [], [replaces(mainSettings)], "inherited entry without trust flags");
 	d = await run([], { ...linked(), [mainSettings]: JSON.stringify({ packages: [] }) });
-	deferred(d, [], "inherited settings without gentle-pi");
+	tookOver(d, [], "inherited settings without gentle-pi");
 	// Project packages install beside the inherited settings.
 	d = await run(["-a"], { ...linked(), [mainSettings]: JSON.stringify({ packages: ["npm:gentle-pi"] }), [join(main, ".pi", "npm", "node_modules", "gentle-pi", "package.json")]: installedManifest });
 	deferred(d, ["-a"], "inherited entry installed beside the main settings");
@@ -2368,9 +2382,9 @@ test("a linked Git worktree without its own project settings is checked against 
 
 	// The worktree's own settings file wins, even when it reads as no settings.
 	d = await run(["-a"], { ...linked(), [mainSettings]: filtered, [join(wt, ".pi", "settings.json")]: "{}" });
-	deferred(d, ["-a"], "own settings");
+	tookOver(d, ["-a"], "own settings");
 	d = await run(["-a"], { ...linked(), [mainSettings]: filtered }, { dirs: [join(wt, ".pi", "settings.json")] });
-	deferred(d, ["-a"], "own non-regular settings path");
+	tookOver(d, ["-a"], "own non-regular settings path");
 
 	// Not a linked worktree: the main checkout is never read.
 	const notLinked: [string, Record<string, string | Error>, string[]][] = [
@@ -2383,13 +2397,13 @@ test("a linked Git worktree without its own project settings is checked against 
 	for (const [label, files, dirs] of notLinked) {
 		const present = Object.fromEntries(Object.entries(files).filter(([, text]) => text !== undefined));
 		d = await run(["-a"], present, { dirs });
-		deferred(d, ["-a"], label);
+		tookOver(d, ["-a"], label);
 		assert.equal(d.settingsReads.includes(mainSettings), false, label);
 		assert.equal(d.textReads.includes(mainSettings), false, label);
 	}
 	// A `.git` file without `gitdir:` is skipped for the next ancestor.
 	d = await run(["-a"], { [join(wt, ".git")]: "not a link\n", [mainSettings]: filtered }, { dirs: [resolve("/repo/.git")] });
-	deferred(d, ["-a"], "a .git file without gitdir");
+	tookOver(d, ["-a"], "a .git file without gitdir");
 
 	// What GSLite cannot establish keeps the injection.
 	const unknown = (reason: string) => `gslite: could not establish whether ${wt} is a linked Git worktree whose project settings Pi reads from its main checkout${reason}; injecting the GSLite package\n`;
@@ -2493,6 +2507,267 @@ test("a relative GSLITE_HOME fails before provisioning", async () => {
 	const d = deps({ ...forbidden, env: { GSLITE_HOME: "rel" } });
 	assert.equal(await runGslite([], d.value), 1);
 	assert.match(d.err.join(""), /^gslite: GSLITE_HOME must be an absolute path/);
+});
+
+// ---- linked-mode parity (issue #45) ----
+
+// Pi/Gentle AI keep model profiles in the linked Pi config home, so a linked
+// session must read that home, never <GSLITE_HOME>/gentle-ai.
+const linkedConfigHome = join(userHome, ".pi", "gentle-ai");
+const customPiConfig = resolve("/data/pi-config");
+
+test("the linked Pi Gentle AI config home follows an absolute GENTLE_PI_CONFIG_HOME, else ~/.pi/gentle-ai", () => {
+	assert.equal(resolveLinkedPiConfigHome({}, userHome), linkedConfigHome);
+	assert.equal(resolveLinkedPiConfigHome({ GENTLE_PI_CONFIG_HOME: ` ${customPiConfig} ` }, userHome), customPiConfig);
+	for (const value of ["", "   ", "relative/config", "./cfg", "~/cfg"]) {
+		assert.equal(resolveLinkedPiConfigHome({ GENTLE_PI_CONFIG_HOME: value }, userHome), linkedConfigHome, JSON.stringify(value));
+	}
+	assert.equal(resolveLinkedPiConfigHome({}, "C:\\Users\\jane", path.win32), "C:\\Users\\jane\\.pi\\gentle-ai");
+	assert.equal(resolveLinkedPiConfigHome({ GENTLE_PI_CONFIG_HOME: "D:\\pi\\gentle-ai" }, "C:\\Users\\jane", path.win32), "D:\\pi\\gentle-ai");
+	assert.equal(resolveLinkedPiConfigHome({ GENTLE_PI_CONFIG_HOME: "D:pi" }, "C:\\Users\\jane", path.win32), "C:\\Users\\jane\\.pi\\gentle-ai");
+});
+
+test("a linked layout uses the linked Pi config home and the launcher owns only the GSLite state root", () => {
+	const root = join(userHome, ".gslite");
+	const linked = resolveGsliteLayout({ mode: "link" }, {}, userHome);
+	assert.equal(linked.configDir, linkedConfigHome);
+	assert.deepEqual(gsliteOwnedDirs(linked), [root]);
+	const custom = resolveGsliteLayout({ mode: "link" }, { GENTLE_PI_CONFIG_HOME: customPiConfig }, userHome);
+	assert.equal(custom.configDir, customPiConfig);
+	assert.deepEqual(gsliteOwnedDirs(custom), [root], "the linked Pi config home is never created");
+	assert.equal(resolveGsliteLayout({ mode: "link" }, { GENTLE_PI_CONFIG_HOME: "rel" }, userHome).configDir, linkedConfigHome);
+	// Isolated and --home keep GSLite's own config home whatever the env says.
+	assert.equal(resolveGsliteLayout({ mode: "isolated" }, { GENTLE_PI_CONFIG_HOME: customPiConfig }, userHome).configDir, join(root, "gentle-ai"));
+	const chosen = resolve("/work/agent-home");
+	const pathLayout = resolveGsliteLayout({ mode: "path", dir: chosen }, { GENTLE_PI_CONFIG_HOME: customPiConfig }, userHome);
+	assert.equal(pathLayout.configDir, join(root, "gentle-ai"));
+	assert.deepEqual(gsliteOwnedDirs(pathLayout), [root, chosen, join(root, "gentle-ai")]);
+});
+
+test("linked env points GSLite's config at the linked Pi config home, and nested linked launches resolve the same one", () => {
+	const base = { GENTLE_PI_CONFIG_HOME: customPiConfig, GENTLE_SHELL_PREFIX: "/prefix", PI_CODING_AGENT_DIR: "/user/pi-agent" };
+	const options = { packageRoot, piRustBin, userHomeDir: userHome };
+	const linked = resolveGsliteLayout({ mode: "link" }, base, userHome);
+	const env = buildGsliteEnv(base, linked, options);
+	assert.equal(env.GENTLE_SHELL_CONFIG_HOME, customPiConfig);
+	assert.equal("GENTLE_PI_CONFIG_HOME" in env, false);
+	assert.equal("GENTLE_SHELL_PREFIX" in env, false);
+	assert.equal(env.PI_CODING_AGENT_DIR, "/user/pi-agent");
+	// A linked launch nested in a linked or an isolated session.
+	for (const outer of [linked, layout]) {
+		const outerEnv = buildGsliteEnv(base, outer, options);
+		const nested = resolveGsliteLayout({ mode: "link" }, outerEnv, userHome);
+		assert.equal(nested.configDir, customPiConfig, outer.mode);
+		assert.equal(nested.agentDir, "/user/pi-agent", outer.mode);
+		const innerEnv = buildGsliteEnv(outerEnv, nested, options);
+		assert.equal(innerEnv.GENTLE_SHELL_CONFIG_HOME, customPiConfig, outer.mode);
+		assert.equal("GENTLE_PI_CONFIG_HOME" in innerEnv, false, outer.mode);
+	}
+	assert.equal(buildGsliteEnv({}, resolveGsliteLayout({ mode: "link" }, {}, userHome), options).GENTLE_SHELL_CONFIG_HOME, linkedConfigHome);
+	// Isolated sessions keep GSLite's own config home.
+	assert.equal(buildGsliteEnv(base, layout, options).GENTLE_SHELL_CONFIG_HOME, layout.configDir);
+});
+
+const gsliteExtensionsDir = join(packageRoot, "extensions");
+const builtinEntries = ["builtin:llama.cpp", "builtin:codemode", "builtin:tool-search", "builtin:mcp"];
+const takeoverArgs = (paths: readonly string[], args: readonly string[]) => ["--no-extensions", ...paths.flatMap((p) => ["--extension", p]), ...args];
+const npmDir = (name: string) => join(linkedPiHome, "npm", "node_modules", ...name.split("/"));
+const npmManifest = (name: string, version: unknown = "1.2.0", manifestName = name) => ({ [join(npmDir(name), "package.json")]: JSON.stringify({ name: manifestName, version, pi: { extensions: ["./extensions"] } }) });
+
+test("invocation and env build the full, deferred and takeover launch shapes", () => {
+	const takeover = { mode: "takeover" as const, extensionPaths: [gsliteExtensionsDir, "builtin:mcp"] };
+	const options = { packageRoot, piRustBin, userHomeDir: userHome };
+	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, ["-p", "hi"], { mode: "full" }), { command: piRustBin, args: ["--extension", packageRoot, "-p", "hi"] });
+	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, ["-p", "hi"], { mode: "defer" }), { command: piRustBin, args: ["-p", "hi"] });
+	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, ["-p", "hi"], takeover), { command: piRustBin, args: takeoverArgs(takeover.extensionPaths, ["-p", "hi"]) });
+	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, ["-p", "hi"], false), { command: piRustBin, args: ["-p", "hi"] });
+	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, ["-p", "hi"], true), { command: piRustBin, args: ["--extension", packageRoot, "-p", "hi"] });
+	assert.deepEqual(gsliteInvocation(packageRoot, piRustBin, ["extensions", "list"], takeover), { command: piRustBin, args: ["extensions", "list"] });
+	const taken = buildGsliteEnv({ [CHILD_PACKAGE_INJECTION_ENV]: outerSignal }, layout, { ...options, launch: takeover });
+	assert.deepEqual(JSON.parse(taken[CHILD_PACKAGE_INJECTION_ENV]!), { version: 1, noExtensions: true, extensionPaths: takeover.extensionPaths });
+	const tied = { ...takeover, projectCwd: "/work/project" };
+	const tiedEnv = buildGsliteEnv({ [CHILD_PACKAGE_INJECTION_ENV]: outerSignal }, layout, { ...options, launch: tied });
+	assert.deepEqual(parseChildPackageInjection(tiedEnv), { noExtensions: true, extensionPaths: takeover.extensionPaths, projectCwd: "/work/project" });
+	assert.equal(CHILD_PACKAGE_INJECTION_ENV in buildGsliteEnv({ [CHILD_PACKAGE_INJECTION_ENV]: outerSignal }, layout, { ...options, launch: { mode: "defer" } }), false);
+	assert.equal(buildGsliteEnv({ [CHILD_PACKAGE_INJECTION_ENV]: outerSignal }, layout, { ...options, launch: { mode: "full" } })[CHILD_PACKAGE_INJECTION_ENV], injectedSignal);
+});
+
+// A linked Pi home on an in-memory filesystem: `files` are regular files,
+// `dirs` directories (every file's parents are directories too). Nothing may
+// write: preference writes and the import filesystem are forbidden, and the
+// prepared layouts are recorded.
+interface TakeoverFixture { files?: Record<string, string | Error>; dirs?: string[]; project?: string }
+
+function takeoverRun(home: Record<string, unknown>, fixture: TakeoverFixture = {}) {
+	const files: Record<string, string | Error> = {
+		[linkedSettingsPath]: JSON.stringify(home),
+		[linkedManifestPath]: installedManifest,
+		...(fixture.project === undefined ? {} : { [projectSettingsPath]: fixture.project }),
+		...fixture.files,
+	};
+	const dirs = new Set(fixture.dirs ?? []);
+	for (const entry of [...Object.keys(files), ...dirs]) for (let dir = path.dirname(entry); dir !== path.dirname(dir); dir = path.dirname(dir)) dirs.add(dir);
+	const read = (p: string) => { const text = files[p]; if (text instanceof Error) throw text; return text; };
+	const prepared: GsliteLayout[] = [];
+	const d = deps({
+		env: { [CHILD_PACKAGE_INJECTION_ENV]: outerSignal },
+		writeHomePreference: forbidden.writeHomePreference,
+		importFs: forbidden.importFs,
+		prepareLayout: async (l) => { prepared.push(l); },
+		readAgentSettings: async (dir) => read(join(dir, "settings.json")),
+		readAgentPackageManifest: async (dir, name) => read(join(dir, "npm", "node_modules", name, "package.json")),
+		readPackageResource: async () => dirWith(["index.ts"]),
+		readTextFile: async (p) => read(p),
+		pathExists: async (p) => p in files || dirs.has(p),
+	}, "link");
+	return { ...d, prepared };
+}
+
+function assertTakenOver(d: ReturnType<typeof takeoverRun>, paths: readonly string[], args: readonly string[], label: string) {
+	assert.equal(d.spawned.length, 1, label);
+	assert.deepEqual(d.spawned[0].args, takeoverArgs(paths, args), label);
+	assert.equal(d.spawned[0].args.includes(packageRoot), false, `${label}: never the GSLite package root`);
+	assert.deepEqual(JSON.parse(d.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV]!), { version: 1, noExtensions: true, extensionPaths: [...paths], projectCwd }, label);
+	assert.deepEqual(parseChildPackageInjection(d.spawned[0].env), { noExtensions: true, extensionPaths: [...paths], projectCwd }, label);
+	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome, label);
+	assert.equal(d.spawned[0].env.GENTLE_SHELL_CONFIG_HOME, linkedConfigHome, label);
+	assert.deepEqual(d.prepared.map(gsliteOwnedDirs), [[join(userHome, ".gslite")]], `${label}: only the GSLite state root is prepared`);
+	assert.deepEqual(d.err, [], label);
+	assert.deepEqual(d.out, [], label);
+}
+
+function assertFellBack(d: ReturnType<typeof takeoverRun>, args: readonly string[], label: string) {
+	assert.equal(d.spawned.length, 1, label);
+	assert.deepEqual(d.spawned[0].args, args, label);
+	assert.equal(CHILD_PACKAGE_INJECTION_ENV in d.spawned[0].env, false, label);
+	assert.equal(d.spawned[0].env.PI_CODING_AGENT_DIR, linkedPiHome, label);
+	assert.equal(d.spawned[0].env.GENTLE_SHELL_CONFIG_HOME, linkedConfigHome, label);
+	assert.deepEqual(d.err, [], `${label}: the fallback deferral reports nothing`);
+}
+
+test("a linked home declaring only npm gentle-pi takes over with GSLite's extensions directory and the built-in extensions", async () => {
+	const cases: [string, unknown, string[], TakeoverFixture][] = [
+		["plain", "npm:gentle-pi", ["-p", "hi"], {}],
+		["pinned", "npm:gentle-pi@5.3.0", ["-p", "hi"], {}],
+		["source object", { source: "npm:gentle-pi", autoload: null }, ["-p", "hi"], {}],
+		["trusted project without packages or extensions", "npm:gentle-pi", ["-a", "-p", "hi"], { project: JSON.stringify({ theme: "dark", packages: [], extensions: [] }) }],
+		["project settings with null packages", "npm:gentle-pi", ["-p", "hi"], { project: JSON.stringify({ theme: "dark", packages: null }) }],
+	];
+	for (const [label, declaration, args, fixture] of cases) {
+		const d = takeoverRun({ defaultModel: "claude-x", packages: [declaration] }, fixture);
+		assert.equal(await runGslite(["--link", ...args], d.value), 7, label);
+		assertTakenOver(d, [gsliteExtensionsDir, ...builtinEntries], args, label);
+		assert.equal("GENTLE_PI_CONFIG_HOME" in d.spawned[0].env, false, label);
+	}
+});
+
+test("a takeover keeps the linked home's other packages, its local extensions and the enabled built-ins, in order", async () => {
+	const localPkg = join(linkedPiHome, "local-pkg");
+	const sharedPkg = resolve(linkedPiHome, "..", "shared", "pkg");
+	const localExtensions = join(linkedPiHome, "extensions");
+	const home = {
+		packages: ["npm:other-ext@^1.0.0", "npm:gentle-pi@5.3.0", "npm: @scope/tool@~2.0.0", "./local-pkg", { source: "../shared/pkg", autoload: null, skills: null }, "npm:other-ext", "npm:@zhalker/gslite", "npm:gentle-pi-tools@latest"],
+		extensions: ["-builtin:codemode", "!builtin:tool-*", "+builtin:tool-search", "!builtin:llama.?pp"],
+	};
+	const d = takeoverRun(home, { files: { ...npmManifest("other-ext", "1.4.0"), ...npmManifest("@scope/tool", "2.0.3"), ...npmManifest("gentle-pi-tools", "0.1.0") }, dirs: [localPkg, sharedPkg, localExtensions] });
+	assert.equal(await runGslite(["--link", "-p", "hi"], d.value), 7);
+	assertTakenOver(d, [gsliteExtensionsDir, npmDir("other-ext"), npmDir("@scope/tool"), localPkg, sharedPkg, npmDir("gentle-pi-tools"), localExtensions, "builtin:tool-search", "builtin:mcp"], ["-p", "hi"], "full list");
+
+	for (const [label, extensions, builtins] of [
+		["-builtin:codemode", ["-builtin:codemode"], ["builtin:llama.cpp", "builtin:tool-search", "builtin:mcp"]],
+		["!builtin:*", ["!builtin:*"], []],
+		["!builtin:* then +builtin:mcp", ["!builtin:*", "+builtin:mcp"], ["builtin:mcp"]],
+		["+ then - on the same built-in", ["+builtin:mcp", "-builtin:mcp"], ["builtin:llama.cpp", "builtin:codemode", "builtin:tool-search"]],
+		["- then + on the same built-in", ["-builtin:mcp", "+builtin:mcp"], ["builtin:llama.cpp", "builtin:codemode", "builtin:tool-search"]],
+		["+ then ! on the same built-in", ["+builtin:mcp", "!builtin:mcp"], builtinEntries],
+		["empty list", [], builtinEntries],
+		["null", null, builtinEntries],
+	] as [string, unknown, string[]][]) {
+		const only = takeoverRun({ packages: ["npm:gentle-pi"], extensions }, { dirs: [localExtensions] });
+		assert.equal(await runGslite(["--link", "-p", "hi"], only.value), 7, label);
+		assertTakenOver(only, [gsliteExtensionsDir, localExtensions, ...builtins], ["-p", "hi"], label);
+	}
+});
+
+test("a takeover the launcher cannot reconstruct faithfully falls back to the old deferral without warnings", async () => {
+	const other = npmManifest("other-ext");
+	const localPkg = join(linkedPiHome, "local-pkg");
+	const packages = (...entries: unknown[]) => ({ packages: ["npm:gentle-pi", ...entries] });
+	const cases: [string, Record<string, unknown>, TakeoverFixture][] = [
+		["a package entry with a skills filter", packages({ source: "npm:other-ext", skills: ["x"] }), { files: other }],
+		["a package entry with autoload false", packages({ source: "npm:other-ext", autoload: false }), { files: other }],
+		["a package entry with an extensions filter", packages({ source: "npm:other-ext", extensions: [] }), { files: other }],
+		["a local package entry with a themes filter", packages({ source: "./local-pkg", themes: ["x"] }), { dirs: [localPkg] }],
+		["a package entry with an unknown key", packages({ source: "npm:other-ext", enabled: true }), { files: other }],
+		["a git source", packages("git:github.com/example/tool"), {}],
+		["a github source", packages("github:example/tool"), {}],
+		["an https source", packages("https://example.com/tool.tgz"), {}],
+		["an ssh source", packages("ssh://git@example.com/tool"), {}],
+		["a git@ source", packages("git@github.com:example/tool.git"), {}],
+		["a marketplace source", packages("marketplace:tool"), {}],
+		["a file: source", packages("file:./local-pkg"), { dirs: [localPkg] }],
+		["a ~ source", packages("~/local-pkg"), { dirs: [localPkg] }],
+		["a padded local source", packages(" ./local-pkg"), { dirs: [localPkg] }],
+		["a missing local source", packages("./missing-pkg"), {}],
+		["a missing npm package", packages("npm:missing-ext"), {}],
+		["an npm package directory without a manifest", packages("npm:other-ext"), { dirs: [npmDir("other-ext")] }],
+		["an installed version the spec rejects", packages("npm:other-ext@^2.0.0"), { files: other }],
+		["a version spec GSLite cannot check", packages("npm:other-ext@not a range!"), { files: other }],
+		["an empty version spec", packages("npm:other-ext@"), { files: other }],
+		["a manifest naming another package", packages("npm:other-ext"), { files: npmManifest("other-ext", "1.2.0", "something-else") }],
+		["a manifest without a string version", packages("npm:other-ext"), { files: npmManifest("other-ext", 5) }],
+		["an unreadable manifest", packages("npm:other-ext"), { files: { [join(npmDir("other-ext"), "package.json")]: new Error("EACCES: manifest") } }],
+		["an invalid npm name", packages("npm:../escape"), {}],
+		["a local extension path in extensions", { packages: ["npm:gentle-pi"], extensions: ["./my-ext.ts"] }, {}],
+		["an absolute extension path in extensions", { packages: ["npm:gentle-pi"], extensions: [resolve("/ext/a.ts")] }, {}],
+		["a !* filter on every extension", { packages: ["npm:gentle-pi"], extensions: ["!*"] }, {}],
+		["a -path override", { packages: ["npm:gentle-pi"], extensions: ["-extensions/a.ts"] }, {}],
+		["a +path override", { packages: ["npm:gentle-pi"], extensions: ["+extensions/a.ts"] }, {}],
+		["a brace glob", { packages: ["npm:gentle-pi"], extensions: ["!builtin:{mcp,codemode}"] }, {}],
+		["a character class", { packages: ["npm:gentle-pi"], extensions: ["!builtin:[mc]*"] }, {}],
+		["a ** glob", { packages: ["npm:gentle-pi"], extensions: ["!builtin:**"] }, {}],
+		["an unknown built-in", { packages: ["npm:gentle-pi"], extensions: ["-builtin:unknown"] }, {}],
+		["a built-in glob on +", { packages: ["npm:gentle-pi"], extensions: ["+builtin:*"] }, {}],
+		["a glob on -", { packages: ["npm:gentle-pi"], extensions: ["-builtin:*"] }, {}],
+		["a plain built-in include", { packages: ["npm:gentle-pi"], extensions: ["builtin:mcp"] }, {}],
+		["a padded built-in override", { packages: ["npm:gentle-pi"], extensions: [" !builtin:mcp"] }, {}],
+		["a trailing-space built-in override", { packages: ["npm:gentle-pi"], extensions: ["!builtin:mcp "] }, {}],
+		["extensions that is not an array", { packages: ["npm:gentle-pi"], extensions: "builtin:mcp" }, {}],
+		["a non-string extensions item", { packages: ["npm:gentle-pi"], extensions: [5] }, {}],
+		["project packages", { packages: ["npm:gentle-pi"] }, { project: JSON.stringify({ packages: ["npm:other-ext"] }) }],
+		["project extensions", { packages: ["npm:gentle-pi"] }, { project: JSON.stringify({ extensions: ["./x.ts"] }) }],
+		["project extensions that are not an array", { packages: ["npm:gentle-pi"] }, { project: JSON.stringify({ extensions: "x" }) }],
+		["a project .pi/extensions directory", { packages: ["npm:gentle-pi"] }, { dirs: [join(projectPiDir, "extensions")] }],
+		["malformed project settings", { packages: ["npm:gentle-pi"] }, { project: "{ not json" }],
+	];
+	for (const [label, home, fixture] of cases) {
+		const d = takeoverRun(home, fixture);
+		assert.equal(await runGslite(["--link", "-p", "hi"], d.value), 7, label);
+		assertFellBack(d, ["-p", "hi"], label);
+	}
+	// --no-approve never reads the project, so the takeover cannot check it.
+	const untrusted = takeoverRun({ packages: ["npm:gentle-pi"] });
+	assert.equal(await runGslite(["--link", "-na", "-p", "hi"], untrusted.value), 7);
+	assertFellBack(untrusted, ["-na", "-p", "hi"], "--no-approve");
+});
+
+test("full injection is unchanged next to a takeover: no declaration, an explicit -ne, uncertain entries and subcommands", async () => {
+	const noDeclaration = takeoverRun({ packages: ["npm:other-ext"] }, { files: npmManifest("other-ext") });
+	assert.equal(await runGslite(["--link", "-p", "hi"], noDeclaration.value), 7);
+	assert.deepEqual(noDeclaration.spawned[0].args, ["--extension", packageRoot, "-p", "hi"]);
+	assert.equal(noDeclaration.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal);
+	const ne = takeoverRun({ packages: ["npm:gentle-pi"] });
+	assert.equal(await runGslite(["--link", "-ne", "-p", "hi"], ne.value), 7);
+	assert.deepEqual(ne.spawned[0].args, ["--extension", packageRoot, "-ne", "-p", "hi"]);
+	assert.equal(ne.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal);
+	const subcommand = takeoverRun({ packages: ["npm:gentle-pi"] });
+	assert.equal(await runGslite(["--link", "extensions", "list"], subcommand.value), 7);
+	assert.deepEqual(subcommand.spawned[0].args, ["extensions", "list"]);
+	assert.equal(subcommand.spawned[0].env[CHILD_PACKAGE_INJECTION_ENV], injectedSignal);
+	const uncertain = takeoverRun({ packages: [{ source: "npm:gentle-pi", extensions: [] }] });
+	assert.equal(await runGslite(["--link", "-p", "hi"], uncertain.value), 7);
+	assert.deepEqual(uncertain.spawned[0].args, ["--extension", packageRoot, "-p", "hi"]);
+	assert.deepEqual(uncertain.err, [`gslite: ${linkedSettingsPath} declares npm:gentle-pi with package options GSLite cannot confirm load all of it; injecting the GSLite package, so Pi may report resource name collisions\n`]);
 });
 
 // ---- home import-pi (T3, S3) ----
@@ -2832,13 +3107,15 @@ test("bin/gslite.mjs --link setup creates GSLite state but never the linked Pi h
 	const linked = spawnSync(process.execPath, [bin, "--link", "setup"], { env, encoding: "utf8" });
 	assert.equal(linked.status, 0, linked.stderr);
 	assert.match(linked.stdout, /ready at /);
-	assert.ok((await stat(join(home, "gentle-ai"))).isDirectory());
+	assert.ok((await stat(home)).isDirectory());
+	await assert.rejects(stat(join(home, "gentle-ai")), "a linked launch uses the linked Pi config home and never creates <GSLITE_HOME>/gentle-ai");
 	await assert.rejects(stat(join(home, "agent")));
 	await assert.rejects(stat(piHome), "the linked Pi home must not be created");
 	const chosen = join(dir, "chosen-agent");
 	const pathMode = spawnSync(process.execPath, [bin, "--home", chosen, "setup"], { env, encoding: "utf8" });
 	assert.equal(pathMode.status, 0, pathMode.stderr);
 	assert.ok((await stat(chosen)).isDirectory());
+	assert.ok((await stat(join(home, "gentle-ai"))).isDirectory(), "--home still owns <GSLITE_HOME>/gentle-ai");
 	const conflict = spawnSync(process.execPath, [bin, "--link", "--isolated"], { env, encoding: "utf8" });
 	assert.equal(conflict.status, 1);
 	assert.equal(conflict.stderr, "gslite: use only one of --link, --isolated or --home <dir>\n");
@@ -3001,13 +3278,15 @@ test("bin/gslite.mjs --link applies the extension script rules through the gener
 	assert.notEqual(declaration.status, 0, "a .d.ts is not an extension pi-rust loads, so --extension stays");
 	assert.match(declaration.stderr, /^gslite: .*package\.json lists no gentle-pi extension pi-rust would load, or resources GSLite cannot find in the installed package; injecting the GSLite package\n.*--extension/s);
 
-	// pi-rust 0.12.56 loads a subdirectory's index.ts.
+	// pi-rust 0.12.56 loads a subdirectory's index.ts, so the linked gentle-pi
+	// is taken over (issue #45): Node as pi-rust rejects --no-extensions.
 	await writeFile(join(gentlePiDir, "package.json"), manifestWith({ pi: { extensions: ["./more"] } }));
 	await writeFile(join(gentlePiDir, "more", "sub", "index.ts"), "export default function () {}\n");
 	const subIndex = run();
-	assert.equal(subIndex.status, 0, subIndex.stderr);
-	assert.equal(subIndex.stderr, "");
-	assert.deepEqual(JSON.parse(subIndex.stdout), { args: ["one"], injection: null });
+	assert.notEqual(subIndex.status, 0);
+	assert.match(subIndex.stderr, /^[^\r\n]*bad option: --no-extensions\r?\n/);
+	assert.doesNotMatch(subIndex.stderr, /gslite:/);
+	assert.equal(subIndex.stdout, "");
 });
 
 test("bin/gslite.mjs --link applies the conditional operand rule through the generated runtime", async (t) => {
@@ -3031,6 +3310,7 @@ test("bin/gslite.mjs --link applies the conditional operand rule through the gen
 	const ne = run("--mode", "-ne");
 	assert.notEqual(ne.status, 0);
 	assert.match(ne.stderr, /bad option: --extension/);
+	assert.doesNotMatch(ne.stderr, /bad option: --no-extensions/);
 	assert.doesNotMatch(ne.stderr, /bad option: --mode/);
 
 	// `--mode --no-extensions`: pi-rust 0.12.56 never consumes a `-`-prefixed
@@ -3039,21 +3319,23 @@ test("bin/gslite.mjs --link applies the conditional operand rule through the gen
 	const noext = run("--mode", "--no-extensions");
 	assert.notEqual(noext.status, 0);
 	assert.match(noext.stderr, /bad option: --extension/);
+	assert.doesNotMatch(noext.stderr, /bad option: --no-extensions/);
 	assert.doesNotMatch(noext.stderr, /bad option: --mode/);
 
 	// `--mode --foo`: --foo is an unknown flag, not -ne, so the home's
-	// gentle-pi defers (no --extension; Node rejects --mode instead).
+	// gentle-pi is taken over (issue #45; Node rejects --no-extensions, not
+	// --extension).
 	const foo = run("--mode", "--foo");
 	assert.notEqual(foo.status, 0);
-	assert.doesNotMatch(foo.stderr, /--extension/);
-	assert.match(foo.stderr, /bad option: --mode/);
+	assert.match(foo.stderr, /^[^\r\n]*bad option: --no-extensions\r?\n/);
+	assert.doesNotMatch(foo.stderr, /bad option: --mode/);
 
 	// `--mode -- -ne`: `--` ends the options, so -ne is a message and the home
-	// defers.
+	// is taken over.
 	const end = run("--mode", "--", "-ne");
 	assert.notEqual(end.status, 0);
-	assert.doesNotMatch(end.stderr, /--extension/);
-	assert.match(end.stderr, /bad option: --mode/);
+	assert.match(end.stderr, /^[^\r\n]*bad option: --no-extensions\r?\n/);
+	assert.doesNotMatch(end.stderr, /bad option: --mode/);
 });
 
 // The generated runtime and the real filesystem readers apply pi-rust
@@ -3084,17 +3366,21 @@ test("bin/gslite.mjs --link applies the ignore and resumed-session rules through
 		assert.notEqual(result.status, 0, label);
 		assert.match(result.stderr, stderr, label);
 		assert.match(result.stderr, /bad option: --extension/, label);
+		assert.doesNotMatch(result.stderr, /bad option: --no-extensions/, label);
 	};
-	const deferred = (result: ReturnType<typeof run>, args: string[], label: string) => {
-		assert.equal(result.status, 0, `${label}: ${result.stderr}`);
-		assert.equal(result.stderr, "", label);
-		assert.deepEqual(JSON.parse(result.stdout), { args, injection: null }, label);
+	// Issue #45: a confirmed linked gentle-pi is taken over; Node as pi-rust
+	// rejects the leading --no-extensions before the probe runs.
+	const tookOver = (result: ReturnType<typeof run>, _args: string[], label: string) => {
+		assert.notEqual(result.status, 0, label);
+		assert.match(result.stderr, /^[^\r\n]*bad option: --no-extensions\r?\n/, label);
+		assert.doesNotMatch(result.stderr, /gslite:/, label);
+		assert.equal(result.stdout, "", label);
 	};
 
 	// The listed directory's own index.ts loads even when its .gitignore lists it.
 	await writeFile(join(ext, "index.ts"), "export default function () {}\n");
 	await writeFile(join(ext, ".gitignore"), "index.ts\n");
-	deferred(run("one"), ["one"], "own index.ts is not filtered");
+	tookOver(run("one"), ["one"], "own index.ts is not filtered");
 	// A brace pattern is not evaluated, so an ordinary script keeps the injection.
 	await rm(join(ext, "index.ts"));
 	await writeFile(join(ext, "main.ts"), "export default function () {}\n");
@@ -3106,12 +3392,12 @@ test("bin/gslite.mjs --link applies the ignore and resumed-session rules through
 	const uncertainB = /declares npm:gentle-pi with package options GSLite cannot confirm load all of it/;
 	injected(run("-a", "--session", "missing/../b.jsonl"), uncertainB, "normalized session path");
 	// --no-session ignores it; a bare id is never read as a file.
-	deferred(run("-a", "--session", "b.jsonl", "--no-session"), ["-a", "--session", "b.jsonl", "--no-session"], "--no-session");
+	tookOver(run("-a", "--session", "b.jsonl", "--no-session"), ["-a", "--session", "b.jsonl", "--no-session"], "--no-session");
 	// A bare id may open another project's session from the shared default
 	// session directory; a custom one confines it to the launch project.
 	injected(run("-a", "--session", "bid"), /--session bid is a session id Pi looks up in its default session directory/, "session id");
 	const sessions = join(dir, "sessions");
-	deferred(run("-a", "--session", "bid", "--session-dir", sessions), ["-a", "--session", "bid", "--session-dir", sessions], "session id in a custom directory");
+	tookOver(run("-a", "--session", "bid", "--session-dir", sessions), ["-a", "--session", "bid", "--session-dir", sessions], "session id in a custom directory");
 	// A stored working directory that no longer exists keeps the injection.
 	injected(run("-a", "--session", "gone.jsonl"), /records the working directory .*gone, which does not exist/, "missing stored directory");
 	// --resume can pick another project's session.
@@ -3140,11 +3426,15 @@ test("bin/gslite.mjs --link applies manifest entries, per-kind discovery and wor
 		assert.notEqual(result.status, 0, label);
 		assert.match(result.stderr, stderr, label);
 		assert.match(result.stderr, /bad option: --extension/, label);
+		assert.doesNotMatch(result.stderr, /bad option: --no-extensions/, label);
 	};
-	const deferred = (result: ReturnType<typeof run>, args: string[], label: string) => {
-		assert.equal(result.status, 0, `${label}: ${result.stderr}`);
-		assert.equal(result.stderr, "", label);
-		assert.deepEqual(JSON.parse(result.stdout), { args, injection: null }, label);
+	// Issue #45: a confirmed linked gentle-pi is taken over; Node as pi-rust
+	// rejects the leading --no-extensions before the probe runs.
+	const tookOver = (result: ReturnType<typeof run>, _args: string[], label: string) => {
+		assert.notEqual(result.status, 0, label);
+		assert.match(result.stderr, /^[^\r\n]*bad option: --no-extensions\r?\n/, label);
+		assert.doesNotMatch(result.stderr, /gslite:/, label);
+		assert.equal(result.stdout, "", label);
 	};
 	const noLoadable = /lists no gentle-pi extension pi-rust would load/;
 
@@ -3152,7 +3442,7 @@ test("bin/gslite.mjs --link applies manifest entries, per-kind discovery and wor
 	await writeFile(join(gentlePiDir, "package.json"), installedManifest);
 	await writeFile(join(ext, "sub", "package.json"), JSON.stringify({ name: "sub", pi: { extensions: ["entry/main.ts"] } }));
 	await writeFile(join(ext, "sub", "entry", "main.ts"), "export default function () {}\n");
-	deferred(run(project, "one"), ["one"], "subdirectory manifest entry");
+	tookOver(run(project, "one"), ["one"], "subdirectory manifest entry");
 	await writeFile(join(ext, ".gitignore"), "sub\n");
 	injected(run(project, "one"), noLoadable, "ignored subdirectory");
 	await writeFile(join(ext, ".gitignore"), "");
@@ -3162,7 +3452,7 @@ test("bin/gslite.mjs --link applies manifest entries, per-kind discovery and wor
 	await writeFile(join(gentlePiDir, "themes", "README.md"), "not a theme\n");
 	injected(run(project, "one"), noLoadable, "themes README only");
 	await writeFile(join(gentlePiDir, "themes", "deep", "dark.json"), "{}\n");
-	deferred(run(project, "one"), ["one"], "nested theme");
+	tookOver(run(project, "one"), ["one"], "nested theme");
 
 	// A linked worktree without its own settings reads the main checkout's.
 	const main = join(dir, "repo", "main");
@@ -3179,7 +3469,7 @@ test("bin/gslite.mjs --link applies manifest entries, per-kind discovery and wor
 	injected(run(wt, "-a"), /main[\\/]\.pi[\\/]settings\.json declares npm:gentle-pi with package options GSLite cannot confirm load all of it/, "inherited worktree settings");
 	await mkdir(join(wt, ".pi"));
 	await writeFile(join(wt, ".pi", "settings.json"), "{}\n");
-	deferred(run(wt, "-a"), ["-a"], "own worktree settings");
+	tookOver(run(wt, "-a"), ["-a"], "own worktree settings");
 });
 
 // The generated runtime and the real filesystem readers apply pi-rust
@@ -3208,11 +3498,15 @@ test("bin/gslite.mjs --link applies strict ignore decoding, leading BOMs and --s
 		assert.notEqual(result.status, 0, label);
 		assert.match(result.stderr, stderr, label);
 		assert.match(result.stderr, /bad option: --extension/, label);
+		assert.doesNotMatch(result.stderr, /bad option: --no-extensions/, label);
 	};
-	const deferred = (result: ReturnType<typeof run>, args: string[], label: string) => {
-		assert.equal(result.status, 0, `${label}: ${result.stderr}`);
-		assert.equal(result.stderr, "", label);
-		assert.deepEqual(JSON.parse(result.stdout), { args, injection: null }, label);
+	// Issue #45: a confirmed linked gentle-pi is taken over; Node as pi-rust
+	// rejects the leading --no-extensions before the probe runs.
+	const tookOver = (result: ReturnType<typeof run>, _args: string[], label: string) => {
+		assert.notEqual(result.status, 0, label);
+		assert.match(result.stderr, /^[^\r\n]*bad option: --no-extensions\r?\n/, label);
+		assert.doesNotMatch(result.stderr, /gslite:/, label);
+		assert.equal(result.stdout, "", label);
 	};
 
 	// pi-rust skips an ignore file that is not valid UTF-8 entirely, so its
@@ -3223,18 +3517,18 @@ test("bin/gslite.mjs --link applies strict ignore decoding, leading BOMs and --s
 	injected(run("one"), /lists no gentle-pi extension pi-rust would load/, "invalid UTF-8 ignore file");
 	// A valid UTF-8 negation still re-includes it.
 	await writeFile(join(themes, ".ignore"), "!dark.json\n");
-	deferred(run("one"), ["one"], "valid UTF-8 negation");
+	tookOver(run("one"), ["one"], "valid UTF-8 negation");
 
 	// Every leading BOM of the linked settings is stripped.
 	await writeFile(join(piHome, "settings.json"), `\uFEFF\uFEFF${settings}`);
-	deferred(run("one"), ["one"], "two leading BOMs");
+	tookOver(run("one"), ["one"], "two leading BOMs");
 
 	// An exact --session-id is looked up in the shared default session
 	// directory unless a custom one confines it to the launch project.
 	injected(run("-a", "--session-id", "bid"), /--session-id bid is a session id Pi looks up in its default session directory/, "--session-id");
 	const sessions = join(dir, "sessions");
-	deferred(run("-a", "--session-id", "bid", "--session-dir", sessions), ["-a", "--session-id", "bid", "--session-dir", sessions], "--session-id in a custom directory");
-	deferred(run("-a", "--session-id", "bid", "--no-session"), ["-a", "--session-id", "bid", "--no-session"], "--session-id with --no-session");
+	tookOver(run("-a", "--session-id", "bid", "--session-dir", sessions), ["-a", "--session-id", "bid", "--session-dir", sessions], "--session-id in a custom directory");
+	tookOver(run("-a", "--session-id", "bid", "--no-session"), ["-a", "--session-id", "bid", "--no-session"], "--session-id with --no-session");
 });
 
 test("bin/gslite.mjs --link decodes the installed package manifest as strict UTF-8 like pi-rust", async (t) => {
@@ -3261,6 +3555,50 @@ test("bin/gslite.mjs --link decodes the installed package manifest as strict UTF
 	const run = spawnSync(process.execPath, [bin, "--link", probe, "one"], { env, encoding: "utf8", cwd: project });
 	assert.notEqual(run.status, 0, "an invalid UTF-8 installed manifest keeps --extension");
 	assert.match(run.stderr, /gslite: could not read .*package\.json \(.*\); injecting the GSLite package\n.*--extension/s);
+});
+
+// Issue #45 through the generated runtime and the real filesystem: Node
+// stands in for pi-rust and rejects the first launcher option, which is
+// --no-extensions for a takeover; a project .pi/extensions falls back to the
+// old deferral, where the probe runs. Neither writes the linked Pi home, the
+// linked Pi config home or <GSLITE_HOME>/gentle-ai.
+test("bin/gslite.mjs --link takes over a linked gentle-pi and never creates the linked or GSLite config homes", async (t) => {
+	const dir = await tempDir(t);
+	const bin = fileURLToPath(new URL("../bin/gslite.mjs", import.meta.url));
+	const home = join(dir, "gslite-home");
+	const piHome = join(dir, "user-pi", "agent");
+	const piConfig = join(dir, "user-pi", "gentle-ai");
+	const gentlePiDir = join(piHome, "npm", "node_modules", "gentle-pi");
+	const probe = join(dir, "probe.mjs");
+	const project = join(dir, "project");
+	await mkdir(project);
+	await mkdir(join(gentlePiDir, "extensions"), { recursive: true });
+	await writeFile(join(gentlePiDir, "extensions", "index.ts"), "export default function () {}\n");
+	await writeFile(join(gentlePiDir, "package.json"), installedManifest);
+	const settings = JSON.stringify({ packages: ["npm:gentle-pi"] });
+	await writeFile(join(piHome, "settings.json"), settings);
+	await writeFile(probe, `process.stdout.write(JSON.stringify({ args: process.argv.slice(2), injection: process.env.${CHILD_PACKAGE_INJECTION_ENV} ?? null, config: process.env.GENTLE_SHELL_CONFIG_HOME }));\n`);
+	const env: Record<string, string | undefined> = { ...process.env, GSLITE_HOME: home, GENTLE_SHELL_USER_PI_HOME: piHome, PI_CODING_AGENT_DIR: piHome, GENTLE_PI_CONFIG_HOME: piConfig, GENTLE_SHELL_USER_PI_CONFIG_HOME: undefined, PI_CODING_AGENT_SESSION_DIR: undefined, GSLITE_PI_RUST_BIN: process.execPath, [CHILD_PACKAGE_INJECTION_ENV]: outerSignal };
+	const run = (...args: string[]) => spawnSync(process.execPath, [bin, "--link", probe, ...args], { env, encoding: "utf8", cwd: project });
+
+	const takeover = run("one");
+	assert.notEqual(takeover.status, 0);
+	assert.match(takeover.stderr, /^[^\r\n]*bad option: --no-extensions\r?\n/);
+	assert.doesNotMatch(takeover.stderr, /gslite:/);
+	assert.equal(takeover.stdout, "");
+
+	await mkdir(join(project, ".pi", "extensions"), { recursive: true });
+	const deferred = run("one");
+	assert.equal(deferred.status, 0, deferred.stderr);
+	assert.equal(deferred.stderr, "");
+	assert.deepEqual(JSON.parse(deferred.stdout), { args: ["one"], injection: null, config: piConfig });
+
+	assert.equal(await readFile(join(piHome, "settings.json"), "utf8"), settings, "the linked settings are never rewritten");
+	assert.deepEqual((await readdir(piHome)).sort(), ["npm", "settings.json"], "nothing is created in the linked Pi home");
+	await assert.rejects(stat(piConfig), "the linked Pi config home is never created");
+	await assert.rejects(stat(join(home, "gentle-ai")), "a linked launch no longer creates <GSLITE_HOME>/gentle-ai");
+	await assert.rejects(stat(join(home, "agent")));
+	assert.deepEqual(await readdir(join(project, ".pi")), ["extensions"], "nothing is created in the project");
 });
 
 test("bin/gslite.mjs home link/isolated persist config.json under GSLITE_HOME without creating the linked Pi home", async (t) => {
@@ -3300,7 +3638,7 @@ test("bin/gslite.mjs home link/isolated persist config.json under GSLITE_HOME wi
 
 	const setup = run("setup");
 	assert.equal(setup.status, 0, setup.stderr);
-	assert.ok((await stat(join(home, "gentle-ai"))).isDirectory());
+	await assert.rejects(stat(join(home, "gentle-ai")), "a persisted link uses the linked Pi config home and never creates <GSLITE_HOME>/gentle-ai");
 	await assert.rejects(stat(join(home, "agent")), "a persisted link must not create the isolated agent dir");
 	await assert.rejects(stat(piHome), "a persisted link must not create the linked Pi home");
 
@@ -3319,7 +3657,7 @@ test("bin/gslite.mjs home link/isolated persist config.json under GSLITE_HOME wi
 	assert.equal(run("home").stdout, `isolated ${join(home, "agent")}\n`, "a malformed config falls back to isolated");
 	await writeFile(config, "{\"home\":\"path\"}\n");
 	assert.equal(run("home").stdout, `isolated ${join(home, "agent")}\n`, "an unknown mode falls back to isolated");
-	assert.deepEqual((await readdir(home)).sort(), ["config.json", "gentle-ai"]);
+	assert.deepEqual((await readdir(home)).sort(), ["config.json"]);
 });
 
 // Every entry under root with its type, mode and content, without following symlinks.

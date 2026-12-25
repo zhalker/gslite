@@ -1,6 +1,6 @@
 import nodePath from "node:path";
 import { constants } from "node:os";
-import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "./child-package-injection.ts";
+import { CHILD_PACKAGE_INJECTION_ENV, childPackageExtensionArgs, encodeChildPackageInjection } from "./child-package-injection.ts";
 import { OWNED_LAUNCHER_ARG, OWNED_LAUNCHER_ENV, migrationIsInteractive, runMigrationFlow, type MigrationFlowDeps, type MigrationFlowInput } from "./gslite-migration-flow.ts";
 import { BundledLauncherError } from "./gslite-bundled-launcher.ts";
 
@@ -25,9 +25,11 @@ export type GslitePersistedHome = "link" | "isolated";
 
 export const GSLITE_CONFIG_FILE = "config.json";
 
-// `home` is the launcher state root (runtime and GSLite config in every mode);
-// `agentDir` is the effective Pi agent home. The launcher never creates or
-// writes an agent dir it does not own (a linked Pi home).
+// `home` is the launcher state root (runtime in every mode, GSLite config in
+// isolated and path mode); `agentDir` is the effective Pi agent home and
+// `configDir` the Gentle AI config home (the linked Pi one in link mode). The
+// launcher never creates or writes an agent or config dir it does not own (a
+// linked Pi home and its config home).
 export interface GsliteLayout {
 	mode: GsliteHomeMode;
 	home: string;
@@ -100,9 +102,25 @@ export function resolveUserPiHome(env: Env, homeDir: string, path: PathFlavor = 
 	return expandTildePath(selected, env.HOME ?? env.USERPROFILE ?? homeDir, path);
 }
 
+// The linked Pi Gentle AI config home (issue #45): Pi/Gentle AI keep model
+// profiles there, so a linked session must use it. An absolute
+// GENTLE_PI_CONFIG_HOME wins; a relative or empty value falls back to
+// ~/.pi/gentle-ai. Nested launches carry the resolved home in
+// GENTLE_SHELL_USER_PI_CONFIG_HOME because GSLite drops GENTLE_PI_CONFIG_HOME
+// for the process it starts.
+export const USER_PI_CONFIG_HOME_ENV = "GENTLE_SHELL_USER_PI_CONFIG_HOME";
+
+export function resolveLinkedPiConfigHome(env: Env, homeDir: string, path: PathFlavor = nodePath): string {
+	for (const key of [USER_PI_CONFIG_HOME_ENV, "GENTLE_PI_CONFIG_HOME"]) {
+		const value = env[key]?.trim();
+		if (value && path.isAbsolute(value)) return value;
+	}
+	return path.join(homeDir, ".pi", "gentle-ai");
+}
+
 export function resolveGsliteLayout(choice: GsliteHomeChoice, env: Env, homeDir: string, path: PathFlavor = nodePath): GsliteLayout {
 	const layout = gsliteLayout(resolveGsliteHome(env, homeDir, path), path);
-	if (choice.mode === "link") return { ...layout, mode: "link", agentDir: resolveUserPiHome(env, homeDir, path), ownsAgentDir: false };
+	if (choice.mode === "link") return { ...layout, mode: "link", agentDir: resolveUserPiHome(env, homeDir, path), configDir: resolveLinkedPiConfigHome(env, homeDir, path), ownsAgentDir: false };
 	if (choice.mode === "path") return { ...layout, mode: "path", agentDir: choice.dir, ownsAgentDir: true };
 	return layout;
 }
@@ -785,9 +803,28 @@ async function loadsPackageResources(manifest: Record<string, unknown>, packageD
 	return true;
 }
 
-// Directories the launcher may create before a launch.
+// Directories the launcher may create before a launch. A linked layout owns
+// only the state root: the linked Pi home and its config home are the user's.
 export function gsliteOwnedDirs(layout: GsliteLayout): string[] {
+	if (layout.mode === "link") return [layout.home];
 	return layout.ownsAgentDir ? [layout.home, layout.agentDir, layout.configDir] : [layout.home, layout.configDir];
+}
+
+// How the launcher starts a session. `full`: the GSLite package root with
+// `--extension`. `defer`: nothing injected, the linked home's own gentle-pi
+// runs (the fail-closed fallback). `takeover` (issue #45): `--no-extensions`,
+// then each of `extensionPaths` with `--extension`: GSLite's extensions
+// directory, the linked home's other package directories, its local
+// extensions directory and the enabled `builtin:<name>` extensions. The
+// checked project directory travels with the child injection signal so a
+// delegated child in another project does not inherit the takeover.
+export type GsliteLaunch = { mode: "full" } | { mode: "defer" } | { mode: "takeover"; extensionPaths: string[]; projectCwd?: string };
+
+// true/omitted is `full` and false is `defer`, as before takeovers existed.
+function launchOf(value: boolean | GsliteLaunch | undefined): GsliteLaunch {
+	if (value === undefined || value === true) return { mode: "full" };
+	if (value === false) return { mode: "defer" };
+	return value;
 }
 
 export interface GsliteEnvOptions {
@@ -798,6 +835,9 @@ export interface GsliteEnvOptions {
 	// False when the agent home loads its own gentle-pi: no package is injected,
 	// so no injection signal is recorded and an inherited one is dropped.
 	injectPackage?: boolean;
+	// The launch shape; overrides injectPackage. A takeover records its exact
+	// extension list with noExtensions, so children start the same way.
+	launch?: GsliteLaunch;
 }
 
 // Child runners split GENTLE_PI_AGENTS_PI on whitespace unless it is quoted.
@@ -817,8 +857,15 @@ export function buildGsliteEnv(baseEnv: Env, layout: GsliteLayout, options: Gsli
 	env.GENTLE_PI_AGENT_HOME = layout.agentDir;
 	env.GENTLE_SHELL_CONFIG_HOME = layout.configDir;
 	env.GENTLE_SHELL_USER_PI_HOME = userPiHome;
+	env[USER_PI_CONFIG_HOME_ENV] = resolveLinkedPiConfigHome(baseEnv, options.userHomeDir, path);
 	env.GENTLE_PI_AGENTS_PI = quotePiCommand(options.piRustBin);
-	if (options.injectPackage === false) delete env[CHILD_PACKAGE_INJECTION_ENV];
+	const launch = options.launch ?? launchOf(options.injectPackage);
+	if (launch.mode === "defer") delete env[CHILD_PACKAGE_INJECTION_ENV];
+	else if (launch.mode === "takeover") env[CHILD_PACKAGE_INJECTION_ENV] = encodeChildPackageInjection({
+		noExtensions: true,
+		extensionPaths: [...launch.extensionPaths],
+		...(launch.projectCwd === undefined ? {} : { projectCwd: launch.projectCwd }),
+	});
 	else env[CHILD_PACKAGE_INJECTION_ENV] = encodeChildPackageInjection({ noExtensions: false, extensionPaths: [options.packageRoot] });
 	// GSLite's extensions import Node modules, so pi-rust must host them on Node.
 	if (!env.PI_EXTENSION_RUNTIME) env.PI_EXTENSION_RUNTIME = "node";
@@ -840,8 +887,10 @@ export function isPiRustSubcommand(args: readonly string[]): boolean {
 	return args.length > 0 && PI_RUST_SUBCOMMAND_SET.has(args[0]!);
 }
 
-export function gsliteInvocation(packageRoot: string, piRustBin: string, args: readonly string[], injectPackage = true): { command: string; args: string[] } {
-	if (!injectPackage || isPiRustSubcommand(args)) return { command: piRustBin, args: [...args] };
+export function gsliteInvocation(packageRoot: string, piRustBin: string, args: readonly string[], injectPackage: boolean | GsliteLaunch = true): { command: string; args: string[] } {
+	const launch = launchOf(injectPackage);
+	if (launch.mode === "defer" || isPiRustSubcommand(args)) return { command: piRustBin, args: [...args] };
+	if (launch.mode === "takeover") return { command: piRustBin, args: [...childPackageExtensionArgs({ noExtensions: true, extensionPaths: launch.extensionPaths }), ...args] };
 	return { command: piRustBin, args: ["--extension", packageRoot, ...args] };
 }
 
@@ -1041,7 +1090,7 @@ export function helpText(version: string, piRustVersion: string): string {
 		`  ${GSLITE_HOME_ENV}  state directory (absolute path); default ~/.gslite`,
 		"    <home>/config.json       saved home mode (gslite home link|isolated)",
 		"    <home>/agent             agent state (sessions, settings, auth)",
-		"    <home>/gentle-ai         GSLite configuration",
+		"    <home>/gentle-ai         GSLite configuration (--link uses the linked Pi ~/.pi/gentle-ai)",
 		"    <home>/runtime/pi-rust   pinned pi-rust binaries, downloaded on first use",
 		"    <home>/bin               the owned gslite launcher (gslite bundled-install)",
 		"    <home>/gslite/versions   GSLite versions installed by bundled-install/upgrade",
@@ -1575,14 +1624,16 @@ function sessionIdStaysInLaunchProject(flags: PiRunFlags, cwd: string, agentDir:
 
 // A linked Pi home whose settings declare npm gentle-pi loads that package
 // itself; injecting GSLite too would register every shared skill, prompt and
-// theme twice (issue #24), so the launch defers to the home's package. Any
-// doubt keeps the injection, so a session is never left without the package:
-// an explicit --no-extensions, options on the entry, a declared package that
-// pi-rust would not load (not installed, a version the spec rejects, listed
-// resources missing), a project entry that may replace the home's (including
-// one a linked Git worktree inherits from its main checkout), or a session
-// id that may open another project's session.
-async function injectsPackage(layout: GsliteLayout, args: readonly string[], deps: GsliteDeps): Promise<boolean> {
+// theme twice (issue #24), so the launch does not inject the package root.
+// Any doubt keeps the injection (true), so a session is never left without
+// the package: an explicit --no-extensions, options on the entry, a declared
+// package that pi-rust would not load (not installed, a version the spec
+// rejects, listed resources missing), a project entry that may replace the
+// home's (including one a linked Git worktree inherits from its main
+// checkout), or a session id that may open another project's session. False
+// defers to the home's package; a candidate is a launch whose project adds
+// no gentle-pi, which may take over (see takeoverExtensionPaths).
+async function injectsPackage(layout: GsliteLayout, args: readonly string[], deps: GsliteDeps): Promise<boolean | TakeoverCandidate> {
 	if (layout.mode !== "link" || isPiRustSubcommand(args)) return true;
 	const flags = piRunFlags(args);
 	if (flags.noExtensions) return true;
@@ -1610,7 +1661,7 @@ async function injectsPackage(layout: GsliteLayout, args: readonly string[], dep
 	}
 	const projectDir = settings.dir;
 	const project = gentlePiDeclaration(settings.text, "project");
-	if (project.status === "none") return false;
+	if (project.status === "none") return { homeText: homeSettings.text, cwd: target.cwd, projectDir, projectText: settings.text };
 	if (flags.trust !== "approve") {
 		deps.stderr.write(`gslite: ${agentSettingsPath(projectDir)} declares npm:gentle-pi, which replaces the linked home's package when Pi trusts this project; injecting the GSLite package, so Pi may report resource name collisions\n`);
 		return true;
@@ -1620,6 +1671,170 @@ async function injectsPackage(layout: GsliteLayout, args: readonly string[], dep
 		return true;
 	}
 	return !(await confirmsGentlePi(projectDir, project.sources, deps));
+}
+
+// ---- a linked gentle-pi takeover (issue #45) ----
+
+// The linked home's gentle-pi (for example an upstream release whose sidebar
+// needs a host API pi-rust does not expose) replaces GSLite's harness when the
+// launch defers to it. A takeover instead starts pi-rust with
+// --no-extensions, which turns off settings package extensions and built-ins
+// but still resolves settings package skills, prompts and themes, and passes
+// back with --extension every extension the home would have loaded except
+// gentle-pi's, plus GSLite's extensions directory (never the package root, so
+// GSLite's resources do not collide with the home's gentle-pi resources).
+
+export const GSLITE_PACKAGE = "@zhalker/gslite";
+
+// pi-rust built-in extensions, which --no-extensions turns off.
+export const PI_RUST_BUILTIN_EXTENSIONS = ["llama.cpp", "codemode", "tool-search", "mcp"] as const;
+
+interface TakeoverCandidate {
+	homeText: string | undefined;
+	// The project working directory and the `.pi` directory of the project
+	// settings that apply (a linked worktree may inherit its main checkout's).
+	cwd: string;
+	projectDir: string;
+	projectText: string | undefined;
+}
+
+const NPM_PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+
+// `npm:<name>[@<spec>]` as pi-rust reads it: the text after `npm:` is trimmed
+// and a scoped name keeps its leading `@`; undefined for a name GSLite does
+// not accept.
+function npmSource(source: string): { name: string; spec?: string } | undefined {
+	const rest = source.slice("npm:".length).trim();
+	const at = rest.indexOf("@", rest.startsWith("@") ? 1 : 0);
+	const name = at < 0 ? rest : rest.slice(0, at);
+	if (!NPM_PACKAGE_NAME.test(name)) return undefined;
+	return at < 0 ? { name } : { name, spec: rest.slice(at + 1).trim() };
+}
+
+// A source pi-rust resolves as a local path: no source type or URL scheme
+// (`git:`, `github:`, `https://`, `ssh://`, `marketplace:`, `file:` ...), no
+// `git@` remote, no `~` and no surrounding whitespace. A Windows drive path
+// is local.
+function isLocalSource(source: string): boolean {
+	if (source === "" || source.trim() !== source || source.startsWith("~") || source.startsWith("git@")) return false;
+	if (/^[A-Za-z]:[\\/]/.test(source)) return true;
+	return !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(source);
+}
+
+// The local directory pi-rust loads a linked home `packages` entry from; null
+// for the entries a takeover replaces (gentle-pi and GSLite itself);
+// undefined when `--extension <dir>` cannot reproduce the entry: an object
+// with a real option (a null field is absent), a source that is not npm or a
+// local path, a local path that does not exist, or an npm package that is not
+// installed under <agent>/npm/node_modules, names another package or has a
+// version the spec does not accept.
+async function linkedPackagePath(agentDir: string, entry: unknown, deps: GsliteDeps): Promise<string | null | undefined> {
+	let source: unknown = entry;
+	if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+		const object = entry as Record<string, unknown>;
+		if (Object.entries(object).some(([key, value]) => key !== "source" && value !== undefined && value !== null)) return undefined;
+		source = object.source;
+	}
+	if (typeof source !== "string") return undefined;
+	if (source.startsWith("npm:")) {
+		const npm = npmSource(source);
+		if (!npm) return undefined;
+		if (npm.name === GENTLE_PI_PACKAGE || npm.name === GSLITE_PACKAGE) return null;
+		if (npm.spec === "") return undefined;
+		const dir = nodePath.dirname(agentNpmPackageManifestPath(agentDir, npm.name));
+		if (!(await deps.pathExists(dir))) return undefined;
+		const manifest = parseLinkedJson(await deps.readAgentPackageManifest(agentDir, npm.name));
+		if (!manifest || manifest.name !== npm.name || typeof manifest.version !== "string") return undefined;
+		return checkGentlePiVersion(npm.spec, manifest.version) === "accepted" ? dir : undefined;
+	}
+	if (!isLocalSource(source)) return undefined;
+	const resolved = nodePath.resolve(agentDir, source);
+	return (await deps.pathExists(resolved)) ? resolved : undefined;
+}
+
+const BUILTIN_GLOB = /^builtin:([A-Za-z0-9._*?-]+)$/;
+const BUILTIN_EXACT = /^builtin:([A-Za-z0-9][A-Za-z0-9._-]*)$/;
+
+// pi-rust's top-level `extensions` setting as it applies to built-in
+// extensions (discovery.rs is_enabled_by_overrides / autoload_override):
+// enabled by default, a `!<glob>` matching `builtin:<name>` disables it, an
+// exact `+builtin:<name>` enables it again and an exact `-builtin:<name>`
+// disables it last. undefined when the setting holds anything the launcher
+// cannot reproduce: not a string array, a local extension path or override,
+// a glob beyond `*` and `?`, or an unknown built-in.
+function enabledBuiltinExtensions(setting: unknown): string[] | undefined {
+	if (setting === undefined || setting === null) return PI_RUST_BUILTIN_EXTENSIONS.map((name) => `builtin:${name}`);
+	if (!Array.isArray(setting)) return undefined;
+	const known = (name: string | undefined): name is string => name !== undefined && (PI_RUST_BUILTIN_EXTENSIONS as readonly string[]).includes(name);
+	const excluded: RegExp[] = [];
+	const included = new Set<string>();
+	const removed = new Set<string>();
+	for (const pattern of setting) {
+		if (typeof pattern !== "string") return undefined;
+		const directive = pattern.slice(0, 1);
+		const target = pattern.slice(1);
+		if (directive === "!") {
+			const glob = BUILTIN_GLOB.exec(target)?.[1];
+			if (glob === undefined || glob.includes("**")) return undefined;
+			excluded.push(new RegExp(`^builtin:${glob.replace(/\./g, "\\.").replace(/\*/g, ".*").replace(/\?/g, ".")}$`));
+		} else if (directive === "+" || directive === "-") {
+			const name = BUILTIN_EXACT.exec(target)?.[1];
+			if (!known(name)) return undefined;
+			(directive === "+" ? included : removed).add(name);
+		} else return undefined;
+	}
+	return PI_RUST_BUILTIN_EXTENSIONS
+		.filter((name) => !removed.has(name) && (included.has(name) || !excluded.some((test) => test.test(`builtin:${name}`))))
+		.map((name) => `builtin:${name}`);
+}
+
+// A list setting that adds nothing: absent, null (None in pi-rust) or empty.
+function addsNothing(value: unknown): boolean {
+	return value === undefined || value === null || (Array.isArray(value) && value.length === 0);
+}
+
+// The takeover's `--extension` list, in order: GSLite's extensions directory,
+// the linked home's other packages (deduplicated), its local `extensions`
+// directory when it exists, then the enabled built-ins. undefined (defer, as
+// before) whenever the launcher cannot reconstruct what pi-rust would load:
+// project packages or extensions (in its settings or a `.pi/extensions`
+// directory), project settings that are not a JSON object, a package entry
+// linkedPackagePath cannot reproduce, an `extensions` setting
+// enabledBuiltinExtensions cannot evaluate, or any read failure. It only
+// reads; nothing is written.
+async function takeoverExtensionPaths(layout: GsliteLayout, candidate: TakeoverCandidate, deps: GsliteDeps): Promise<string[] | undefined> {
+	try {
+		if (candidate.projectText !== undefined) {
+			const project = parseLinkedJson(candidate.projectText);
+			if (!project || !addsNothing(project.packages) || !addsNothing(project.extensions)) return undefined;
+		}
+		for (const dir of new Set([projectPiDir(candidate.cwd), candidate.projectDir])) {
+			if (await deps.pathExists(nodePath.join(dir, "extensions"))) return undefined;
+		}
+		const home = parseLinkedJson(candidate.homeText);
+		if (!home || !Array.isArray(home.packages)) return undefined;
+		const builtins = enabledBuiltinExtensions(home.extensions);
+		if (!builtins) return undefined;
+		const paths = [nodePath.join(deps.packageRoot, "extensions")];
+		for (const entry of home.packages) {
+			const resolved = await linkedPackagePath(layout.agentDir, entry, deps);
+			if (resolved === undefined) return undefined;
+			if (resolved !== null) paths.push(resolved);
+		}
+		const localExtensions = nodePath.join(layout.agentDir, "extensions");
+		if (await deps.pathExists(localExtensions)) paths.push(localExtensions);
+		return [...new Set([...paths, ...builtins])];
+	} catch {
+		return undefined;
+	}
+}
+
+async function gsliteLaunch(layout: GsliteLayout, args: readonly string[], deps: GsliteDeps): Promise<GsliteLaunch> {
+	const decision = await injectsPackage(layout, args, deps);
+	if (decision === true) return { mode: "full" };
+	if (decision === false) return { mode: "defer" };
+	const extensionPaths = await takeoverExtensionPaths(layout, decision, deps);
+	return extensionPaths ? { mode: "takeover", extensionPaths, projectCwd: nodePath.resolve(decision.cwd) } : { mode: "defer" };
 }
 
 // The owned launcher dispatcher `gslite bundled-install` writes into `<home>/bin`
@@ -1844,9 +2059,9 @@ export async function runGslite(argv: readonly string[], deps: GsliteDeps): Prom
 		deps.stdout.write(`gslite: pi-rust ${deps.piRustVersion} ready at ${piRustBin}\n`);
 		return 0;
 	}
-	const injectPackage = await injectsPackage(layout, command.args, deps);
-	const env = buildGsliteEnv(deps.env, layout, { packageRoot: deps.packageRoot, piRustBin, userHomeDir: deps.homeDir, injectPackage });
-	const invocation = gsliteInvocation(deps.packageRoot, piRustBin, command.args, injectPackage);
+	const launch = await gsliteLaunch(layout, command.args, deps);
+	const env = buildGsliteEnv(deps.env, layout, { packageRoot: deps.packageRoot, piRustBin, userHomeDir: deps.homeDir, launch });
+	const invocation = gsliteInvocation(deps.packageRoot, piRustBin, command.args, launch);
 	let child: ChildLike;
 	try {
 		child = deps.spawn(invocation.command, invocation.args, { env, stdio: "inherit" });

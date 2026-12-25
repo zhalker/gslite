@@ -7969,17 +7969,22 @@ test("a writer continuation without its own section inherits the admitted surfac
 test("children receive the launcher's package injection instead of the curated entries", async () => {
 	const curated = ["/curated/child-context.ts", "/curated/child-safety.ts"];
 	const takeover = ["/agent/npm/node_modules/other", "/agent/extensions/a b.ts", "/pkg"];
-	const scenarios: Array<{ name: string; value: string | undefined; expected: string[] }> = [
-		{ name: "takeover", value: encodeChildPackageInjection({ noExtensions: true, extensionPaths: takeover }), expected: ["--no-extensions", ...takeover.flatMap((path) => ["--extension", path])] },
-		{ name: "package-root", value: encodeChildPackageInjection({ noExtensions: false, extensionPaths: ["/pkg"] }), expected: ["--extension", "/pkg"] },
-		{ name: "absent", value: undefined, expected: curated.flatMap((path) => ["--extension", path]) },
-		{ name: "malformed", value: JSON.stringify({ version: 1, noExtensions: true, extensionPaths: ["relative/pkg"] }), expected: curated.flatMap((path) => ["--extension", path]) },
+	const scenarios: Array<{ name: string; value: string | undefined; expected: string[]; envSignal: boolean }> = [
+		{ name: "takeover", value: encodeChildPackageInjection({ noExtensions: true, extensionPaths: takeover }), expected: ["--no-extensions", ...takeover.flatMap((path) => ["--extension", path])], envSignal: true },
+		{ name: "same-project takeover", value: encodeChildPackageInjection({ noExtensions: true, extensionPaths: takeover, projectCwd: cwd }), expected: ["--no-extensions", ...takeover.flatMap((path) => ["--extension", path])], envSignal: true },
+		{ name: "other-project takeover", value: encodeChildPackageInjection({ noExtensions: true, extensionPaths: takeover, projectCwd: join(cwd, "other") }), expected: curated.flatMap((path) => ["--extension", path]), envSignal: false },
+		{ name: "package-root", value: encodeChildPackageInjection({ noExtensions: false, extensionPaths: ["/pkg"] }), expected: ["--extension", "/pkg"], envSignal: true },
+		{ name: "absent", value: undefined, expected: curated.flatMap((path) => ["--extension", path]), envSignal: false },
+		{ name: "malformed", value: JSON.stringify({ version: 1, noExtensions: true, extensionPaths: ["relative/pkg"] }), expected: curated.flatMap((path) => ["--extension", path]), envSignal: true },
 	];
 	for (const scenario of scenarios) {
 		const h = fakePi();
 		const runtime = deps();
 		runtime.deps.childExtensionPaths = curated;
 		runtime.deps.env = { PATH: "/bin", ...(scenario.value === undefined ? {} : { [CHILD_PACKAGE_INJECTION_ENV]: scenario.value }) };
+		const baseSpawn = runtime.deps.spawn!;
+		let spawnedEnv: NodeJS.ProcessEnv | undefined;
+		runtime.deps.spawn = (command, args, options) => { spawnedEnv = options.env; return baseSpawn(command, args, options); };
 		gentleAgents(h.pi, {}, runtime.deps);
 		const { ctx } = fakeContext();
 		await h.fire("session_start", ctx);
@@ -7992,6 +7997,7 @@ test("children receive the launcher's package injection instead of the curated e
 			assert.deepEqual(argv.slice(start, start + scenario.expected.length), scenario.expected, scenario.name);
 			assert.equal(argv[start + scenario.expected.length], "--model", `${scenario.name}: no other extension arguments`);
 			assert.equal(argv[argv.indexOf("--tools") + 1], "read,grep,subagent_parent_message", scenario.name);
+			assert.equal(CHILD_PACKAGE_INJECTION_ENV in (spawnedEnv ?? {}), scenario.envSignal, `${scenario.name}: child env signal`);
 		} finally {
 			await h.fire("session_shutdown", ctx);
 			await tick();
