@@ -523,6 +523,23 @@ async function readOptional(path: string): Promise<Buffer | undefined> {
 	}
 }
 
+// Windows refuses to replace a file another handle has open for reading. Sessions can
+// publish the same registry and cache concurrently, so retry the replace briefly instead
+// of reporting a transient sharing violation as storage-unavailable.
+const WINDOWS_REPLACE_ATTEMPTS = 8, WINDOWS_REPLACE_DELAY_MS = 20;
+const WINDOWS_REPLACE_CODES = new Set(["EACCES", "EBUSY", "EPERM"]);
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+async function replaceFile(temporary: string, path: string): Promise<void> {
+	for (let attempt = 0; ; attempt++) {
+		try { await rename(temporary, path); return; }
+		catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (process.platform !== "win32" || !code || !WINDOWS_REPLACE_CODES.has(code) || attempt >= WINDOWS_REPLACE_ATTEMPTS - 1) throw error;
+			await pause(WINDOWS_REPLACE_DELAY_MS * (attempt + 1));
+		}
+	}
+}
+
 // Stage each complete file beside its target, then replace it atomically.
 // Registry and cache are deliberately separate publications, not a transaction.
 async function writeAtomic(path: string, content: string): Promise<void> {
@@ -536,7 +553,7 @@ async function writeAtomic(path: string, content: string): Promise<void> {
 		created = true;
 		try { await file.chmod(mode); await file.writeFile(content, "utf8"); }
 		finally { await file.close(); }
-		await rename(temporary, path);
+		await replaceFile(temporary, path);
 		created = false;
 	} catch (error) {
 		if (typeof error === "object" && error !== null && "path" in error && (error as NodeJS.ErrnoException).path === temporary) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import test from "node:test";
@@ -2171,6 +2171,42 @@ test("a process with no resolved skills cache-hits and preserves the published r
 	assert.equal(settled.result.regenerated, false, "the change must be bounded to one publish");
 	assert.equal(settled.result.reason, "cache-hit");
 	assert.deepEqual(managedFileSnapshot(fixture.registry), changedSnapshot);
+});
+
+test("registry publication retries a Windows sharing violation while another handle reads the cache (#3020)", { skip: process.platform !== "win32" && "Windows rename sharing violation" }, async (t) => {
+	const fixture = sharedCacheFixture();
+	t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+	const first = await __testing.regenerateRegistry(fixture.cwd, true, true);
+	assert.equal(first.regenerated, true);
+	writeFileSync(fixture.skill, "---\nname: loose\ndescription: Changed while the cache is read.\n---\n");
+	const handle = openSync(fixture.cache, "r");
+	let closed = false;
+	const release = () => {
+		if (closed) return;
+		closed = true;
+		closeSync(handle);
+	};
+	t.after(release);
+	const pending = __testing.regenerateRegistry(fixture.cwd, false, true);
+	const atlDir = dirname(fixture.cache);
+	const deadline = Date.now() + 2_000;
+	let sawTemp = false;
+	while (Date.now() < deadline) {
+		try {
+			if (readdirSync(atlDir).some((name) => name.includes(".skill-registry.cache.json.") && name.endsWith(".tmp"))) {
+				sawTemp = true;
+				break;
+			}
+		} catch { /* .atl is created by the publication */ }
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	assert.ok(sawTemp, "the cache publication must reach its rename attempt while the reader is open");
+	await new Promise((resolve) => setTimeout(resolve, 25));
+	release();
+	const second = await pending;
+	assert.equal(second.regenerated, true, JSON.stringify(second));
+	assert.equal(second.reason, "fingerprint-changed");
+	assert.match(readFileSync(fixture.registry, "utf8"), /Changed while the cache is read\./);
 });
 
 const sharedCacheRoundsScript = `
