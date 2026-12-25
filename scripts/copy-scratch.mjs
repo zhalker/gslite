@@ -70,11 +70,11 @@ function checkScratch(arg, { fresh }) {
 			catch (error) {
 				const retry = win32 && TRANSIENT_LSTAT.has(error?.code) && attempt < LSTAT_ATTEMPTS - 1;
 				if (retry) { sleep(LSTAT_DELAY_MS * (attempt + 1)); continue; }
-				fail(`scratch must be an existing directory (${current}: ${error?.code ?? error})`);
+				fail(`scratch must be an existing directory (${current}: ${error?.code ?? error}) [arg=${arg}; env.s=${process.env.s ?? ""}; tmpdir=${tmpdir()}]`);
 			}
 		}
 		if (stat.isSymbolicLink()) fail("scratch must not pass through a link below the temp directory");
-		if (!stat.isDirectory()) fail(`scratch must be an existing directory (${current}: not a directory)`);
+		if (!stat.isDirectory()) fail(`scratch must be an existing directory (${current}: not a directory) [arg=${arg}; env.s=${process.env.s ?? ""}; tmpdir=${tmpdir()}]`);
 	}
 	const scratch = realpath(current);
 	if (!roots.some((candidate) => inside(realpath(candidate), scratch))) fail("scratch must be under the system temp directory");

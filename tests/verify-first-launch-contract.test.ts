@@ -303,13 +303,17 @@ function shellPath(path: string): string {
 }
 // Fails closed before any write: the shell must see `$s` as this test's own scratch, so an
 // empty `$s` can never turn `mkdir -p "$s/work"` into `mkdir -p "/work"`.
+const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
 function runInScratch(script: string, cwd: string, s: string, extraEnv: NodeJS.ProcessEnv = {}) {
 	assert.ok(isAbsolute(s) && s.startsWith(scratch), `scratch copy target must be inside ${scratch}: ${s}`);
 	// The runner exposes the packaged link helper to the verifier (lib/agents-runner.ts).
-	const env = { ...process.env, GENTLE_PI_VERIFIER_COPY_SCRATCH: join(import.meta.dirname, "..", "scripts", "copy-scratch.mjs"), ...extraEnv, s: shellPath(s) };
+	const shellS = shellPath(s);
+	const env = { ...process.env, GENTLE_PI_VERIFIER_COPY_SCRATCH: join(import.meta.dirname, "..", "scripts", "copy-scratch.mjs"), ...extraEnv, s: shellS };
 	const seen = spawnSync(SCRATCH_SHELL, ["-c", 'printf %s "${s-}"'], { cwd, env, encoding: "utf8" });
 	assert.equal(seen.stdout, env.s, `${SCRATCH_SHELL} must receive the scratch path in $s before any write: ${seen.stderr}`);
-	return spawnSync(SCRATCH_SHELL, ["-c", script], { cwd, env, encoding: "utf8" });
+	// A verifier sets `s=$(mktemp -d)` as a shell variable; assign it in the script too so an
+	// inherited Windows environment variable named `s` can never shadow the tested path.
+	return spawnSync(SCRATCH_SHELL, ["-c", `s=${shellQuote(shellS)}; ${script}`], { cwd, env, encoding: "utf8" });
 }
 
 test("#2818: the scratch copy names one exact command the child guard allows", () => {
