@@ -14,8 +14,13 @@ export interface ChildPackageInjection {
 	// child must too, or settings discovery would load a second gentle-pi.
 	noExtensions: boolean;
 	// Absolute extension paths, in the order the launcher passed them to `-e`.
+	// A takeover also re-enables pi-rust built-in extensions, which
+	// --no-extensions turns off, as exact `builtin:<name>` entries in the same
+	// list (issue #45).
 	extensionPaths: string[];
 }
+
+const BUILTIN_EXTENSION_ENTRY = /^builtin:[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export function encodeChildPackageInjection(value: ChildPackageInjection): string {
 	return JSON.stringify({
@@ -48,7 +53,8 @@ export function parseChildPackageInjection(
 	if (!Array.isArray(paths) || paths.length === 0) return undefined;
 	const extensionPaths: string[] = [];
 	for (const path of paths) {
-		if (typeof path !== "string" || path.length === 0 || !pathFlavor.isAbsolute(path)) return undefined;
+		if (typeof path !== "string" || path.length === 0) return undefined;
+		if (!BUILTIN_EXTENSION_ENTRY.test(path) && !pathFlavor.isAbsolute(path)) return undefined;
 		extensionPaths.push(path);
 	}
 	return { noExtensions: record.noExtensions, extensionPaths };

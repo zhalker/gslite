@@ -18,6 +18,11 @@ const CHILD_PACKAGE_INJECTION_VERSION = 1;
 
 
 
+
+
+
+const BUILTIN_EXTENSION_ENTRY = /^builtin:[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
 export function encodeChildPackageInjection(value                       )         {
 	return JSON.stringify({
 		version: CHILD_PACKAGE_INJECTION_VERSION,
@@ -49,7 +54,8 @@ export function parseChildPackageInjection(
 	if (!Array.isArray(paths) || paths.length === 0) return undefined;
 	const extensionPaths           = [];
 	for (const path of paths) {
-		if (typeof path !== "string" || path.length === 0 || !pathFlavor.isAbsolute(path)) return undefined;
+		if (typeof path !== "string" || path.length === 0) return undefined;
+		if (!BUILTIN_EXTENSION_ENTRY.test(path) && !pathFlavor.isAbsolute(path)) return undefined;
 		extensionPaths.push(path);
 	}
 	return { noExtensions: record.noExtensions, extensionPaths };

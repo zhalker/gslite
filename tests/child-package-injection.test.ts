@@ -65,6 +65,25 @@ test("parse checks absoluteness with the injected path flavor, so Windows paths 
 	assert.equal(parseChildPackageInjection(envWith(driveRelative), win32), undefined);
 });
 
+// Issue #45: a linked takeover runs pi-rust with --no-extensions, so the
+// launcher re-enables the enabled built-in extensions as `builtin:<name>`
+// entries; children must receive them too, in the launcher's order.
+test("parse accepts exact builtin:<name> entries beside absolute paths and keeps their order", () => {
+	const value = { noExtensions: true, extensionPaths: ["/opt/gslite/extensions", "/agent/extensions", "builtin:llama.cpp", "builtin:codemode", "builtin:tool-search", "builtin:mcp"] };
+	assert.deepEqual(parseChildPackageInjection(envWith(encodeChildPackageInjection(value))), value);
+	const windows = { noExtensions: true, extensionPaths: ["C:\\gslite\\extensions", "builtin:mcp"] };
+	assert.deepEqual(parseChildPackageInjection(envWith(encodeChildPackageInjection(windows)), win32), windows);
+	assert.deepEqual(childPackageExtensionArgs(value), ["--no-extensions", "--extension", "/opt/gslite/extensions", "--extension", "/agent/extensions", "--extension", "builtin:llama.cpp", "--extension", "builtin:codemode", "--extension", "builtin:tool-search", "--extension", "builtin:mcp"]);
+});
+
+test("parse rejects malformed builtin entries and still rejects relative paths", () => {
+	for (const entry of ["builtin:", "builtin:-x", "builtin:.x", "builtin:a/b", "builtin:a\\b", "builtin:../x", "builtin: mcp", "builtin:mcp ", " builtin:mcp", "Builtin:mcp", "builtin:mc p", "builtin", "builtin:a:b", "", "extensions", "./extensions"]) {
+		const value = encodeChildPackageInjection({ noExtensions: true, extensionPaths: ["/opt/gslite/extensions", entry] });
+		assert.equal(parseChildPackageInjection(envWith(value)), undefined, JSON.stringify(entry));
+		assert.equal(parseChildPackageInjection(envWith(value), win32), undefined, `win32 ${JSON.stringify(entry)}`);
+	}
+});
+
 test("childPackageExtensionArgs emits plain argv elements, with --no-extensions first for a takeover", () => {
 	assert.deepEqual(childPackageExtensionArgs({ noExtensions: false, extensionPaths: ["/pkg"] }), ["--extension", "/pkg"]);
 	assert.deepEqual(
